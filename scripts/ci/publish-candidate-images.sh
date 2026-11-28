@@ -3,6 +3,11 @@
 # digest and verify the exact config identity, signatures and SBOM attestations.
 set -euo pipefail
 fail() { printf 'WINE11_CANDIDATE stage=%s result=fail\n' "$1" >&2; exit 1; }
+# Publication is intentionally closed while mandatory source/digest-bound
+# pre-hardware receipts and independent clearance are not enforced.
+# Restore this path only together with an independently reviewed admission
+# verifier; no environment flag or manual dispatch may waive the hold.
+fail pre_hardware_admission_required
 [ "${GITHUB_ACTIONS:-}" = true ] || fail runner_required
 [ "${GITHUB_EVENT_NAME:-}" = push ] || fail event_not_admitted
 [ "${GITHUB_REPOSITORY:-}" = SemperSupra/WineBot ] || fail repository_not_admitted

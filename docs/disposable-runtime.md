@@ -21,7 +21,13 @@ Linux container host, a Linux VM, or Docker Engine in WSL2. It does not install
 Windows, configure a hypervisor, supply GPU passthrough, or claim qualification
 on an untested physical device. Software graphics is the cloud baseline.
 
-## Start a prebuilt image
+## Start a prebuilt image (historical development envelope; not hardware authorization)
+
+**Publication hold:** The existing source-specific development images are historical
+qualification objects, not hardware-approved candidates. New automatic registry
+publication is suspended pending all mandatory pre-hardware gates and independent
+security/publication clearance. Do not use the instructions below for a hardware
+test until the owning roadmap explicitly admits the exact candidate.
 
 Use the source revision and immutable registry digest recorded together by the
 `Wine 11 Disposable Candidate Images` workflow. Image names are
@@ -195,12 +201,15 @@ and persisted save through the API, checks read-only/token/control negatives
 and independent Windows input events, then stops and restarts the tracer.
 It compares a real noVNC framebuffer with the native Wine screenshot, checks
 human/CV presentation, captures only synthetic desktop pixels, and verifies state after abrupt
-container replacement. The same tested local objects are scanned, assigned
-source-specific tags, pushed, pulled by registry digest, signed and verified.
-Package inventories are attached as attestations. Raw runtime logs, private
-source, credentials and user data are excluded from public publication.
+container replacement. The same tested local objects are scanned. On the PR qualification path only
+the bounded qualification JSON is retained publicly; screenshot bytes and SBOMs
+remain on the disposable runner. Registry mutation, signing and attestation
+publication are suspended until the eight pre-hardware gates and independent
+clearance are enforced against exact source and image identities. Raw runtime
+logs, private source, credentials and user data are excluded from public
+publication.
 
-The published digests then pass through the actual user launcher: custom
+Previously published development digests passed through the actual launcher on a hosted runner: custom
 loopback ports, observer access, stop, saved-name restart, unchanged credentials,
 and exact persistent bytes in a newly created container. A second private
 control directory must be refused without changing the running instance.

@@ -43,9 +43,7 @@ emit_screenshot() {
     screenshot_bytes="$(stat -c %s "$screenshot")"
     (( screenshot_bytes > 0 && screenshot_bytes <= 256000 )) || fail screenshot_public_limit
     screenshot_sha="$(sha256sum "$screenshot" | cut -c 1-64)"
-    printf 'WINE11_CANDIDATE_SCREENSHOT name=%s bytes=%s sha256=%s base64=' "$public_name" "$screenshot_bytes" "$screenshot_sha"
-    base64 -w 0 "$screenshot"
-    printf '\n'
+    printf 'WINE11_CANDIDATE_SCREENSHOT name=%s bytes=%s sha256=%s\n' "$public_name" "$screenshot_bytes" "$screenshot_sha"
 }
 docker build --file docker/base.Dockerfile --target runtime \
     --tag winebot-base:candidate . >"$work/base-build.log" 2>&1 || build_failure base_build "$work/base-build.log"
