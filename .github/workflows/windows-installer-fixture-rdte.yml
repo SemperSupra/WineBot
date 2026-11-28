@@ -110,14 +110,35 @@ jobs:
           echo 'WIN_INSTALL_FIXTURE stage=fixture_build_complete'
           export WIN_FIXTURE="$work/fixture.exe"
           mkdir -p "$work/home"
-          timeout -k 10s 900s docker run --rm --cidfile "$control/container.cid" \
+          timeout -k 10s 900s docker run --rm --init --cidfile "$control/container.cid" \
             --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
             --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
             -v "$work:$work" -e "HOME=$work/home" -e USER=winebot -e LOGNAME=winebot \
             -e WORK -e WINEPREFIX -e WINEARCH -e WINEDEBUG -e WINEDLLOVERRIDES \
             -e WINEBOT_FIXTURE_PERMIT -e WIN_FIXTURE \
-            --entrypoint xvfb-run "$BASE_IMAGE" -a /bin/bash -euo pipefail -c '
+            --entrypoint /bin/bash "$BASE_IMAGE" -euo pipefail -c '
+            printf "WIN_INSTALL_FIXTURE stage=container_entered\n"
+            xvfb_pid=""
+            cleanup_display() {
+              local rc=$?
+              trap - EXIT
+              if [ -n "$xvfb_pid" ]; then
+                kill "$xvfb_pid" >/dev/null 2>&1 || true
+                for attempt in {1..20}; do
+                  kill -0 "$xvfb_pid" >/dev/null 2>&1 || break
+                  sleep 0.1
+                done
+                if kill -0 "$xvfb_pid" >/dev/null 2>&1; then
+                  kill -KILL "$xvfb_pid" >/dev/null 2>&1 || true
+                fi
+                wait "$xvfb_pid" 2>/dev/null || true
+              fi
+              exit "$rc"
+            }
+            trap cleanup_display EXIT
+            trap "exit 130" INT
+            trap "exit 143" TERM
             run_stage() {
               local stage="$1" limit="$2" rc
               shift 2
@@ -136,6 +157,30 @@ jobs:
             }
             # Fresh Wine 11 prefixes use the same initialization path as the
             # qualified disposable runtime; no prewarmed prefix is updated.
+            # Explicit readiness avoids the opaque xvfb-run SIGUSR1 wait.
+            # --init owns PID1 while this shell owns and reaps only its Xvfb child.
+            export DISPLAY=:99
+            printf "WIN_INSTALL_FIXTURE stage=xvfb_start\n"
+            Xvfb "$DISPLAY" -screen 0 1280x720x24 -nolisten tcp -noreset >"$WORK/xvfb.log" 2>&1 &
+            xvfb_pid=$!
+            display_ready=0
+            display_deadline=$((SECONDS + 30))
+            while (( SECONDS < display_deadline )); do
+              if ! kill -0 "$xvfb_pid" >/dev/null 2>&1; then
+                printf "WIN_INSTALL_FIXTURE stage=xvfb_failed\n"
+                exit 1
+              fi
+              if timeout -k 1s 2s xdpyinfo -display "$DISPLAY" >"$WORK/x11-ready.log" 2>&1; then
+                display_ready=1
+                break
+              fi
+              sleep 0.25
+            done
+            if [ "$display_ready" -ne 1 ]; then
+              printf "WIN_INSTALL_FIXTURE stage=xvfb_unready\n"
+              exit 1
+            fi
+            printf "WIN_INSTALL_FIXTURE stage=xvfb_ready\n"
             run_stage prefix_init 180 wineboot -i
             quiesce prefix_init
             test -s "$WINEPREFIX/user.reg" || exit 31

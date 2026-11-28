@@ -9,6 +9,22 @@ from api.server import app
 client = TestClient(app)
 
 
+def test_ambient_telemetry_cannot_observe_private_request(monkeypatch):
+    from opentelemetry import _logs, metrics, trace
+
+    def forbidden_provider():
+        raise AssertionError("WineBot must not consult ambient telemetry providers")
+
+    monkeypatch.setenv("API_TOKEN", "test-token")
+    monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
+    monkeypatch.setattr(trace, "get_tracer_provider", forbidden_provider)
+    monkeypatch.setattr(metrics, "get_meter_provider", forbidden_provider)
+    monkeypatch.setattr(_logs, "get_logger_provider", forbidden_provider)
+    response = client.get("/health/runtime?token=SYNTHETIC_NON_SECRET")
+    assert response.status_code == 401
+    assert app._telemetry["auto_configure"] is False
+
+
 # Helper to mock token
 @pytest.fixture
 def auth_headers():

@@ -71,7 +71,28 @@ env_file="$control_dir/runtime.env"
 [[ ! -L $env_file && ! -L $control_dir/operation.lock ]] || fail control_symlink
 command -v flock >/dev/null || fail host_flock_unavailable
 exec 9>"$control_dir/operation.lock"
-flock -n 9 || fail operation_in_progress
+# STOP must not wait behind a pull, readiness wait, or crashed local caller.
+local_start_active=0
+if [[ $action == stop ]]; then
+  # Remember an in-flight start even before its daemon reservation exists.
+  # Keep the lock if available; never wait behind an active administrator.
+  flock -n 9 || local_start_active=1
+else
+  flock -n 9 || fail operation_in_progress
+fi
+control_location=$(printf '%s\n' "$(cd -P "$control_dir" && pwd)" | sha256sum | cut -d ' ' -f 1)
+private_stop="$control_dir/stop.requested"
+private_block="$control_dir/admission.blocked"
+[[ ! -L $private_stop && ! -L $private_block ]] || fail control_symlink
+latch_private() {
+  local path=$1
+  mkdir -m 700 "$path" 2>/dev/null || [[ -d $path && ! -L $path ]] || return 1
+  timeout -k 2s 5s sync "$control_dir" >/dev/null 2>&1
+}
+private_stop_failed=0
+if [[ $action == stop ]]; then
+  latch_private "$private_stop" || private_stop_failed=1
+fi
 
 if [[ $action == start && ! -e $env_file ]]; then
   [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
@@ -79,7 +100,7 @@ if [[ $action == start && ! -e $env_file ]]; then
   temporary=$(mktemp "$control_dir/runtime.env.XXXXXX")
   {
     printf 'WINEBOT_RUNTIME_IMAGE=%s\nWINEBOT_RUNTIME_MODE=%s\n' "$image" "$mode"
-    printf 'WINEBOT_PROJECT_NAME=winebot-%s\n' "$name"
+    printf 'WINEBOT_PROJECT_NAME=winebot-%s\nWINEBOT_OWNER_ID=%s\n' "$name" "$(token)"
     printf 'WINEBOT_DPI=%s\nWINEBOT_API_PORT=%s\nWINEBOT_VIEWER_PORT=%s\n' "$dpi" "$api_port" "$viewer_port"
     printf 'WINEBOT_API_TOKEN=%s\nWINEBOT_API_READONLY_TOKEN=%s\nWINEBOT_VNC_PASSWORD=%s\n' "$(token)" "$(token)" "$(token)"
     for suffix in PREFIX HOME CONFIG USERDATA ARTIFACT SHARED; do
@@ -110,45 +131,197 @@ if [[ $action == start ]]; then
   [[ $viewer_port_requested == 0 || $viewer_port == "$WINEBOT_VIEWER_PORT" ]] || fail port_change_requires_new_instance
 fi
 [[ $WINEBOT_RUNTIME_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+[[ ${WINEBOT_OWNER_ID:-} =~ ^[0-9a-f]{48}$ && $WINEBOT_PROJECT_NAME == "winebot-$name" ]] || fail control_binding_unavailable
+for suffix in PREFIX HOME CONFIG USERDATA ARTIFACT SHARED; do
+  variable="WINEBOT_${suffix}_VOLUME"
+  [[ ${!variable} == "$WINEBOT_PROJECT_NAME-${suffix,,}" ]] || fail volume_binding_mismatch
+done
 command -v docker >/dev/null || fail docker_unavailable
 docker compose version >/dev/null 2>&1 || fail compose_unavailable
 compose=(docker compose --env-file "$env_file" -f "$compose_file")
 
+# These never-started containers reserve names in the same Docker daemon as
+# the workload. They hold no data or secret mounts and grant no guest authority.
+# Owner survives clean stop. Unknown/stale operation reservations are not stolen.
+provider() { timeout -k 5s 30s docker "$@"; }
+marker_id=""
+marker_name() { printf '%s-control-%s' "$WINEBOT_PROJECT_NAME" "$1"; }
+load_marker() {
+  local kind=$1 found metadata
+  marker_id=""
+  found=$(provider ps -aq --no-trunc --filter "name=^/$(marker_name "$kind")$" 2>/dev/null) || return 2
+  [[ -n $found ]] || return 1
+  [[ $found =~ ^[0-9a-f]{64}$ ]] || return 2
+  metadata=$(provider inspect --format '{{index .Config.Labels "io.winebot.control.owner"}} {{index .Config.Labels "io.winebot.control.kind"}} {{index .Config.Labels "io.winebot.control.project"}} {{index .Config.Labels "io.winebot.control.location"}} {{.State.Running}}' "$found" 2>/dev/null) || return 2
+  [[ $metadata == "$WINEBOT_OWNER_ID $kind $WINEBOT_PROJECT_NAME $control_location false" ]] || return 3
+  marker_id=$found
+}
+create_marker() {
+  local kind=$1
+  provider create --pull never --name "$(marker_name "$kind")" \
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --label "io.winebot.control.owner=$WINEBOT_OWNER_ID" \
+    --label "io.winebot.control.kind=$kind" \
+    --label "io.winebot.control.project=$WINEBOT_PROJECT_NAME" \
+    --label "io.winebot.control.location=$control_location" \
+    --entrypoint /bin/true "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null
+}
+project_inventory() {
+  provider ps -aq --no-trunc --filter "label=com.docker.compose.project=$WINEBOT_PROJECT_NAME" 2>/dev/null
+}
+require_owner() {
+  local rc existing
+  if load_marker owner; then return 0; else rc=$?; fi
+  [[ $rc == 1 ]] || fail owner_mismatch
+  [[ $action == start ]] || return 1
+  existing=$(project_inventory) || fail project_inventory_unavailable
+  [[ -z $existing ]] || fail unowned_project_present
+  create_marker owner >/dev/null || true
+  load_marker owner || fail owner_mismatch
+}
+admission_open() {
+  local rc
+  [[ ! -e $private_stop && ! -e $private_block ]] || return 1
+  if load_marker stop; then return 1; else rc=$?; fi
+  [[ $rc == 1 ]]
+}
+block_admission() {
+  latch_private "$private_block" || true
+}
+# Only exact CIDs from the bound project, known service set and pinned image
+# are eligible. A failed guest command must never suppress engine termination.
+quiesce_failed=0
+termination_failed=0
+terminate_project() {
+  local inventory cid identity running remaining
+  inventory=$(project_inventory) || { termination_failed=1; return 1; }
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    if [[ ! $cid =~ ^[0-9a-f]{64}$ ]]; then termination_failed=1; continue; fi
+    identity=$(provider inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || { termination_failed=1; continue; }
+    case "$identity" in
+      "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+      *) termination_failed=1; continue ;;
+    esac
+    running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
+    if [[ $running != false ]]; then
+      if [[ $running == true && $identity == *' winebot' ]]; then
+        timeout -k 5s 15s docker exec "$cid" sh -c 'wineserver -k && wineserver -w' >/dev/null 2>&1 || quiesce_failed=1
+      fi
+      timeout -k 5s 20s docker stop --time 5 "$cid" >/dev/null 2>&1 || true
+      running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
+      if [[ $running != false ]]; then
+        timeout -k 5s 10s docker kill "$cid" >/dev/null 2>&1 || true
+        running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
+      fi
+      [[ $running == false ]] || termination_failed=1
+    fi
+  done <<<"$inventory"
+  # Do not let broad Compose cleanup hide an unverified foreign or live CID.
+  [[ $termination_failed == 0 ]] || return 1
+  timeout -k 5s 30s "${compose[@]}" down --timeout 10 >/dev/null 2>&1 || { termination_failed=1; return 1; }
+  remaining=$(project_inventory) || { termination_failed=1; return 1; }
+  [[ -z $remaining ]] || { termination_failed=1; return 1; }
+}
+
 if [[ $action == start ]]; then
-  docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
-  actual_mode=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
+  [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
+  timeout -k 5s 300s docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
+  actual_mode=$(provider image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
   [[ $actual_mode == "$WINEBOT_RUNTIME_MODE" ]] || fail image_mode_mismatch
+  [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
+  require_owner || fail control_owner_unavailable
+  operation_id=$(create_marker operation) || fail operation_reserved_or_unknown
+  [[ $operation_id =~ ^[0-9a-f]{64}$ ]] || fail operation_reservation_unknown
+  release_operation=1
+  finish_operation() {
+    local rc=$?
+    trap - EXIT
+    if [[ $release_operation == 1 ]]; then
+      provider rm "$operation_id" >/dev/null 2>&1 || { block_admission; rc=2; }
+    else
+      block_admission
+    fi
+    exit "$rc"
+  }
+  trap finish_operation EXIT
+  admission_open || fail admission_blocked
   declare -A mounts=()
-  # Reject bind-backed volumes, aliases and any foreign container that could
-  # write the same prefix. State-init in this same Compose project is allowed.
   for variable in WINEBOT_PREFIX_VOLUME WINEBOT_HOME_VOLUME WINEBOT_CONFIG_VOLUME WINEBOT_USERDATA_VOLUME WINEBOT_ARTIFACT_VOLUME WINEBOT_SHARED_VOLUME; do
+    admission_open || fail admission_blocked
     volume=${!variable}
-    [[ $volume =~ ^winebot-[a-z0-9-]+$ ]] || fail invalid_volume_name
-    docker volume inspect "$volume" >/dev/null 2>&1 || docker volume create "$volume" >/dev/null
-    driver=$(docker volume inspect --format '{{.Driver}}' "$volume")
-    options=$(docker volume inspect --format '{{json .Options}}' "$volume")
-    mount=$(docker volume inspect --format '{{.Mountpoint}}' "$volume")
+    provider volume inspect "$volume" >/dev/null 2>&1 || provider volume create "$volume" >/dev/null
+    driver=$(provider volume inspect --format '{{.Driver}}' "$volume")
+    options=$(provider volume inspect --format '{{json .Options}}' "$volume")
+    mount=$(provider volume inspect --format '{{.Mountpoint}}' "$volume")
     [[ $driver == local && ( $options == null || $options == '{}' ) && $mount == /* && $mount != / && -z ${mounts[$mount]:-} ]] || fail volume_alias_or_driver
     mounts[$mount]=1
-    inventory=$(docker ps -aq --filter "volume=$volume") || fail volume_user_inventory_unavailable
+    inventory=$(provider ps -aq --filter "volume=$volume") || fail volume_user_inventory_unavailable
     while IFS= read -r container; do
       [[ -n $container ]] || continue
-      project=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container")
+      project=$(provider inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container")
       [[ $project == "$WINEBOT_PROJECT_NAME" ]] || fail foreign_volume_user
     done <<<"$inventory"
   done
-  "${compose[@]}" up -d --wait --wait-timeout 360 || fail runtime_start_failed
+  admission_open || fail admission_blocked
+  # Once submitted, a crash/error may leave external effects. Retain the
+  # reservation and block automatic replay rather than guessing completion.
+  release_operation=0
+  if ! "${compose[@]}" up -d --wait --wait-timeout 360; then
+    block_admission
+    terminate_project || true
+    fail runtime_start_failed
+  fi
+  if ! admission_open; then
+    block_admission
+    terminate_project || true
+    fail start_interrupted_restart_blocked
+  fi
+  release_operation=1
+  provider rm "$operation_id" >/dev/null 2>&1 || { release_operation=0; fail operation_release_unknown; }
+  trap - EXIT
   printf 'WineBot ready: http://127.0.0.1:%s/ui\n' "$WINEBOT_API_PORT"
   printf 'Credential file: %s\n' "$env_file"
 elif [[ $action == stop ]]; then
-  # Quiesce Wine before container teardown. A missing/not-running runtime is
-  # allowed; a failed quiesce of a running instance is not hidden.
-  cid=$("${compose[@]}" ps -q winebot)
-  if [[ -n $cid && $(docker inspect --format '{{.State.Running}}' "$cid") == true ]]; then
-    timeout -k 5s 35s docker exec "$cid" sh -c 'wineserver -k && wineserver -w' >/dev/null 2>&1 || fail wine_quiesce_failed
+  if ! require_owner; then
+    # A first start may still be pulling its image. The private request
+    # already prevents its later admission; no ownership is fabricated.
+    block_admission
+    fail stop_owner_unavailable_admission_blocked
   fi
-  "${compose[@]}" down --timeout 30
+  stop_marker_failed=0
+  if ! load_marker stop; then
+    create_marker stop >/dev/null || true
+    load_marker stop || stop_marker_failed=1
+  fi
+  start_active=$local_start_active
+  if load_marker operation; then start_active=1; else [[ $? == 1 ]] || start_active=1; fi
+  terminate_project || true
+  if load_marker operation; then start_active=1; else [[ $? == 1 ]] || start_active=1; fi
+  if [[ $termination_failed != 0 ]]; then
+    block_admission
+    fail termination_unknown_restart_blocked
+  fi
+  if [[ $stop_marker_failed != 0 || $private_stop_failed != 0 ]]; then
+    block_admission
+    fail stop_latch_unknown_restart_blocked
+  fi
+  if [[ $start_active != 0 ]]; then
+    block_admission
+    fail stop_pending_start_restart_blocked
+  fi
+  if [[ $quiesce_failed != 0 ]]; then
+    block_admission
+    fail stopped_unclean_restart_blocked
+  fi
+  # Only a clean stop with no active/ambiguous dispatch permits normal restart.
+  # A preexisting dirty marker is sticky and has no automatic recovery path.
+  [[ ! -e $private_block ]] || fail stopped_admission_remains_blocked
+  load_marker stop || fail stop_receipt_unknown
+  provider rm "$marker_id" >/dev/null 2>&1 || { block_admission; fail stop_release_unknown; }
+  rmdir "$private_stop" || { block_admission; fail stop_release_unknown; }
   echo 'WineBot stopped; all external state volumes retained.'
 else
+  require_owner || fail control_owner_unavailable
   "${compose[@]}" ps
 fi

@@ -30,15 +30,57 @@ docker_capture() {
 docker_quiet() {
     docker_capture "$@" >>"$work/provider.log"
 }
-run_launcher() (
+launcher_in_state() (
+    probe_state_home=$1; shift
     # Ambient deployment settings must not substitute other state or ports.
     for variable in "${!WINEBOT_@}"; do
         [[ -z $variable ]] || unset "$variable"
     done
-    export XDG_STATE_HOME="$work/state"
+    export XDG_STATE_HOME="$probe_state_home"
     case "$1" in start) limit=480 ;; stop) limit=100 ;; *) limit=20 ;; esac
     timeout -k 10s "${limit}s" bash "$launcher" "$@"
-) >>"$work/launcher.log" 2>&1
+)
+run_launcher() {
+    launcher_in_state "$work/state" "$@" >>"$work/launcher.log" 2>&1
+}
+
+control_marker_id() {
+    local kind=$1 claim_project=$2 claim_owner=$3 claim_image=$4 claim_location=$5 metadata
+    local marker_id marker_name marker_project marker_owner marker_kind marker_location marker_status marker_mounts marker_image
+    case "$kind" in owner|operation|stop) ;; *) return 1 ;; esac
+    metadata=$(docker_capture inspect --format \
+        '{{.Id}}|{{.Name}}|{{index .Config.Labels "io.winebot.control.project"}}|{{index .Config.Labels "io.winebot.control.owner"}}|{{index .Config.Labels "io.winebot.control.kind"}}|{{index .Config.Labels "io.winebot.control.location"}}|{{.State.Status}}|{{len .Mounts}}|{{.Config.Image}}' \
+        "$claim_project-control-$kind") || return 1
+    IFS='|' read -r marker_id marker_name marker_project marker_owner marker_kind marker_location marker_status marker_mounts marker_image <<<"$metadata"
+    [[ $marker_id =~ ^[0-9a-f]{64}$ && $marker_name == "/$claim_project-control-$kind" \
+        && $marker_project == "$claim_project" && $marker_owner == "$claim_owner" \
+        && $marker_kind == "$kind" && $marker_location == "$claim_location" \
+        && $marker_status == created && $marker_mounts == 0 \
+        && $marker_image == "$claim_image" ]] || return 1
+    printf '%s\n' "$marker_id"
+}
+
+cleanup_control_markers() {
+    local claim_project=$1 claim_file=$2 markers claim_owner claim_image claim_directory claim_location marker kind admitted
+    markers=$(docker_capture ps -aq --no-trunc --filter "label=io.winebot.control.project=$claim_project") || return 1
+    [[ -n $markers ]] || return 0
+    [[ -f $claim_file && ! -L $claim_file ]] || return 1
+    claim_owner=$(sed -n 's/^WINEBOT_OWNER_ID=//p' "$claim_file")
+    claim_image=$(sed -n 's/^WINEBOT_RUNTIME_IMAGE=//p' "$claim_file")
+    claim_directory=$(cd -P "$(dirname "$claim_file")" && pwd) || return 1
+    claim_location=$(printf '%s\n' "$claim_directory" | sha256sum | cut -c 1-64)
+    [[ $claim_owner =~ ^[0-9a-f]{48}$ && $claim_image =~ ^ghcr\.io/sempersupra/winebot@sha256:[0-9a-f]{64}$ ]] || return 1
+    while IFS= read -r marker; do
+        [[ $marker =~ ^[0-9a-f]{64}$ ]] || return 1
+        kind=$(docker_capture inspect --format '{{index .Config.Labels "io.winebot.control.kind"}}' "$marker") || return 1
+        admitted=$(control_marker_id "$kind" "$claim_project" "$claim_owner" "$claim_image" "$claim_location") || return 1
+        [[ $admitted == "$marker" ]] || return 1
+        # These never-started, mount-free fixture markers are not workloads.
+        docker_quiet rm "$marker" || return 1
+    done <<<"$markers"
+    markers=$(docker_capture ps -aq --filter "label=io.winebot.control.project=$claim_project") || return 1
+    [[ -z $markers ]]
+}
 
 cleanup() {
     local rc=$? cleanup_failed=0 name project env_file containers volume owner
@@ -49,11 +91,11 @@ cleanup() {
         env_file="$work/state/winebot/$name/runtime.env"
         containers=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project")
         if [[ $? != 0 ]]; then cleanup_failed=1; continue; fi
-        [[ -n $containers && -f $env_file ]] || continue
+        if [[ -n $containers && ! -f $env_file ]]; then cleanup_failed=1; continue; fi
         # Normal cleanup uses the user path. A failed launcher is itself a
         # qualification failure; teardown fallback is limited to a project
         # proven absent before this fixture attempted to create it.
-        if ! run_launcher stop --name "$name"; then
+        if [[ -n $containers ]] && ! run_launcher stop --name "$name"; then
             cleanup_failed=1
             (
                 for variable in "${!WINEBOT_@}"; do
@@ -64,6 +106,9 @@ cleanup() {
                     down --timeout 10
             ) >>"$work/cleanup.log" 2>&1 || true
         fi
+        containers=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project")
+        if [[ $? != 0 || -n $containers ]]; then cleanup_failed=1; continue; fi
+        cleanup_control_markers "$project" "$env_file" || cleanup_failed=1
     done
     for volume in "${created_volumes[@]}"; do
         owner=$(docker_capture volume inspect --format \
@@ -76,7 +121,7 @@ cleanup() {
         if [[ $? != 0 || -n $containers ]]; then cleanup_failed=1; continue; fi
         docker_quiet volume rm "$volume" || cleanup_failed=1
     done
-    rm -rf -- "$work"
+    rm -rf -- "$work" || cleanup_failed=1
     if [[ $cleanup_failed != 0 ]]; then
         printf 'WINE11_PUBLISHED_LAUNCHER stage=fixture_cleanup result=fail\n' >&2
         rc=1
@@ -98,7 +143,9 @@ report = {
     "instrumented": publication["instrumented"],
     "checks": ["actual-host-launcher", "custom-loopback-ports", "observer-role-denial",
                "stop-preserves-all-six-volumes", "saved-name-restart", "new-container-identity",
-               "unchanged-credentials", "exact-userdata-replay", "owned-fixture-cleanup"],
+               "unchanged-credentials", "exact-userdata-replay", "cross-controller-refusal",
+               "real-prefix-permission-quiesce-failure", "engine-stop-after-quiesce-failure",
+               "unclean-stop-blocks-restart", "owned-fixture-cleanup"],
     "envelope": "public-ubuntu-24.04-single-operator-linux-oci",
     "physical_hardware_qualified": False,
 }
@@ -219,6 +266,8 @@ while IFS=$'\t' read -r mode image; do
     # Claim no preexisting project, network, or volume, including stopped users.
     existing=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project") || fail project_inventory
     [[ -z $existing ]] || fail occupied_project
+    existing=$(docker_capture ps -aq --filter "label=io.winebot.control.project=$project") || fail control_inventory
+    [[ -z $existing ]] || fail occupied_control
     networks=$(docker_capture network ls --format '{{.Name}}') || fail network_inventory
     while IFS= read -r network; do
         case "$network" in "$project"_*) fail occupied_network ;; esac
@@ -242,6 +291,11 @@ while IFS=$'\t' read -r mode image; do
     env_file="$work/state/winebot/$name/runtime.env"
     [[ -f $env_file && ! -L $env_file && $(stat -c %a "$env_file") == 600 ]] || fail private_credentials
     cp "$env_file" "$work/saved-$mode.env"
+    owner_id=$(sed -n 's/^WINEBOT_OWNER_ID=//p' "$env_file")
+    [[ $owner_id =~ ^[0-9a-f]{48}$ ]] || fail controller_identity
+    control_directory=$(cd -P "$(dirname "$env_file")" && pwd)
+    owner_location=$(printf '%s\n' "$control_directory" | sha256sum | cut -c 1-64)
+    owner_marker=$(control_marker_id owner "$project" "$owner_id" "$image" "$owner_location") || fail owner_marker
     run_launcher status --name "$name" || fail "${mode}_status"
     first_container=$(running_container) || fail "${mode}_container_identity"
     probe_ports || fail "${mode}_published_ports"
@@ -249,6 +303,21 @@ while IFS=$'\t' read -r mode image; do
     docker_quiet exec --user 1000:1000 "$first_container" sh -eu -c \
         'test ! -e /userdata/published-launcher-proof.txt; printf "%s\n" "$1" > /userdata/published-launcher-proof.txt; sync /userdata/published-launcher-proof.txt' \
         sh "$fixture" || fail "${mode}_fixture_write"
+    # A second host control directory cannot seize this existing instance.
+    if launcher_in_state "$work/foreign-state" start --name "$name" --image "$image" \
+        --mode "$mode" --visual "$visual" --api-port "$api_port" --viewer-port "$viewer_port" \
+        >"$work/foreign-$mode.log" 2>&1; then
+        fail "${mode}_foreign_controller_accepted"
+    fi
+    grep -Fxq 'WINEBOT_RUNTIME stage=owner_mismatch' "$work/foreign-$mode.log" || fail "${mode}_foreign_refusal_reason"
+    [[ $(running_container) == "$first_container" ]] || fail "${mode}_foreign_controller_changed_container"
+    cmp -s "$env_file" "$work/saved-$mode.env" || fail "${mode}_foreign_controller_changed_credentials"
+    [[ $(control_marker_id owner "$project" "$owner_id" "$image" "$owner_location") == "$owner_marker" ]] || fail "${mode}_foreign_controller_changed_owner"
+    docker_quiet exec --user 1000:1000 "$first_container" python3 -c \
+        'import pathlib,sys; assert pathlib.Path("/userdata/published-launcher-proof.txt").read_bytes() == (sys.argv[1]+"\n").encode()' \
+        "$fixture" || fail "${mode}_foreign_controller_changed_state"
+    probe_ports || fail "${mode}_foreign_controller_disrupted_ports"
+    printf 'WINE11_PUBLISHED_LAUNCHER mode=%s stage=foreign_controller_refused result=pass\n' "$mode"
     run_launcher stop --name "$name" || fail "${mode}_stop"
     existing=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project") || fail project_inventory
     [[ -z $existing ]] || fail "${mode}_stop_incomplete"
@@ -268,5 +337,71 @@ while IFS=$'\t' read -r mode image; do
         "$fixture" || fail "${mode}_state_replay"
     run_launcher stop --name "$name" || fail "${mode}_final_stop"
     printf 'WINE11_PUBLISHED_LAUNCHER mode=%s stage=recreated_state_verified result=pass\n' "$mode"
+
+    # Preserve the positive journey above, then provoke an actual Wine
+    # quiescence failure in only this owned disposable fixture. Wine -k itself
+    # resumes SIGSTOP'ed servers, so a process stop alone is not this oracle.
+    run_launcher start --name "$name" || fail "${mode}_fault_start"
+    fault_container=$(running_container) || fail "${mode}_fault_identity"
+    [[ $fault_container != "$second_container" ]] || fail "${mode}_fault_not_recreated"
+    [[ -z $(docker_capture inspect --format '{{.HostConfig.PidMode}}' "$fault_container") ]] || fail "${mode}_fault_shared_pid_namespace"
+    if ! docker_quiet exec -i --user 1000:1000 "$fault_container" python3 - <<'PY'
+import os
+import subprocess
+from pathlib import Path
+
+assert os.getuid() == 1000
+prefix = Path("/wineprefix")
+assert prefix.is_dir() and not prefix.is_symlink()
+assert prefix.stat().st_uid == 1000 and (prefix / "system.reg").is_file()
+servers = []
+for directory in Path("/proc").iterdir():
+    if not directory.name.isdecimal() or int(directory.name) <= 1:
+        continue
+    try:
+        if directory.stat().st_uid == 1000 and (directory / "comm").read_text().strip() in {"wineserver", "wineserver64"}:
+            servers.append(int(directory.name))
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        continue
+assert len(servers) == 1
+os.chmod(prefix, 0)
+# Real Wine must fail to enter its prefix; no command or program is replaced.
+result = subprocess.run(["wineserver", "-k"], stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=3, check=False)
+assert result.returncode != 0
+os.kill(servers[0], 0)
+assert prefix.stat().st_mode & 0o777 == 0
+PY
+    then
+        fail "${mode}_quiesce_fault_not_established"
+    fi
+    if launcher_in_state "$work/state" stop --name "$name" >"$work/dirty-stop-$mode.log" 2>&1; then
+        fail "${mode}_unclean_stop_reported_clean"
+    fi
+    grep -Fxq 'WINEBOT_RUNTIME stage=stopped_unclean_restart_blocked' "$work/dirty-stop-$mode.log" || fail "${mode}_unclean_stop_reason"
+    running=$(docker_capture ps -q --no-trunc --filter "id=$fault_container") || fail "${mode}_fault_termination_inventory"
+    [[ -z $running ]] || fail "${mode}_fault_container_still_running"
+    existing=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project") || fail project_inventory
+    [[ -z $existing ]] || fail "${mode}_unclean_stop_incomplete"
+    cmp -s "$env_file" "$work/saved-$mode.env" || fail "${mode}_unclean_stop_changed_credentials"
+    [[ -d $control_directory/admission.blocked && ! -L $control_directory/admission.blocked \
+        && -d $control_directory/stop.requested && ! -L $control_directory/stop.requested ]] || fail "${mode}_admission_not_blocked"
+    control_marker_id stop "$project" "$owner_id" "$image" "$owner_location" >/dev/null || fail "${mode}_stop_marker_missing"
+    for volume in "${current_volumes[@]}"; do
+        owner=$(docker_capture volume inspect --format '{{index .Labels "io.winebot.fixture-owner"}}' "$volume") || fail "${mode}_unclean_state_not_retained"
+        [[ $owner == "$fixture_owner" ]] || fail "${mode}_unclean_state_ownership_changed"
+    done
+    if launcher_in_state "$work/state" start --name "$name" >"$work/blocked-start-$mode.log" 2>&1; then
+        fail "${mode}_unclean_restart_accepted"
+    fi
+    grep -Fxq 'WINEBOT_RUNTIME stage=admission_blocked' "$work/blocked-start-$mode.log" || fail "${mode}_blocked_restart_reason"
+    existing=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project") || fail project_inventory
+    [[ -z $existing ]] || fail "${mode}_blocked_restart_created_container"
+    docker_quiet run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user 1000:1000 \
+        -v "$project-userdata:/userdata:ro" --entrypoint python3 "$image" -c \
+        'import pathlib,sys; assert pathlib.Path("/userdata/published-launcher-proof.txt").read_bytes() == (sys.argv[1]+"\n").encode()' \
+        "$fixture" || fail "${mode}_unclean_stop_changed_state"
+    printf 'WINE11_PUBLISHED_LAUNCHER mode=%s stage=unclean_stop_terminated_and_blocked result=pass\n' "$mode"
 done <"$work/subjects"
 all_passed=1

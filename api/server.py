@@ -151,6 +151,16 @@ app = FastAPI(
     title="WineBot API",
     description="Internal API for controlling WineBot",
     lifespan=lifespan,
+    # Preserve the existing local evidence boundary after the framework upgrade.
+    # Ambient OpenTelemetry providers must not receive URLs, credentials, bodies
+    # or exception details from WineBot without a separately admitted exporter.
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    },
 )
 
 

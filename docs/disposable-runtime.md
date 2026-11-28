@@ -80,11 +80,24 @@ scripts/bin/winebot-runtime stop --name desktop
 scripts/bin/winebot-runtime start --name desktop
 ```
 
-Stop waits for Wine quiescence, removes the disposable containers/network, and
-retains every external volume. The next start creates new containers over the
-same state. The launcher never deletes volumes or recursively changes ownership
-of existing user files. Failed ownership inventory, bind-backed/aliased volumes
-or a foreign container using the same state refuse startup.
+Each instance is bound to its private control directory. Another directory using
+the same instance name is refused before it can replace credentials or write the
+existing volumes. Keep that directory in place for the life of the instance;
+copying credentials elsewhere does not transfer its ownership.
+
+Stop first attempts Wine quiescence, then terminates the verified containers
+through Docker even if Wine does not cooperate. A clean stop removes the
+disposable containers/network and retains every external volume. The next start
+creates new containers over the same state. The launcher never deletes volumes
+or recursively changes ownership of existing user files.
+
+An interrupted start, failed quiescence or uncertain termination blocks automatic
+restart and preserves the state for inspection. A failed stop command can
+therefore mean the container was terminated but its state has not been admitted
+for reuse. Do not remove the control reservations merely to bypass that result;
+use a new instance name for a fresh disposable experiment while the retained
+state is reconciled. Failed ownership inventory, bind-backed/aliased volumes or
+a foreign container using the same state also refuse startup.
 
 ## Data and network boundaries
 
@@ -108,7 +121,11 @@ Applications requiring external services
 need an explicitly reviewed network override. The workload receives neither a
 Docker socket nor the launcher's host control directory.
 
-The host launcher serializes local administration. It is **not** the separately
+The host launcher serializes administration within the Docker daemon and keeps
+its ownership and operation reservations outside the workload. These small
+reservation containers are never started and mount no data. They survive an
+ambiguous operation so another caller cannot silently take over its state.
+This is **not** the separately
 tracked protected lifecycle authority and does not establish hostile guest,
 multi-tenant, hypervisor or physical-device isolation. A Windows workload and
 WineBot API currently share a Linux user inside the container. Place hostile
@@ -185,7 +202,10 @@ source, credentials and user data are excluded from public publication.
 
 The published digests then pass through the actual user launcher: custom
 loopback ports, observer access, stop, saved-name restart, unchanged credentials,
-and exact persistent bytes in a newly created container. This produces
+and exact persistent bytes in a newly created container. A second private
+control directory must be refused without changing the running instance.
+A real failure of Wine quiescence must still terminate the scoped container,
+retain its volumes and block restart. This produces
 `deployment.json` only after owned fixture cleanup also succeeds.
 
 Read the exact run's `qualification.json`, `publication.json` and
