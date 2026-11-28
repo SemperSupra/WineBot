@@ -67,6 +67,7 @@ services:
       SCREEN: 1280x720x24
       WINEARCH: win64
       MODE: interactive
+      WINEBOT_RUNTIME_MODE: ${WINEBOT_RUNTIME_MODE:-instrumented}
       BUILD_INTENT: rel
       # 30-start-services.sh launches the API only when explicitly enabled.
       # Keep the private token-file healthcheck authenticated, never bypass it.

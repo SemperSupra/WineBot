@@ -1,0 +1,16 @@
+# Optional overlay for an independently admitted compatible portable provider.
+# The directory must directly contain wininspectd.exe and wininspect.exe.
+# Mounting a payload does not establish its provenance or wire compatibility.
+services:
+  winebot:
+    environment:
+      WINEBOT_RUNTIME_MODE: instrumented
+      WINEBOT_WININSPECT_ENABLED: "1"
+      WINEBOT_WININSPECT_DIR: /opt/winebot/providers/wininspect
+    volumes:
+      - type: bind
+        source: ${WINEBOT_WININSPECT_PROVIDER_DIRECTORY:?provide a verified portable provider directory}
+        target: /opt/winebot/providers/wininspect
+        read_only: true
+        bind:
+          create_host_path: false

@@ -824,6 +824,8 @@
     #app { overflow: hidden; }
     #control-panel { flex: 0 0 350px; min-width: 0; padding: 20px; gap: 14px; }
     .panel-header { align-items: center; gap: 16px; }
+    .runtime-summary { display: flex; flex-wrap: wrap; gap: 6px; }
+    #runtime-mode-note { margin: 8px 0 12px; line-height: 1.4; }
     .panel-header h1 { font-size: 1.3rem; }
     .mode-toggle { text-transform: none; letter-spacing: normal; font-size: 0.8rem; }
     .mode-toggle input { accent-color: var(--accent); width: 18px; height: 18px; }
@@ -844,7 +846,7 @@
     .vnc-toolbar:focus-within { opacity: 1; }
     .skip-link { position: fixed; top: -100px; left: 12px; z-index: 2400; padding: 12px; background: var(--panel); color: var(--text); }
     .skip-link:focus { top: 12px; }
-    #agent-control-banner { position: static; transform: none; border-radius: 0; box-shadow: none; text-align: center; font-size: 0.85rem; letter-spacing: normal; text-transform: none; color: var(--text); animation: none; }
+    #agent-control-banner { position: static; z-index: auto; transform: none; border-radius: 0; box-shadow: none; text-align: center; font-size: 0.85rem; letter-spacing: normal; text-transform: none; color: var(--text); animation: none; }
     #toast-container { max-width: calc(100vw - 24px); }
     .toast { min-width: 0; width: min(450px, calc(100vw - 24px)); }
     #log-console { flex: 0 0 auto; min-height: 0; max-height: 220px; }
@@ -867,8 +869,9 @@
     }
     @media (max-width: 980px) {
       #vnc-viewport { min-height: 0; }
-      #control-panel { width: min(88vw, 380px); max-width: none; padding-top: 72px; }
+      #control-panel { top: 68px; width: min(88vw, 380px); max-width: none; padding-top: 20px; }
       .session-heading { padding-right: 110px; min-height: 72px; }
+      #agent-control-banner { padding-right: 110px; text-align: left; }
       .mobile-menu-btn { position: fixed; top: 12px; right: 12px; width: auto; height: 44px; border-radius: 8px; }
       .mobile-menu-btn::before { content: none; }
       .badge-grid { grid-template-columns: 1fr; }
@@ -895,6 +898,7 @@
           </div>
           <div class="vnc-overlay vnc-overlay-right">
             <div class="badge" id="badge-version">...</div>
+            <div class="badge warn hidden" id="badge-release-channel" title="This image reports candidate status.">Candidate</div>
           </div>
         </header>
         <div id="vnc-container" tabindex="-1" aria-label="Remote desktop display" aria-describedby="desktop-accessibility-note">
@@ -937,6 +941,11 @@
       </div>
 
       <div id="system-summary">
+          <div class="runtime-summary" role="status" aria-live="polite">
+            <span id="runtime-mode-badge" class="badge compact">Mode: checking</span>
+            <span id="runtime-provider-badge" class="badge compact">WinInspect: checking</span>
+          </div>
+          <p id="runtime-mode-note" class="hint">Checking available runtime capabilities.</p>
           <div class="summary-card" id="health-summary-card">
               <div class="summary-icon" id="health-summary-icon">●</div>
               <div class="summary-text">
@@ -1008,7 +1017,7 @@
           </div>
           <div class="config-block dev-only">
             <label class="toggle">
-              <input type="checkbox" id="vnc-trace-input" />
+              <input type="checkbox" id="vnc-trace-input" disabled />
               <span>Trace Input (client)</span>
             </label>
             <div class="hint">Log client-side mouse/key events to help diagnose input issues.</div>
@@ -1077,11 +1086,12 @@
 
           <div id="recording-panel" style="margin-top: 14px;">
             <div class="section-title">Recording</div>
-          <div class="button-row">
-            <button id="btn-record-start">Start</button>
-            <button id="btn-record-pause" class="warn">Pause</button>
-            <button id="btn-record-resume" class="secondary">Resume</button>
-            <button id="btn-record-stop" class="danger">Stop</button>
+            <p id="recording-availability" class="hint">Checking recording availability.</p>
+          <div class="button-row" aria-describedby="recording-availability">
+            <button id="btn-record-start" disabled>Start</button>
+            <button id="btn-record-pause" class="warn" disabled>Pause</button>
+            <button id="btn-record-resume" class="secondary" disabled>Resume</button>
+            <button id="btn-record-stop" class="danger" disabled>Stop</button>
           </div>
           </div>
         </div>
@@ -1235,7 +1245,10 @@
     }
     mobileMenuToggle.addEventListener("click", () => setDrawerOpen(!controlPanel.classList.contains("open"), true));
     drawerBackdrop.addEventListener("click", () => setDrawerOpen(false, true));
-    narrowViewport.addEventListener("change", () => setDrawerOpen(false));
+    narrowViewport.addEventListener("change", () => {
+      const wasInPanel = controlPanel.contains(document.activeElement);
+      setDrawerOpen(false, narrowViewport.matches && wasInPanel);
+    });
     document.getElementById("skip-controls").addEventListener("click", (event) => {
       event.preventDefault();
       if (narrowViewport.matches) setDrawerOpen(true);
@@ -1404,6 +1417,11 @@
     const recordResumeBtn = document.getElementById("btn-record-resume");
     const recordStopBtn = document.getElementById("btn-record-stop");
     const recordingPanel = document.getElementById("recording-panel");
+    const recordingAvailability = document.getElementById("recording-availability");
+    let runtimeMode = null;
+    let displayedVersion = null;
+    let runtimeSourceRevision = null;
+    let runtimeReleaseChannel = "unknown";
     const artifactsList = document.getElementById("artifacts-list");
     const apiMethodSelect = document.getElementById("api-method");
     const apiPathInput = document.getElementById("api-path");
@@ -2044,6 +2062,48 @@
       agentControlBanner.style.display = "block";
     }
 
+    function updateBuildLabel() {
+      const badge = document.getElementById("badge-version");
+      const source = runtimeSourceRevision ? ` · ${runtimeSourceRevision.slice(0, 8)}` : "";
+      badge.textContent = `Build ${displayedVersion || "unknown"}${source}`;
+      badge.title = runtimeSourceRevision
+        ? `Runtime-reported source ${runtimeSourceRevision}; release channel: ${runtimeReleaseChannel}.`
+        : `Runtime-reported release channel: ${runtimeReleaseChannel}.`;
+      document.getElementById("badge-release-channel").classList.toggle("hidden", runtimeReleaseChannel !== "candidate");
+    }
+
+    function updateRuntimeSummary(data) {
+      runtimeSourceRevision = /^[a-fA-F0-9]{40}$/.test(data?.source_revision || "") ? data.source_revision : null;
+      runtimeReleaseChannel = ["candidate", "release", "development", "unknown"].includes(data?.release_channel) ? data.release_channel : "unknown";
+      updateBuildLabel();
+      runtimeMode = data?.contract === "winebot.runtime/1" && ["runtime", "instrumented"].includes(data.mode) ? data.mode : null;
+      const modeBadge = document.getElementById("runtime-mode-badge");
+      const providerBadge = document.getElementById("runtime-provider-badge");
+      const note = document.getElementById("runtime-mode-note");
+      if (!runtimeMode) {
+        setBadge(modeBadge, "Mode: unavailable", "warn");
+        setBadge(providerBadge, "WinInspect: unknown", "warn");
+        note.textContent = "Runtime capabilities are unavailable.";
+      } else if (runtimeMode === "runtime") {
+        setBadge(modeBadge, "Mode: Runtime");
+        setBadge(providerBadge, "WinInspect: off");
+        note.textContent = "Extra recording and tracing are off in Runtime mode.";
+      } else {
+        setBadge(modeBadge, "Mode: Instrumented");
+        const labels = {
+          "disabled": "off", "not-installed": "not installed", "stopped": "stopped",
+          "wire-compatible": "compatible protocol", "incompatible": "incompatible",
+          "unavailable": "unavailable"
+        };
+        const state = data.wininspect?.state;
+        setBadge(providerBadge, `WinInspect: ${labels[state] || "unknown"}`, state === "incompatible" ? "error" : "warn");
+        note.textContent = state === "wire-compatible"
+          ? "Protocol matched; WinInspect event delivery is not yet verified."
+          : "Instrumentation is selected. WinInspect is not ready for observation.";
+      }
+      vncTraceToggle.disabled = runtimeMode !== "instrumented" && !vncTraceToggle.checked;
+    }
+
     async function updateDashboard() {
       if (!versionLoaded) updateVersion();
       try {
@@ -2055,10 +2115,11 @@
           apiFetch("/health/storage"),
           apiFetch("/lifecycle/status"),
           apiFetch("/lifecycle/events?limit=6"),
-          apiFetch("/input/trace/client/status")
+          apiFetch("/input/trace/client/status"),
+          apiFetch("/health/runtime")
         ]);
 
-        const [healthRes, x11Res, windowsRes, recordingRes, storageRes, lifecycleRes, eventsRes, clientTraceRes] =
+        const [healthRes, x11Res, windowsRes, recordingRes, storageRes, lifecycleRes, eventsRes, clientTraceRes, runtimeRes] =
           results.map((result) => (result.status === "fulfilled" ? result.value : null));
 
         const healthData = healthRes ? await safeJson(healthRes) : null;
@@ -2066,6 +2127,7 @@
         const x11Data = x11Res ? await safeJson(x11Res) : null;
 
         refreshHealthSummary(healthData, lifecycleData, x11Data);
+        updateRuntimeSummary(runtimeRes?.ok ? await safeJson(runtimeRes) : null);
         
         // Fetch control state if session is active
         let controlState = null;
@@ -2162,8 +2224,13 @@
           const running = data.recorder_running === true;
           const state = data.state || (running ? "recording" : "idle");
           setBadge(badgeRecording, `/health/recording: ${state}`, running ? "ok" : "warn");
-          const enabled = data.enabled !== false;
-          recordingPanel.style.display = enabled ? "" : "none";
+          const enabled = data.enabled === true && runtimeMode === "instrumented";
+          recordingPanel.style.display = "";
+          recordingAvailability.textContent = runtimeMode === "runtime"
+            ? "Recording requires Instrumented mode."
+            : runtimeMode !== "instrumented" ? "Runtime capabilities are unavailable."
+            : data.enabled !== true ? "Recording is disabled in this runtime configuration."
+            : "Recording is available for this session.";
           if (statusSnapshot.recordingEnabled !== enabled) {
             logMessage("info", `Recording ${enabled ? "enabled" : "disabled"}.`);
           }
@@ -2172,31 +2239,26 @@
             logMessage("info", `Recording state: ${state}.`);
           }
           statusSnapshot.recordingState = state;
-          if (!enabled) {
-            recordStartBtn.disabled = true;
-            recordPauseBtn.disabled = true;
-            recordResumeBtn.disabled = true;
-            recordStopBtn.disabled = true;
-            // Recording disabled; keep updating the rest of the dashboard.
-          }
-          recordStartBtn.disabled = running;
+          recordStartBtn.disabled = !enabled || running;
+          // Keep stop available for recovery if a recorder is already running.
           recordStopBtn.disabled = !running;
-          if (state === "paused") {
-            recordPauseBtn.disabled = true;
-            recordResumeBtn.disabled = false;
-          } else {
-            recordPauseBtn.disabled = !running;
-            recordResumeBtn.disabled = true;
-          }
+          recordPauseBtn.disabled = !enabled || !running || state === "paused";
+          recordResumeBtn.disabled = !enabled || state !== "paused";
         } else if (recordingRes) {
           const label = recordingRes.status === 403 ? "auth required" : recordingRes.status;
           setBadge(badgeRecording, `/health/recording: ${label}`, recordingRes.status === 403 ? "warn" : "error");
-          recordStartBtn.disabled = false;
+          recordStartBtn.disabled = true;
           recordPauseBtn.disabled = true;
           recordResumeBtn.disabled = true;
           recordStopBtn.disabled = true;
+          recordingAvailability.textContent = "Recording status is unavailable.";
         } else {
           setBadge(badgeRecording, `/health/recording: error`, "error");
+          recordStartBtn.disabled = true;
+          recordPauseBtn.disabled = true;
+          recordResumeBtn.disabled = true;
+          recordStopBtn.disabled = true;
+          recordingAvailability.textContent = "Recording status is unavailable.";
         }
 
         if (clientTraceRes && clientTraceRes.ok && clientTraceData) {
@@ -2205,6 +2267,7 @@
             vncTraceEnabled = enabled;
             vncTraceToggle.checked = enabled;
           }
+          vncTraceToggle.disabled = runtimeMode !== "instrumented" && !enabled;
         }
 
         if (storageRes && storageRes.ok && storageData) {
@@ -2586,7 +2649,8 @@
     function syncViewerControls() {
       document.getElementById("toolbar-scale").setAttribute("aria-pressed", String(vncScaleToggle.checked));
       document.getElementById("toolbar-viewonly").setAttribute("aria-pressed", String(vncViewOnlyToggle.checked));
-      if (rfbInstance) rfbInstance.clipViewport = !vncScaleToggle.checked;
+      // noVNC clipViewport=false provides scrolling for an unscaled oversized desktop.
+      if (rfbInstance) rfbInstance.clipViewport = false;
     }
 
     function initViewerPresentation() {
@@ -2768,7 +2832,7 @@
         rfbInstance.viewOnly = vncViewOnlyToggle.checked;
         rfbInstance.scaleViewport = vncScaleToggle.checked;
         rfbInstance.resizeSession = false;
-        rfbInstance.clipViewport = !vncScaleToggle.checked;
+        rfbInstance.clipViewport = false;
         rfbInstance.addEventListener("connect", () => {
           clearTimeout(connectionTimeout);
           setBadge(badgeVnc, "connected", "ok");
@@ -2913,13 +2977,13 @@
     let versionLoaded = false;
     async function updateVersion() {
       if (versionLoaded) return;
-      const badgeVersion = document.getElementById("badge-version");
       try {
         const res = await apiFetch("/version");
         if (res && res.ok) {
           const data = await res.json();
           if (data && data.version) {
-            badgeVersion.textContent = `Release ${data.version}`;
+            displayedVersion = String(data.version);
+            updateBuildLabel();
             versionLoaded = true;
           }
         }

@@ -54,7 +54,7 @@ x-winebot-base: &winebot_base
     dockerfile: docker/Dockerfile
     target: intent-${BUILD_INTENT:-rel}
     args:
-      BASE_IMAGE: ${BASE_IMAGE:-ghcr.io/sempersupra/winebot-base:base-2026-05-04}
+      BASE_IMAGE: ${BASE_IMAGE:-winebot-base:wine11-ci}
       VCS_REF: ${VCS_REF:-local}
       BUILD_DATE: ${BUILD_DATE:-local}
       SOURCE_REPO: ${SOURCE_REPO:-https://github.com/sempersupra/winebot}
@@ -75,6 +75,7 @@ services:
     environment:
       <<: *winebot_env
       MODE: headless
+      WINEBOT_RUNTIME_MODE: ${WINEBOT_RUNTIME_MODE:-instrumented}
       WINEBOT_INSTANCE_CONTROL_MODE: ${WINEBOT_INSTANCE_CONTROL_MODE:-agent-only}
       WINEBOT_SESSION_CONTROL_MODE: ${WINEBOT_SESSION_CONTROL_MODE:-agent-only}
       WINEBOT_ALLOW_HEADLESS_HYBRID: ${WINEBOT_ALLOW_HEADLESS_HYBRID:-0}
@@ -101,6 +102,7 @@ services:
     environment:
       <<: *winebot_env
       MODE: interactive
+      WINEBOT_RUNTIME_MODE: ${WINEBOT_RUNTIME_MODE:-instrumented}
       WINEBOT_RECORD: ${WINEBOT_RECORD:-1}
       WINEBOT_INSTANCE_CONTROL_MODE: ${WINEBOT_INSTANCE_CONTROL_MODE:-hybrid}
       WINEBOT_SESSION_CONTROL_MODE: ${WINEBOT_SESSION_CONTROL_MODE:-hybrid}

@@ -70,10 +70,8 @@ jobs:
         with:
           go-version-file: cmd/installer-capture/go.mod
           cache: false
-      - name: Install distribution Wine for rights-cleared fixture only
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends wine wine64 xvfb xauth
+      - name: Build pinned Wine 11 fixture runtime
+        run: bash scripts/ci/build-wine11-base.sh
       - name: Execute original installer, replay separate recipe, compare Wine postconditions
         shell: bash
         env:
@@ -93,7 +91,14 @@ jobs:
           (cd cmd/windows-installer-fixture && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/original.exe" .)
           (cd cmd/windows-recipe-replayer && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/replay.exe" .)
           (cd cmd/installer-capture && go build -trimpath -o "$work/capture" .)
-          xvfb-run -a /bin/bash -euo pipefail -c '
+          mkdir -p "$work/home"
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -v "$work:$work" -e "HOME=$work/home" -e USER=winebot -e LOGNAME=winebot \
+            -e WORK -e WINEPREFIX -e WINEARCH -e WINEDEBUG -e WINEDLLOVERRIDES \
+            -e WINEBOT_FIXTURE_PERMIT -e WIN_FIXTURE \
+            --entrypoint xvfb-run "$BASE_IMAGE" -a /bin/bash -euo pipefail -c '
             timeout 180 wineboot -u >/dev/null 2>&1
             wineserver -k >/dev/null 2>&1 || true
             cp "$WINEPREFIX/user.reg" "$WORK/base.reg"

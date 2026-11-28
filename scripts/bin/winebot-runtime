@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Host-side launcher. Never run this inside the Wine workload or mount its
+# private control directory/docker socket into that workload.
+set -euo pipefail
+umask 077
+usage() {
+  cat <<'EOF'
+WineBot prebuilt disposable runtime (Linux amd64, Linux VM or WSL2 Docker host)
+
+Usage: scripts/bin/winebot-runtime start|stop|status|credentials [options]
+  --name NAME          Instance name (default: desktop)
+  --image REF@sha256:DIGEST  Exact qualified image; required on first start
+  --mode runtime|instrumented  Must match the selected image (default: runtime)
+  --visual human|cv    Human 144 DPI or reproducible CV 96 DPI (default: human)
+  --api-port PORT      Loopback API/dashboard port (default: 8000)
+  --viewer-port PORT   Loopback noVNC port (default: 6080)
+
+Start pulls the prebuilt image, creates private credentials and separate named
+state volumes, then waits for health. Stop preserves every state volume.
+Use a NEW name for independent disposable experiments. No command deletes data.
+The credentials command prints this instance's secrets only to your terminal.
+This host launcher serializes local administration; it is not a guest-accessible
+security authority or a claim of hostile-workload isolation.
+EOF
+}
+fail() { printf 'WINEBOT_RUNTIME stage=%s\n' "$1" >&2; exit 2; }
+[[ ${1:-} != --help && ${1:-} != -h ]] || { usage; exit 0; }
+action=${1:-}; shift || true
+case "$action" in start|stop|status|credentials) ;; *) usage >&2; exit 2 ;; esac
+name=desktop
+image=${WINEBOT_RUNTIME_IMAGE:-}
+mode=${WINEBOT_RUNTIME_MODE:-runtime}
+visual=human
+mode_requested=0
+visual_requested=0
+api_port_requested=0
+viewer_port_requested=0
+api_port=${WINEBOT_API_PORT:-8000}
+viewer_port=${WINEBOT_VIEWER_PORT:-6080}
+while (($#)); do
+  (($# >= 2)) || fail missing_option_value
+  case "$1" in
+    --name) name=$2 ;;
+    --image) image=$2 ;;
+    --mode) mode=$2; mode_requested=1 ;;
+    --visual) visual=$2; visual_requested=1 ;;
+    --api-port) api_port=$2; api_port_requested=1 ;;
+    --viewer-port) viewer_port=$2; viewer_port_requested=1 ;;
+    *) fail unknown_option ;;
+  esac
+  shift 2
+done
+[[ $name =~ ^[a-z][a-z0-9-]{1,39}$ ]] || fail invalid_instance_name
+case "$mode" in runtime|instrumented) ;; *) fail invalid_mode ;; esac
+case "$visual" in human) dpi=144 ;; cv) dpi=96 ;; *) fail invalid_visual_profile ;; esac
+for port in "$api_port" "$viewer_port"; do
+  [[ $port =~ ^[0-9]{2,5}$ ]] && ((10#$port >= 1024 && 10#$port <= 65535)) || fail invalid_port
+done
+[[ $api_port != "$viewer_port" ]] || fail duplicate_port
+script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd "$script_dir/../.." && pwd)
+compose_file="$repo_root/compose/disposable.yml"
+[[ -f $compose_file ]] || fail compose_unavailable
+state_base=${XDG_STATE_HOME:-"$HOME/.local/state"}
+control_dir="$state_base/winebot/$name"
+[[ ! -L $state_base && ! -L $state_base/winebot && ! -L $control_dir ]] || fail control_symlink
+mkdir -p "$control_dir"
+[[ $(stat -c %u "$control_dir") == "$(id -u)" ]] || fail control_owner
+chmod 700 "$control_dir"
+env_file="$control_dir/runtime.env"
+[[ ! -L $env_file && ! -L $control_dir/operation.lock ]] || fail control_symlink
+command -v flock >/dev/null || fail host_flock_unavailable
+exec 9>"$control_dir/operation.lock"
+flock -n 9 || fail operation_in_progress
+
+if [[ $action == start && ! -e $env_file ]]; then
+  [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+  token() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
+  temporary=$(mktemp "$control_dir/runtime.env.XXXXXX")
+  {
+    printf 'WINEBOT_RUNTIME_IMAGE=%s\nWINEBOT_RUNTIME_MODE=%s\n' "$image" "$mode"
+    printf 'WINEBOT_PROJECT_NAME=winebot-%s\n' "$name"
+    printf 'WINEBOT_DPI=%s\nWINEBOT_API_PORT=%s\nWINEBOT_VIEWER_PORT=%s\n' "$dpi" "$api_port" "$viewer_port"
+    printf 'WINEBOT_API_TOKEN=%s\nWINEBOT_API_READONLY_TOKEN=%s\nWINEBOT_VNC_PASSWORD=%s\n' "$(token)" "$(token)" "$(token)"
+    for suffix in PREFIX HOME CONFIG USERDATA ARTIFACT SHARED; do
+      printf 'WINEBOT_%s_VOLUME=winebot-%s-%s\n' "$suffix" "$name" "${suffix,,}"
+    done
+  } >"$temporary"
+  chmod 600 "$temporary"
+  mv "$temporary" "$env_file"
+fi
+[[ -f $env_file && ! -L $env_file && $(stat -c %u "$env_file") == "$(id -u)" && $(stat -c %a "$env_file") == 600 ]] || fail credentials_unavailable
+if [[ $action == credentials ]]; then
+  cat "$env_file"
+  exit 0
+fi
+# Read data, never source a shell program from a mutable environment file.
+requested_image=$image
+while IFS= read -r line; do
+  [[ $line =~ ^WINEBOT_[A-Z_]+=[a-zA-Z0-9_./:@-]+$ ]] || fail invalid_private_configuration
+  export "$line"
+done <"$env_file"
+if [[ $action == start && -n $requested_image && $requested_image != "$WINEBOT_RUNTIME_IMAGE" ]]; then
+  fail image_change_requires_new_instance
+fi
+if [[ $action == start ]]; then
+  [[ $mode_requested == 0 || $mode == "$WINEBOT_RUNTIME_MODE" ]] || fail mode_change_requires_new_instance
+  [[ $visual_requested == 0 || $dpi == "$WINEBOT_DPI" ]] || fail visual_change_requires_new_instance
+  [[ $api_port_requested == 0 || $api_port == "$WINEBOT_API_PORT" ]] || fail port_change_requires_new_instance
+  [[ $viewer_port_requested == 0 || $viewer_port == "$WINEBOT_VIEWER_PORT" ]] || fail port_change_requires_new_instance
+fi
+[[ $WINEBOT_RUNTIME_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+command -v docker >/dev/null || fail docker_unavailable
+docker compose version >/dev/null 2>&1 || fail compose_unavailable
+compose=(docker compose --env-file "$env_file" -f "$compose_file")
+
+if [[ $action == start ]]; then
+  docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
+  actual_mode=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
+  [[ $actual_mode == "$WINEBOT_RUNTIME_MODE" ]] || fail image_mode_mismatch
+  declare -A mounts=()
+  # Reject bind-backed volumes, aliases and any foreign container that could
+  # write the same prefix. State-init in this same Compose project is allowed.
+  for variable in WINEBOT_PREFIX_VOLUME WINEBOT_HOME_VOLUME WINEBOT_CONFIG_VOLUME WINEBOT_USERDATA_VOLUME WINEBOT_ARTIFACT_VOLUME WINEBOT_SHARED_VOLUME; do
+    volume=${!variable}
+    [[ $volume =~ ^winebot-[a-z0-9-]+$ ]] || fail invalid_volume_name
+    docker volume inspect "$volume" >/dev/null 2>&1 || docker volume create "$volume" >/dev/null
+    driver=$(docker volume inspect --format '{{.Driver}}' "$volume")
+    options=$(docker volume inspect --format '{{json .Options}}' "$volume")
+    mount=$(docker volume inspect --format '{{.Mountpoint}}' "$volume")
+    [[ $driver == local && ( $options == null || $options == '{}' ) && $mount == /* && $mount != / && -z ${mounts[$mount]:-} ]] || fail volume_alias_or_driver
+    mounts[$mount]=1
+    inventory=$(docker ps -aq --filter "volume=$volume") || fail volume_user_inventory_unavailable
+    while IFS= read -r container; do
+      [[ -n $container ]] || continue
+      project=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container")
+      [[ $project == "$WINEBOT_PROJECT_NAME" ]] || fail foreign_volume_user
+    done <<<"$inventory"
+  done
+  "${compose[@]}" up -d --wait --wait-timeout 360 || fail runtime_start_failed
+  printf 'WineBot ready: http://127.0.0.1:%s/ui\n' "$WINEBOT_API_PORT"
+  printf 'Credential file: %s\n' "$env_file"
+elif [[ $action == stop ]]; then
+  # Quiesce Wine before container teardown. A missing/not-running runtime is
+  # allowed; a failed quiesce of a running instance is not hidden.
+  cid=$("${compose[@]}" ps -q winebot)
+  if [[ -n $cid && $(docker inspect --format '{{.State.Running}}' "$cid") == true ]]; then
+    timeout -k 5s 35s docker exec "$cid" sh -c 'wineserver -k && wineserver -w' >/dev/null 2>&1 || fail wine_quiesce_failed
+  fi
+  "${compose[@]}" down --timeout 30
+  echo 'WineBot stopped; all external state volumes retained.'
+else
+  "${compose[@]}" ps
+fi

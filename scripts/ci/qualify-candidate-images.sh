@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Build and exercise the exact two disposable images. Only synthetic app data
+# is created; logs stay on this disposable runner and are never auto-uploaded.
+set -euo pipefail
+export DOCKER_BUILD_RECORD_UPLOAD=false
+fail() { printf 'WINE11_CANDIDATE stage=%s result=fail\n' "$1" >&2; exit 1; }
+[[ "${GITHUB_ACTIONS:-}" == true ]] || fail runner_required
+[[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ ]] || fail invalid_run
+[[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] || fail invalid_attempt
+source_sha="$(git rev-parse HEAD)"
+[[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || fail invalid_source
+if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
+    [ "$source_sha" = "${GITHUB_SHA:-}" ] || fail source_event_mismatch
+else
+    [ "$source_sha" = "${CANDIDATE_SOURCE_SHA:-}" ] || fail source_event_mismatch
+fi
+git diff --quiet --exit-code || fail modified_source
+work="$(mktemp -d)"
+created_volumes=()
+project=""
+cleanup() {
+    if [ -n "$project" ]; then
+        docker compose -p "$project" -f compose/disposable.yml down --remove-orphans >/dev/null 2>&1 || true
+    fi
+    for volume in "${created_volumes[@]}"; do
+        docker volume rm "$volume" >/dev/null 2>&1 || true
+    done
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir -p artifacts/candidate-images
+build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+build_failure() {
+    python3 scripts/ci/project-candidate-build-log.py "$2" || true
+    fail "$1"
+}
+probe_failure() {
+    sed -nE '/^WINE11_CANDIDATE_PROBE category=[A-Za-z]+ line=[0-9]{1,6}$/p' "$2" | head -n 3
+    fail "$1"
+}
+docker build --file docker/base.Dockerfile --target runtime \
+    --tag winebot-base:candidate . >"$work/base-build.log" 2>&1 || build_failure base_build "$work/base-build.log"
+for mode in runtime instrumented; do
+    docker build --file docker/Dockerfile --target "intent-$mode" \
+        --build-arg BASE_IMAGE=winebot-base:candidate \
+        --build-arg "VCS_REF=$source_sha" --build-arg "BUILD_DATE=$build_date" \
+        --build-arg SOURCE_REPO=https://github.com/SemperSupra/WineBot \
+        --tag "winebot:candidate-$mode" . >"$work/$mode-build.log" 2>&1 || build_failure "${mode}_build" "$work/$mode-build.log"
+done
+
+runtime_id="$(docker image inspect --format '{{.Id}}' winebot:candidate-runtime)"
+instrumented_id="$(docker image inspect --format '{{.Id}}' winebot:candidate-instrumented)"
+runtime_bytes="$(docker image inspect --format '{{.Size}}' winebot:candidate-runtime)"
+instrumented_bytes="$(docker image inspect --format '{{.Size}}' winebot:candidate-instrumented)"
+[[ "$runtime_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail runtime_identity
+[[ "$instrumented_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail instrumented_identity
+[[ "$runtime_bytes" =~ ^[0-9]+$ && "$instrumented_bytes" =~ ^[0-9]+$ ]] || fail size_unavailable
+(( runtime_bytes < instrumented_bytes )) || fail mode_size_regression
+# Keep an explicit generous ceiling; actual measurements are in the receipt.
+(( runtime_bytes <= 3500000000 && instrumented_bytes <= 4000000000 )) || fail size_budget
+
+for mode in runtime instrumented; do
+    project="winebot-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$mode"
+    export WINEBOT_RUNTIME_IMAGE="$(docker image inspect --format '{{.Id}}' "winebot:candidate-$mode")"
+    export WINEBOT_RUNTIME_MODE="$mode"
+    export WINEBOT_PREFIX_VOLUME="$project-prefix"
+    export WINEBOT_HOME_VOLUME="$project-home"
+    export WINEBOT_CONFIG_VOLUME="$project-config"
+    export WINEBOT_USERDATA_VOLUME="$project-userdata"
+    export WINEBOT_ARTIFACT_VOLUME="$project-artifacts"
+    export WINEBOT_SHARED_VOLUME="$project-shared"
+    # These are disposable public-fixture credentials, not account secrets.
+    export WINEBOT_API_TOKEN=synthetic-candidate-writer-local-only
+    export WINEBOT_API_READONLY_TOKEN=synthetic-candidate-observer-local-only
+    export WINEBOT_VNC_PASSWORD=synthetic-candidate-vnc-local-only
+    volumes=("$WINEBOT_PREFIX_VOLUME" "$WINEBOT_HOME_VOLUME" "$WINEBOT_CONFIG_VOLUME"
+        "$WINEBOT_USERDATA_VOLUME" "$WINEBOT_ARTIFACT_VOLUME" "$WINEBOT_SHARED_VOLUME")
+    for volume in "${volumes[@]}"; do
+        if docker volume inspect "$volume" >/dev/null 2>&1; then fail occupied_volume; fi
+        docker volume create "$volume" >/dev/null || fail create_volume
+        created_volumes+=("$volume")
+    done
+    compose=(docker compose -p "$project" -f compose/disposable.yml)
+    "${compose[@]}" config --quiet >/dev/null 2>&1 || fail compose_contract
+    if ! "${compose[@]}" up --no-build --detach --wait --wait-timeout 240 winebot >"$work/start.log" 2>&1; then
+        "${compose[@]}" logs --no-color --tail 200 winebot 2>&1 |
+            docker run --rm -i --network none --read-only --cap-drop ALL \
+              --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" \
+              /scripts/ci/classify-startup-logs.py || true
+        fail "${mode}_startup"
+    fi
+    cid="$("${compose[@]}" ps -q winebot)"
+    [ -n "$cid" ] || fail container_missing
+    [ "$(docker inspect --format '{{.Image}}' "$cid")" = "$WINEBOT_RUNTIME_IMAGE" ] || fail wrong_image
+    [ "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$cid")" = true ] || fail mutable_root
+    [ "$(docker inspect --format '{{.Config.User}}' "$cid")" = 1000:1000 ] || fail root_identity
+    [ "$(docker inspect --format '{{json .HostConfig.CapDrop}}' "$cid")" = '["ALL"]' ] || fail capabilities
+    # Host networking here observes the host-published loopback endpoints;
+    # the application container retains its isolated internal network.
+    docker run --rm -i --network host --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user 1000:1000 \
+        -e WINEBOT_API_PORT -e WINEBOT_VIEWER_PORT -e WINEBOT_API_READONLY_TOKEN \
+        -e WINEBOT_RUNTIME_MODE -e "CANDIDATE_SOURCE_SHA=$source_sha" \
+        --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" - \
+        < tests/qualification/candidate_host_probe.py || fail "${mode}_host_ports"
+    for phase in health journey; do
+        if ! docker exec -i "$cid" python3 - "$mode" "$phase" \
+            < tests/qualification/candidate_runtime_probe.py >"$work/probe.log" 2>&1; then
+            probe_failure "${mode}_${phase}" "$work/probe.log"
+        fi
+        printf 'WINE11_CANDIDATE mode=%s phase=%s result=pass\n' "$mode" "$phase"
+    done
+    docker cp "$cid:/artifacts/candidate-$mode.png" "artifacts/candidate-images/$mode.png" >/dev/null 2>&1 || fail screenshot_copy
+    screenshot="artifacts/candidate-images/$mode.png"
+    screenshot_bytes="$(stat -c %s "$screenshot")"
+    (( screenshot_bytes <= 256000 )) || fail screenshot_public_limit
+    screenshot_sha="$(sha256sum "$screenshot" | cut -c 1-64)"
+    printf 'WINE11_CANDIDATE_SCREENSHOT name=%s.png bytes=%s sha256=%s base64=' "$mode" "$screenshot_bytes" "$screenshot_sha"
+    base64 -w 0 "$screenshot"
+    printf '\n'
+    # Exercise abrupt disposable runtime loss with the exact same persistent
+    # external volumes. No production container or foreign volume is touched.
+    "${compose[@]}" kill -s SIGKILL winebot >/dev/null 2>&1 || fail fault_injection
+    [ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 137 ] || fail fault_not_observed
+    "${compose[@]}" up --no-build --force-recreate --detach --wait --wait-timeout 240 winebot \
+        >"$work/recreate.log" 2>&1 || fail recreate
+    cid="$("${compose[@]}" ps -q winebot)"
+    if ! docker exec -i "$cid" python3 - "$mode" replay \
+        < tests/qualification/candidate_runtime_probe.py >"$work/replay.log" 2>&1; then
+        probe_failure "${mode}_replay" "$work/replay.log"
+    fi
+    printf 'WINE11_CANDIDATE mode=%s phase=replay result=pass\n' "$mode"
+    "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || fail teardown
+    project=""
+done
+
+cat > artifacts/candidate-images/qualification.json <<EOF
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","post-stop-input-denial","synthetic-desktop-screenshot","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+EOF
+printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"

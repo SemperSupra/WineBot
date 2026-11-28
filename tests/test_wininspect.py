@@ -19,6 +19,11 @@ def _auth():
     return {"X-API-Key": "test-token"}
 
 
+@pytest.fixture(autouse=True)
+def instrumented_mode(monkeypatch):
+    monkeypatch.setenv("WINEBOT_RUNTIME_MODE", "instrumented")
+
+
 class FakeSocket:
     def __init__(self, frames: list[dict]):
         self._buffer = bytearray()
@@ -109,8 +114,9 @@ def test_health_wininspect_endpoint_reports_capabilities():
     with patch.dict("os.environ", {"API_TOKEN": "test-token"}):
         with (
             patch(
-                "api.routers.health.wininspect.ensure_daemon",
-                return_value={"enabled": True, "installed": True, "running": True},
+                "api.routers.health.wininspect.provider_status",
+                return_value={"enabled": True, "installed": True, "running": True,
+                              "wire_compatible": True, "state": "wire-compatible"},
             ),
             patch(
                 "api.routers.health.wininspect.health",

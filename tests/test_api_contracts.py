@@ -37,7 +37,7 @@ def test_lifecycle_reset_workspace_starts_explorer_when_missing():
 
 
 def test_recording_pause_and_resume_contract():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -71,7 +71,7 @@ def test_recording_pause_and_resume_contract():
 
 
 def test_recording_resume_requested_contract():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -98,7 +98,7 @@ def test_recording_resume_requested_contract():
 
 
 def test_recording_stop_requested_contract():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -123,7 +123,7 @@ def test_recording_stop_requested_contract():
 
 
 def test_recording_stop_timeout_returns_async_contract_without_long_grace():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -518,7 +518,7 @@ def test_recording_stop_returns_operation_id(tmp_path):
     session_dir.mkdir()
     (session_dir / "session.json").write_text("{}", encoding="utf-8")
 
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value=str(session_dir)):
             with patch("api.routers.recording.recorder_running", return_value=False):
                 response = client.post("/recording/stop", headers=_auth())

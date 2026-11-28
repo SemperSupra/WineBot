@@ -28,7 +28,7 @@ def test_health_check(
     mock_safe_command,
     auth_headers,
 ):
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         mock_safe_command.return_value = {
             "ok": True,
             "stdout": "connected",
@@ -46,7 +46,7 @@ def test_health_check(
 
 @patch("subprocess.run")
 def test_health_check_unauthorized(mock_run):
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         response = client.get("/health", headers={"X-API-Key": "wrong"})
         assert response.status_code == 401
 
@@ -57,7 +57,7 @@ def test_health_check_unauthorized(mock_run):
 )
 @patch("platform.node", return_value="test-host")
 def test_health_system(_mock_node, _mock_meminfo, auth_headers):
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         response = client.get("/health/system", headers=auth_headers)
         assert response.status_code == 200
         payload = response.json()
@@ -74,7 +74,7 @@ def test_health_x11(mock_safe_async_command, auth_headers):
         return {"ok": False}
 
     mock_safe_async_command.side_effect = side_effect
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         response = client.get("/health/x11", headers=auth_headers)
         assert response.status_code == 200
 
@@ -82,7 +82,7 @@ def test_health_x11(mock_safe_async_command, auth_headers):
 @patch("api.routers.lifecycle.safe_command")
 def test_openbox_reconfigure(mock_safe, auth_headers):
     mock_safe.return_value = {"ok": True, "stdout": "", "stderr": ""}
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         response = client.post("/openbox/reconfigure", headers=auth_headers)
         assert response.status_code == 200
         assert response.json()["status"] == "reconfigured"
@@ -97,7 +97,7 @@ def test_recording_start(mock_popen, mock_read, mock_pid, tmp_path, auth_headers
         {
             "API_TOKEN": "test-token",
             "WINEBOT_SESSION_ROOT": str(tmp_path),
-            "WINEBOT_RECORD": "1",
+            "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1",
         },
     ):
         response = client.post("/recording/start", headers=auth_headers, json={})
@@ -121,7 +121,7 @@ def test_recording_stop(
     session_dir.mkdir()
     mock_read.return_value = str(session_dir)
     mock_run.return_value = {"ok": True, "stderr": ""}
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         response = client.post("/recording/stop", headers=auth_headers)
         assert response.status_code == 200
         body = response.json()
@@ -139,7 +139,7 @@ def test_recording_stop(
 def test_run_app(mock_validate, mock_run, auth_headers):
     mock_run.return_value = {"ok": True, "stdout": "Success", "stderr": ""}
     mock_validate.return_value = "/apps/test.exe"
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch(
             "api.routers.automation.broker.check_access",
             new=AsyncMock(return_value=True),
@@ -160,7 +160,7 @@ def test_run_app_invalid_path(mock_validate, auth_headers):
 
     mock_validate.side_effect = Exception("Path not allowed")
 
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch(
             "api.routers.automation.broker.check_access",
             new=AsyncMock(return_value=True),
@@ -176,7 +176,7 @@ def test_run_app_invalid_path(mock_validate, auth_headers):
 
 
 def test_version_endpoint_and_headers(auth_headers):
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         response = client.get("/version", headers=auth_headers)
         assert response.status_code == 200
         payload = response.json()

@@ -44,10 +44,18 @@ export default class FixtureDisplay extends EventTarget {
     setTimeout(() => this.dispatchEvent(new Event("connect")), 10);
   }
   set scaleViewport(value) { this.scaled = value; this.fit(); }
+  set clipViewport(value) {
+    this.clipped = value;
+    this.container.style.overflow = value ? "hidden" : "auto";
+    this.fit();
+  }
   fit() {
     const scale = this.scaled ? Math.min(this.container.clientWidth / 1280, this.container.clientHeight / 720) : 1;
     this.canvas.style.width = `${1280 * scale}px`;
     this.canvas.style.height = `${720 * scale}px`;
+    // Reproduce the observable failure when a client crops instead of scrolling.
+    this.canvas.style.maxWidth = this.clipped ? "100%" : "none";
+    this.canvas.style.maxHeight = this.clipped ? "100%" : "none";
   }
   focus() {}
   disconnect() {}
@@ -56,16 +64,23 @@ export default class FixtureDisplay extends EventTarget {
 """
 
 
-def fixture_response(path):
+def fixture_response(path, mode="runtime"):
     """Use only constant fixture data, with no credential or host discovery."""
     if path == "/version":
         return {"version": "UI fixture"}
+    if path == "/health/runtime":
+        return {
+            "contract": "winebot.runtime/1", "mode": mode,
+            "source_revision": "a" * 40,
+            "release_channel": "candidate" if mode else "unknown",
+            "wininspect": {"state": "disabled" if mode == "runtime" else "not-installed"},
+        }
     if path == "/health/x11":
         return {"connected": True}
     if path == "/health/windows":
         return {"count": 1, "windows": [{"id": 1, "title": "UI fixture"}]}
     if path == "/health/recording":
-        return {"enabled": True, "recorder_running": False, "state": "idle"}
+        return {"enabled": mode == "instrumented", "recorder_running": False, "state": "idle"}
     if path == "/health/storage":
         return {"ok": True}
     if path == "/lifecycle/status":
@@ -100,6 +115,7 @@ def qualify(emit_images=False):
     ui = (ROOT / "api/ui/index.html").read_text(encoding="utf-8")
     images = []
     errors = []
+    fixture_state = {"mode": "runtime"}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page(
@@ -119,7 +135,7 @@ def qualify(emit_images=False):
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps(fixture_response(url.path)),
+                    body=json.dumps(fixture_response(url.path, fixture_state["mode"])),
                 )
 
         page.route("**/*", fulfill)
@@ -127,6 +143,14 @@ def qualify(emit_images=False):
         page.wait_for_selector("#app-ready-marker", state="attached")
         expect(page.locator("#badge-vnc")).to_have_text("connected")
         assert not errors, errors
+        expect(page.locator("#badge-version")).to_have_text("Build UI fixture · aaaaaaaa")
+        expect(page.locator("#badge-release-channel")).to_be_visible()
+        expect(page.locator("#badge-release-channel")).to_have_text("Candidate")
+        expect(page.locator("#runtime-mode-badge")).to_have_text("Mode: Runtime")
+        expect(page.locator("#runtime-provider-badge")).to_have_text("WinInspect: off")
+        expect(page.locator("#btn-record-start")).to_be_disabled()
+        expect(page.locator("#btn-record-resume")).to_be_disabled()
+        expect(page.locator("#vnc-trace-input")).to_be_disabled()
 
         # Keyboard access must work without opening advanced tools.
         page.get_by_role("button", name="Toggle Configuration", exact=True).click()
@@ -156,6 +180,15 @@ def qualify(emit_images=False):
         assert bounds == {"above": True, "below": True}, bounds
         capture(page, "human-desktop", images)
 
+        # Instrumentation is visible but never represented as a verified provider.
+        fixture_state["mode"] = "instrumented"
+        page.reload()
+        page.wait_for_selector("#app-ready-marker", state="attached")
+        expect(page.locator("#badge-vnc")).to_have_text("connected")
+        expect(page.locator("#runtime-mode-badge")).to_have_text("Mode: Instrumented")
+        expect(page.locator("#runtime-provider-badge")).to_have_text("WinInspect: not installed")
+        expect(page.locator("#btn-record-start")).to_be_enabled()
+
         # CV settings are opt-in, persistent and local to the browser viewer.
         page.get_by_role("button", name="Toggle VNC Settings", exact=True).click()
         page.locator("#viewer-presentation").select_option("cv")
@@ -165,6 +198,18 @@ def qualify(emit_images=False):
         assert page.locator("#vnc-crosshair").evaluate(
             "element => getComputedStyle(element).display"
         ) == "none"
+        scroll_extent = page.locator("#vnc-container").evaluate("""element => {
+          const before = {width: element.scrollWidth, height: element.scrollHeight};
+          element.scrollLeft = element.scrollWidth;
+          element.scrollTop = element.scrollHeight;
+          const canvas = element.querySelector('canvas:not(#vnc-crosshair)').getBoundingClientRect();
+          const viewport = element.getBoundingClientRect();
+          const reached = element.scrollLeft > 0 && element.scrollTop > 0
+            && canvas.right <= viewport.right + 1 && canvas.bottom <= viewport.bottom + 1;
+          element.scrollLeft = 0; element.scrollTop = 0;
+          return {width: before.width, height: before.height, reached};
+        }""")
+        assert scroll_extent == {"width": 1280, "height": 720, "reached": True}, scroll_extent
         capture(page, "cv-desktop", images)
         page.reload()
         page.wait_for_selector("#app-ready-marker", state="attached")
@@ -182,11 +227,17 @@ def qualify(emit_images=False):
         expect(page.locator("#mobile-menu-toggle")).to_have_attribute("aria-expanded", "true")
         expect(page.locator("#control-panel")).to_be_focused()
         assert page.locator("#vnc-viewport").evaluate("element => element.inert")
+        assert page.evaluate("""() => {
+          const close = document.getElementById('mobile-menu-toggle').getBoundingClientRect();
+          const panel = document.getElementById('control-panel').getBoundingClientRect();
+          return close.bottom <= panel.top;
+        }"""), "Close button overlaps the drawer scroll area"
+        page.locator("#control-panel").evaluate("element => { element.scrollTop = 0; }")
+        capture(page, "human-mobile-drawer", images)
         page.keyboard.press("Shift+Tab")
         assert page.evaluate("document.getElementById('control-panel').contains(document.activeElement)")
         page.keyboard.press("Tab")
         expect(page.locator("#mobile-menu-toggle")).to_be_focused()
-        capture(page, "human-mobile-drawer", images)
         page.keyboard.press("Escape")
         expect(page.locator("#mobile-menu-toggle")).to_have_attribute("aria-expanded", "false")
         expect(page.locator("#mobile-menu-toggle")).to_be_focused()
@@ -197,10 +248,18 @@ def qualify(emit_images=False):
         assert page.locator(".vnc-toolbar").evaluate(
             "element => getComputedStyle(element).transitionDuration"
         ) == "0s"
+        # Missing capability discovery must not leave previously enabled capture controls.
+        fixture_state["mode"] = None
+        page.reload()
+        page.wait_for_selector("#app-ready-marker", state="attached")
+        expect(page.locator("#runtime-mode-badge")).to_have_text("Mode: unavailable")
+        expect(page.locator("#badge-release-channel")).to_be_hidden()
+        expect(page.locator("#btn-record-start")).to_be_disabled()
+        expect(page.locator("#btn-record-resume")).to_be_disabled()
         assert not errors, errors
         browser.close()
 
-    print("PASS: dashboard keyboard, drawer focus, viewport, CV persistence and reduced motion")
+    print("PASS: dashboard keyboard, drawer focus, unclipped CV scrolling, mode-aware capture and reduced motion")
     print("UI_EVIDENCE_SCOPE=synthetic_browser_fixture_only")
     print("WINE_RUNTIME_QUALIFICATION=false")
     print("ASSISTIVE_TECH_QUALIFICATION=false")
