@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Exercise the real host launcher against the published, qualified digests.
+# Credentials and raw output remain in a private temporary directory. Only
+# fixed result markers are public; cleanup never prunes or force-removes volumes.
+set -euo pipefail
+umask 077
+fail() { printf 'WINE11_PUBLISHED_LAUNCHER stage=%s result=fail\n' "$1" >&2; exit 1; }
+[[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_EVENT_NAME:-} == push ]] || fail runner_required
+[[ ${GITHUB_REPOSITORY:-} == SemperSupra/WineBot ]] || fail repository_not_admitted
+[[ ${GITHUB_REF:-} == refs/heads/rdte/r066-installer-integrated-20261127 ]] || fail branch_not_admitted
+[[ ${GITHUB_RUN_ID:-} =~ ^[0-9]{1,20}$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]{1,6}$ ]] || fail run_identity
+script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd "$script_dir/../.." && pwd)
+cd "$repo_root"
+source_sha=$(git rev-parse HEAD)
+[[ $source_sha =~ ^[0-9a-f]{40}$ && $source_sha == "${GITHUB_SHA:-}" ]] || fail source_identity
+git diff --quiet --exit-code || fail modified_source
+launcher="$repo_root/scripts/bin/winebot-runtime"
+[[ -f $launcher && ! -L $launcher ]] || fail launcher_missing
+work=$(mktemp -d)
+fixture_owner=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+[[ $fixture_owner =~ ^[0-9a-f]{32}$ ]] || fail fixture_identity
+created_volumes=()
+claimed_names=()
+all_passed=0
+
+docker_capture() {
+    timeout -k 5s 60s docker "$@" 2>>"$work/provider.log"
+}
+docker_quiet() {
+    docker_capture "$@" >>"$work/provider.log"
+}
+run_launcher() (
+    # Ambient deployment settings must not substitute other state or ports.
+    for variable in "${!WINEBOT_@}"; do
+        [[ -z $variable ]] || unset "$variable"
+    done
+    export XDG_STATE_HOME="$work/state"
+    case "$1" in start) limit=480 ;; stop) limit=100 ;; *) limit=20 ;; esac
+    timeout -k 10s "${limit}s" bash "$launcher" "$@"
+) >>"$work/launcher.log" 2>&1
+
+cleanup() {
+    local rc=$? cleanup_failed=0 name project env_file containers volume owner
+    trap - EXIT
+    set +e
+    for name in "${claimed_names[@]}"; do
+        project="winebot-$name"
+        env_file="$work/state/winebot/$name/runtime.env"
+        containers=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project")
+        if [[ $? != 0 ]]; then cleanup_failed=1; continue; fi
+        [[ -n $containers && -f $env_file ]] || continue
+        # Normal cleanup uses the user path. A failed launcher is itself a
+        # qualification failure; teardown fallback is limited to a project
+        # proven absent before this fixture attempted to create it.
+        if ! run_launcher stop --name "$name"; then
+            cleanup_failed=1
+            (
+                for variable in "${!WINEBOT_@}"; do
+                    [[ -z $variable ]] || unset "$variable"
+                done
+                timeout -k 5s 60s docker compose --project-name "$project" \
+                    --env-file "$env_file" -f compose/disposable.yml \
+                    down --timeout 10
+            ) >>"$work/cleanup.log" 2>&1 || true
+        fi
+    done
+    for volume in "${created_volumes[@]}"; do
+        owner=$(docker_capture volume inspect --format \
+            '{{index .Labels "io.winebot.fixture-owner"}}' "$volume")
+        if [[ $? != 0 || $owner != "$fixture_owner" ]]; then
+            cleanup_failed=1
+            continue
+        fi
+        containers=$(docker_capture ps -aq --filter "volume=$volume")
+        if [[ $? != 0 || -n $containers ]]; then cleanup_failed=1; continue; fi
+        docker_quiet volume rm "$volume" || cleanup_failed=1
+    done
+    rm -rf -- "$work"
+    if [[ $cleanup_failed != 0 ]]; then
+        printf 'WINE11_PUBLISHED_LAUNCHER stage=fixture_cleanup result=fail\n' >&2
+        rc=1
+    fi
+    if [[ $rc == 0 && $all_passed == 1 ]]; then
+        if python3 - "$source_sha" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+directory = Path("artifacts/candidate-images")
+publication = json.loads((directory / "publication.json").read_text())
+assert publication["source_revision"] == sys.argv[1]
+report = {
+    "schema": "winebot.published-deployment/1",
+    "source_revision": sys.argv[1],
+    "qualification": "pass",
+    "runtime": publication["runtime"],
+    "instrumented": publication["instrumented"],
+    "checks": ["actual-host-launcher", "custom-loopback-ports", "observer-role-denial",
+               "stop-preserves-all-six-volumes", "saved-name-restart", "new-container-identity",
+               "unchanged-credentials", "exact-userdata-replay", "owned-fixture-cleanup"],
+    "envelope": "public-ubuntu-24.04-single-operator-linux-oci",
+    "physical_hardware_qualified": False,
+}
+(directory / "deployment.json").write_text(json.dumps(report, sort_keys=True) + "\n")
+PY
+        then
+            printf 'WINE11_PUBLISHED_LAUNCHER stage=complete result=pass\n'
+        else
+            printf 'WINE11_PUBLISHED_LAUNCHER stage=receipt result=fail\n' >&2
+            rc=1
+        fi
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+
+# Only the source-bound, already verified publication receipt admits subjects.
+if ! python3 - "$source_sha" >"$work/subjects" 2>"$work/receipt.log" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+path = Path("artifacts/candidate-images/publication.json")
+assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536
+report = json.loads(path.read_text())
+assert report["schema"] == "winebot.candidate-publication/1"
+assert report["source_revision"] == sys.argv[1]
+assert report["repository"] == "ghcr.io/sempersupra/winebot"
+for field in ("pulled_identity_verified", "signatures_verified", "sbom_attestations_verified"):
+    assert report[field] is True
+assert report["stable_promoted"] is False
+assert report["runtime"] != report["instrumented"]
+for mode in ("runtime", "instrumented"):
+    image = report[mode]
+    assert re.fullmatch(r"ghcr\.io/sempersupra/winebot@sha256:[0-9a-f]{64}", image)
+    print(mode + "\t" + image)
+PY
+then
+    fail publication_receipt
+fi
+
+probe_ports() {
+    # This separate read-only probe selects only the observer credential for
+    # HTTP. The workload never receives the host launcher's control directory.
+    docker_quiet run --rm -i --network host --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --pids-limit 64 --memory 128m \
+        --user "$(id -u):$(id -g)" -v "$env_file:/probe.env:ro" \
+        --entrypoint python3 "$image" - "$mode" "$source_sha" "$image" \
+        "$api_port" "$viewer_port" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+mode, revision, image, api_port, viewer_port = sys.argv[1:]
+raw = Path("/probe.env").read_text()
+assert len(raw) <= 8192
+entries = [line.split("=", 1) for line in raw.splitlines()]
+values = dict(entries)
+assert len(entries) == len(values)
+assert values["WINEBOT_RUNTIME_IMAGE"] == image
+assert values["WINEBOT_RUNTIME_MODE"] == mode
+assert values["WINEBOT_API_PORT"] == api_port
+assert values["WINEBOT_VIEWER_PORT"] == viewer_port
+observer = values["WINEBOT_API_READONLY_TOKEN"]
+assert observer and observer != values["WINEBOT_API_TOKEN"]
+base = "http://127.0.0.1:" + api_port
+
+def read(path):
+    request = urllib.request.Request(base + path, headers={"X-API-Key": observer})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        assert response.status == 200
+        raw = response.read(65537)
+    assert len(raw) <= 65536
+    return json.loads(raw)
+
+health = read("/health")
+assert health["status"] == "ok" and health["invariants_ok"] is True
+runtime = read("/health/runtime")
+assert runtime["contract"] == "winebot.runtime/1"
+assert runtime["mode"] == mode and runtime["source_revision"] == revision
+request = urllib.request.Request(
+    base + "/input/key", data=b'{"keys":"must-not-be-delivered"}',
+    headers={"X-API-Key": observer, "Content-Type": "application/json"},
+)
+try:
+    urllib.request.urlopen(request, timeout=10)
+except urllib.error.HTTPError as exc:
+    assert exc.code == 403
+else:
+    raise AssertionError("observer mutation was not refused")
+with urllib.request.urlopen("http://127.0.0.1:" + viewer_port + "/vnc.html", timeout=10) as response:
+    assert response.status == 200 and b"noVNC" in response.read(1048576)
+PY
+}
+
+running_container() {
+    local current
+    current=$(docker_capture ps --no-trunc -q \
+        --filter "label=com.docker.compose.project=$project" \
+        --filter label=com.docker.compose.service=winebot) || return 1
+    [[ $current =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ $(docker_capture inspect --format '{{.Config.Image}}' "$current") == "$image" ]] || return 1
+    [[ $(docker_capture inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$current") == "$source_sha" ]] || return 1
+    printf '%s\n' "$current"
+}
+
+while IFS=$'\t' read -r mode image; do
+    name="qual-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${mode:0:1}"
+    project="winebot-$name"
+    if [[ $mode == runtime ]]; then
+        api_port=28080; viewer_port=26080; visual=human
+    else
+        api_port=28081; viewer_port=26081; visual=cv
+    fi
+    # Claim no preexisting project, network, or volume, including stopped users.
+    existing=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project") || fail project_inventory
+    [[ -z $existing ]] || fail occupied_project
+    networks=$(docker_capture network ls --format '{{.Name}}') || fail network_inventory
+    while IFS= read -r network; do
+        case "$network" in "$project"_*) fail occupied_network ;; esac
+    done <<<"$networks"
+    inventory=$(docker_capture volume ls --format '{{.Name}}') || fail volume_inventory
+    current_volumes=()
+    for suffix in prefix home config userdata artifact shared; do
+        volume="$project-$suffix"
+        [[ $'\n'$inventory$'\n' != *$'\n'"$volume"$'\n'* ]] || fail occupied_volume
+        current_volumes+=("$volume")
+    done
+    for volume in "${current_volumes[@]}"; do
+        docker_quiet volume create --label "io.winebot.fixture-owner=$fixture_owner" "$volume" || fail volume_create
+        created_volumes+=("$volume")
+        owner=$(docker_capture volume inspect --format '{{index .Labels "io.winebot.fixture-owner"}}' "$volume") || fail volume_ownership
+        [[ $owner == "$fixture_owner" ]] || fail volume_ownership
+    done
+    claimed_names+=("$name")
+    run_launcher start --name "$name" --image "$image" --mode "$mode" \
+        --visual "$visual" --api-port "$api_port" --viewer-port "$viewer_port" || fail "${mode}_start"
+    env_file="$work/state/winebot/$name/runtime.env"
+    [[ -f $env_file && ! -L $env_file && $(stat -c %a "$env_file") == 600 ]] || fail private_credentials
+    cp "$env_file" "$work/saved-$mode.env"
+    run_launcher status --name "$name" || fail "${mode}_status"
+    first_container=$(running_container) || fail "${mode}_container_identity"
+    probe_ports || fail "${mode}_published_ports"
+    fixture="winebot-published-launcher:$source_sha:$mode"
+    docker_quiet exec --user 1000:1000 "$first_container" sh -eu -c \
+        'test ! -e /userdata/published-launcher-proof.txt; printf "%s\n" "$1" > /userdata/published-launcher-proof.txt; sync /userdata/published-launcher-proof.txt' \
+        sh "$fixture" || fail "${mode}_fixture_write"
+    run_launcher stop --name "$name" || fail "${mode}_stop"
+    existing=$(docker_capture ps -aq --filter "label=com.docker.compose.project=$project") || fail project_inventory
+    [[ -z $existing ]] || fail "${mode}_stop_incomplete"
+    for volume in "${current_volumes[@]}"; do
+        owner=$(docker_capture volume inspect --format '{{index .Labels "io.winebot.fixture-owner"}}' "$volume") || fail "${mode}_state_not_retained"
+        [[ $owner == "$fixture_owner" ]] || fail "${mode}_state_ownership_changed"
+    done
+    # Omit all options except the name: exercise the persisted user path.
+    run_launcher start --name "$name" || fail "${mode}_restart"
+    cmp -s "$env_file" "$work/saved-$mode.env" || fail "${mode}_credentials_changed"
+    run_launcher status --name "$name" || fail "${mode}_restart_status"
+    second_container=$(running_container) || fail "${mode}_recreated_identity"
+    [[ $first_container != "$second_container" ]] || fail "${mode}_not_recreated"
+    probe_ports || fail "${mode}_restart_ports"
+    docker_quiet exec --user 1000:1000 "$second_container" python3 -c \
+        'import pathlib,sys; assert pathlib.Path("/userdata/published-launcher-proof.txt").read_bytes() == (sys.argv[1]+"\n").encode()' \
+        "$fixture" || fail "${mode}_state_replay"
+    run_launcher stop --name "$name" || fail "${mode}_final_stop"
+    printf 'WINE11_PUBLISHED_LAUNCHER mode=%s stage=recreated_state_verified result=pass\n' "$mode"
+done <"$work/subjects"
+all_passed=1

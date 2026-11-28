@@ -16,39 +16,15 @@ if [ "${WINEBOT_INPUT_TRACE_WINDOWS:-0}" = "1" ]; then
     WINE_SCRIPT_PATH="$(/scripts/init/winepath-with-retry.sh /automation/core/input_trace_windows.ahk)"
     WINEBOT_STARTUP_STAGE="services/trace-launch"
     echo "--> Starting Windows Input Trace..."
-    (
-      TRACE_RESTART_WINDOW="${WINEBOT_TRACE_RESTART_WINDOW_SECONDS:-120}"
-      TRACE_MAX_RESTARTS="${WINEBOT_TRACE_MAX_RESTARTS_PER_WINDOW:-10}"
-      TRACE_BACKOFF_BASE="${WINEBOT_TRACE_RESTART_BACKOFF_BASE_SECONDS:-5}"
-      TRACE_BACKOFF_MAX="${WINEBOT_TRACE_RESTART_BACKOFF_MAX_SECONDS:-60}"
-      trace_window_start="$(date +%s)"
-      trace_restarts=0
-      trace_backoff="$TRACE_BACKOFF_BASE"
-      while true; do
-        now="$(date +%s)"
-        if [ $((now - trace_window_start)) -ge "$TRACE_RESTART_WINDOW" ]; then
-          trace_window_start="$now"
-          trace_restarts=0
-          trace_backoff="$TRACE_BACKOFF_BASE"
-        fi
-        if [ "$trace_restarts" -ge "$TRACE_MAX_RESTARTS" ]; then
-          echo "--> AHK trace circuit breaker open: ${trace_restarts} restarts in ${TRACE_RESTART_WINDOW}s. Cooling down ${TRACE_RESTART_WINDOW}s." >> "$SESSION_DIR/logs/ahk_trace.log"
-          sleep "$TRACE_RESTART_WINDOW"
-          trace_window_start="$(date +%s)"
-          trace_restarts=0
-          trace_backoff="$TRACE_BACKOFF_BASE"
-        fi
-        wine "/opt/winebot/windows-tools/AutoHotkey/AutoHotkeyU64.exe" "$WINE_SCRIPT_PATH" "$WINE_LOG_PATH" "$WIN_TRACE_MS" "$SESSION_ID" >> "$SESSION_DIR/logs/ahk_trace.log" 2>&1
-        rc="$?"
-        trace_restarts=$((trace_restarts + 1))
-        echo "--> AHK trace exited (RC: ${rc}), restarting in ${trace_backoff}s..." >> "$SESSION_DIR/logs/ahk_trace.log"
-        sleep "$trace_backoff"
-        trace_backoff=$((trace_backoff * 2))
-        if [ "$trace_backoff" -gt "$TRACE_BACKOFF_MAX" ]; then
-          trace_backoff="$TRACE_BACKOFF_MAX"
-        fi
-      done
-    ) &
+    # Register the initial sampler with the same PID/state contract used by
+    # the API. A separate restart loop would conceal it from status/stop and
+    # could restart capture after an explicit stop request.
+    wine "/opt/winebot/windows-tools/AutoHotkey/AutoHotkeyU64.exe" \
+      "$WINE_SCRIPT_PATH" "$WINE_LOG_PATH" "$WIN_TRACE_MS" "$SESSION_ID" \
+      >> "$SESSION_DIR/logs/ahk_trace.log" 2>&1 &
+    printf '%s\n' "$!" > "$SESSION_DIR/input_trace_windows.pid"
+    printf 'running\n' > "$SESSION_DIR/input_trace_windows.state"
+    printf 'ahk\n' > "$SESSION_DIR/input_trace_windows.backend"
 fi
 
 WINEBOT_STARTUP_STAGE="services/native-input-trace"

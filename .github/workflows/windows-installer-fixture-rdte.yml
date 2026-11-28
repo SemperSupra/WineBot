@@ -73,6 +73,7 @@ jobs:
       - name: Build pinned Wine 11 fixture runtime
         run: bash scripts/ci/build-wine11-base.sh
       - name: Compare actual Wine HKCU before and after PE execution
+        timeout-minutes: 18
         shell: bash
         env:
           GOPROXY: 'off'
@@ -84,37 +85,73 @@ jobs:
           WINEDLLOVERRIDES: 'mscoree,mshtml='
         run: |
           set -euo pipefail
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
+          control="$(mktemp -d)"
+          work="$control/work"
+          mkdir -p "$work"
+          cleanup() {
+            local rc=$? cid=""
+            trap - EXIT
+            # The cidfile is outside the workload mount and written by Docker.
+            if [ -f "$control/container.cid" ]; then
+              cid="$(cat "$control/container.cid")"
+              if [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+                timeout -k 5s 20s docker rm -f "$cid" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -rf -- "$control"
+            exit "$rc"
+          }
+          trap cleanup EXIT
           export WINEPREFIX="$work/prefix" WORK="$work"
           mkdir -p "$WINEPREFIX"
+          echo 'WIN_INSTALL_FIXTURE stage=fixture_build_start'
           (cd cmd/windows-installer-fixture && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/fixture.exe" .)
           (cd cmd/installer-capture && go build -trimpath -o "$work/capture" .)
+          echo 'WIN_INSTALL_FIXTURE stage=fixture_build_complete'
           export WIN_FIXTURE="$work/fixture.exe"
           mkdir -p "$work/home"
-          docker run --rm --network none --read-only --cap-drop ALL \
+          timeout -k 10s 900s docker run --rm --cidfile "$control/container.cid" \
+            --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
             --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
             -v "$work:$work" -e "HOME=$work/home" -e USER=winebot -e LOGNAME=winebot \
             -e WORK -e WINEPREFIX -e WINEARCH -e WINEDEBUG -e WINEDLLOVERRIDES \
             -e WINEBOT_FIXTURE_PERMIT -e WIN_FIXTURE \
             --entrypoint xvfb-run "$BASE_IMAGE" -a /bin/bash -euo pipefail -c '
-            timeout 180 wineboot -u >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage() {
+              local stage="$1" limit="$2" rc
+              shift 2
+              printf "WIN_INSTALL_FIXTURE stage=%s_start\n" "$stage"
+              if timeout -k 5s "${limit}s" "$@" >"$WORK/$stage.log" 2>&1; then
+                printf "WIN_INSTALL_FIXTURE stage=%s_complete\n" "$stage"
+              else
+                rc=$?
+                printf "WIN_INSTALL_FIXTURE stage=%s_failed rc=%s\n" "$stage" "$rc"
+                exit 1
+              fi
+            }
+            quiesce() {
+              run_stage "$1_stop" 30 wineserver -k
+              run_stage "$1_wait" 30 wineserver -w
+            }
+            # Fresh Wine 11 prefixes use the same initialization path as the
+            # qualified disposable runtime; no prewarmed prefix is updated.
+            run_stage prefix_init 180 wineboot -i
+            quiesce prefix_init
             test -s "$WINEPREFIX/user.reg" || exit 31
             cp "$WINEPREFIX/user.reg" "$WORK/before.reg"
-            "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-before.json" >/dev/null || exit 33
-            timeout 120 wine "$WIN_FIXTURE" install >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage snapshot_before 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-before.json"
+            run_stage install 120 wine "$WIN_FIXTURE" install
+            quiesce install
             test -s "$WINEPREFIX/user.reg" || exit 32
             cp "$WINEPREFIX/user.reg" "$WORK/after.reg"
-            "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-after.json" >/dev/null || exit 34
-            timeout 120 wine "$WIN_FIXTURE" uninstall >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage snapshot_after 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-after.json"
+            run_stage uninstall 120 wine "$WIN_FIXTURE" uninstall
+            quiesce uninstall
             test -s "$WINEPREFIX/user.reg" || exit 35
             cp "$WINEPREFIX/user.reg" "$WORK/uninstalled.reg"
-            "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-uninstalled.json" >/dev/null || exit 36
-          ' || { echo 'WIN_INSTALL_FIXTURE stage=wine_execution_failed'; exit 1; }
+            run_stage snapshot_uninstalled 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-uninstalled.json"
+          ' 2>"$control/docker.log" || { echo 'WIN_INSTALL_FIXTURE stage=wine_execution_failed'; exit 1; }
           "$work/capture" diff -before "$work/fs-before.json" -after "$work/fs-after.json" -out "$work/fs-delta.json" ||
             { echo 'WIN_INSTALL_FIXTURE stage=filesystem_diff_failed'; exit 1; }
           python3 - "$work/fs-delta.json" <<'PY'

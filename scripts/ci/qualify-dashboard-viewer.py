@@ -115,6 +115,7 @@ def qualify(emit_images=False):
     ui = (ROOT / "api/ui/index.html").read_text(encoding="utf-8")
     images = []
     errors = []
+    input_calls = []
     fixture_state = {"mode": "runtime"}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
@@ -126,6 +127,8 @@ def qualify(emit_images=False):
         def fulfill(route):
             url = urlsplit(route.request.url)
             # Strict synthetic-origin boundary: unexpected requests fail visibly.
+            if url.path == "/input/mouse/click" and route.request.method == "POST":
+                input_calls.append(route.request.post_data_json)
             assert url.netloc == "winebot.test", "Unexpected external browser request"
             if url.path in ["/ui/", "/ui/index.html"]:
                 route.fulfill(status=200, content_type="text/html", body=ui)
@@ -195,6 +198,16 @@ def qualify(emit_images=False):
         expect(page.locator("#vnc-scale")).not_to_be_checked()
         expect(page.locator("#vnc-scale")).to_be_disabled()
         expect(page.locator("#toolbar-scale")).to_have_attribute("aria-pressed", "false")
+        page.wait_for_function("""() => {
+          const canvas = document.querySelector('#vnc-container canvas:not(#vnc-crosshair)');
+          const rect = canvas.getBoundingClientRect();
+          return Math.abs(rect.width - 1280) < 0.01 && Math.abs(rect.height - 720) < 0.01;
+        }""")
+        expect(page.locator("#log-entries")).to_contain_text(
+            "CV inspection: source 1280x720, browser 1280x720, source pixels per CSS pixel 1.00x1.00"
+        )
+        expect(page.locator("#log-entries")).not_to_contain_text("Mouse clicks can be offset")
+        expect(page.locator("#log-entries")).not_to_contain_text("CV viewer geometry is not 1:1")
         assert page.locator("#vnc-crosshair").evaluate(
             "element => getComputedStyle(element).display"
         ) == "none"
@@ -206,10 +219,17 @@ def qualify(emit_images=False):
           const viewport = element.getBoundingClientRect();
           const reached = element.scrollLeft > 0 && element.scrollTop > 0
             && canvas.right <= viewport.right + 1 && canvas.bottom <= viewport.bottom + 1;
-          element.scrollLeft = 0; element.scrollTop = 0;
           return {width: before.width, height: before.height, reached};
         }""")
         assert scroll_extent == {"width": 1280, "height": 720, "reached": True}, scroll_extent
+        # A real pointer at a known source pixel must retain its coordinates after scrolling.
+        canvas_box = page.locator("#vnc-container canvas:not(#vnc-crosshair)").bounding_box()
+        assert canvas_box is not None
+        page.mouse.click(canvas_box["x"] + 1200, canvas_box["y"] + 650)
+        page.locator("#toolbar-inject").click()
+        expect(page.locator("#log-entries")).to_contain_text("API click injected successfully")
+        assert input_calls == [{"x": 1200, "y": 650}], input_calls
+        page.locator("#vnc-container").evaluate("element => { element.scrollLeft = 0; element.scrollTop = 0; }")
         capture(page, "cv-desktop", images)
         page.reload()
         page.wait_for_selector("#app-ready-marker", state="attached")
@@ -259,7 +279,7 @@ def qualify(emit_images=False):
         assert not errors, errors
         browser.close()
 
-    print("PASS: dashboard keyboard, drawer focus, unclipped CV scrolling, mode-aware capture and reduced motion")
+    print("PASS: dashboard keyboard, drawer focus, CV 1:1 geometry and scrolled click mapping, mode-aware capture and reduced motion")
     print("UI_EVIDENCE_SCOPE=synthetic_browser_fixture_only")
     print("WINE_RUNTIME_QUALIFICATION=false")
     print("ASSISTIVE_TECH_QUALIFICATION=false")

@@ -91,6 +91,13 @@ RUN pip3 install --break-system-packages --no-cache-dir -r /tmp/requirements-rel
 
 # --- Stage 2.6: Base Logic (Code Foundation) ---
 FROM base-core AS base-logic
+# Headless GUI tests still need a real window manager and its menu. Keep this
+# dependency explicit instead of inheriting accidental contents of an old base.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openbox tint2 x11-xserver-utils \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY docker/openbox/ /etc/xdg/openbox/
+COPY docker/tint2/tint2rc /etc/xdg/tint2/tint2rc
 # Copy application code
 COPY automation /automation
 COPY scripts /scripts
@@ -139,9 +146,10 @@ RUN mkdir -p /opt/winebot/hooks && \
     x86_64-w64-mingw32-gcc -shared -o /opt/winebot/hooks/shell32_64.dll /tmp/shell32_hook.c -nostartfiles -lkernel32 -luser32 -lshell32 -lole32 && \
     i686-w64-mingw32-gcc -shared -o /opt/winebot/hooks/shell32_32.dll /tmp/shell32_hook.c -nostartfiles -lkernel32 -luser32 -lshell32 -lole32
 
-# --- Stage 2.7: Base Ready (Standard foundation with prefix) ---
+# --- Stage 2.7: Base Ready (Standard tooling foundation) ---
 FROM base-logic AS base-ready
-# Prefix template is already present in /opt/winebot/prefix-template from the BASE_IMAGE
+# Prefix initialization uses writable runtime state unless a supplied base
+# explicitly includes the optional prefix template.
 COPY --from=hook-dll-builder /opt/winebot/hooks /opt/winebot/hooks
 
 # --- Stage 3: Base Interactive ---

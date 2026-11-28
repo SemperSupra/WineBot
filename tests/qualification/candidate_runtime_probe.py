@@ -40,7 +40,7 @@ FILE = Path("/userdata/winebot-candidate-probe.txt")
 TEXT = "WineBot disposable Wine 11 qualification"
 
 
-def request(path, token, body=None):
+def request(path, token, body=None, timeout=10):
     headers = {"X-API-Key": token} if token else {}
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -50,7 +50,7 @@ def request(path, token, body=None):
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as exc:
         return exc.code, None
@@ -68,6 +68,17 @@ def saved_text():
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16")
     return raw.decode("utf-8-sig")
+
+
+def wait_windows_trace(expected):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status, trace = request("/input/trace/windows/status", READONLY, timeout=1)
+        assert status == 200
+        if trace["running"] is expected:
+            return trace
+        time.sleep(0.2)
+    raise AssertionError("Windows trace state did not converge")
 
 
 assert os.getuid() == 1000
@@ -149,6 +160,35 @@ if PHASE == "journey":
         time.sleep(0.2)
     assert saved_text() == TEXT, "GUI save did not exactly replace persistent user data"
     Path("/config/candidate-file-sha256").write_text(hashlib.sha256(FILE.read_bytes()).hexdigest())
+    # Observe the independent Windows sampler, not the API's key_sent records.
+    deadline = time.monotonic() + 5
+    observed = set()
+    while True:
+        status, trace = request("/input/events?source=windows&limit=200", READONLY)
+        assert status == 200 and isinstance(trace["events"], list)
+        hooks = [event for event in trace["events"] if event.get("tool") == "ahk_hook"]
+        if MODE == "runtime":
+            assert not hooks, "runtime unexpectedly captured Windows input"
+            break
+        observed = {
+            event.get("event") for event in hooks
+            if "winebot-candidate-probe.txt" in event.get("window_title", "")
+        }
+        if {"keydown", "keyup"} <= observed or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    if MODE == "instrumented":
+        assert {"keydown", "keyup"} <= observed, "independent Windows input sensor did not observe GUI input"
+        assert wait_windows_trace(True)["backend"] == "ahk"
+        status, stopped = request("/input/trace/windows/stop", TOKEN, {})
+        assert status == 200 and stopped["status"] == "stopped"
+        wait_windows_trace(False)
+        status, started = request("/input/trace/windows/start", TOKEN, {"backend": "ahk"})
+        assert status == 200 and started["status"] == "started"
+        assert wait_windows_trace(True)["backend"] == "ahk"
+    else:
+        wait_windows_trace(False)
+    print(f"WINE11_CANDIDATE_TRACE mode={MODE} result=pass", flush=True)
     assert request(control + "/user_intent", TOKEN, {"intent": "STOP_NOW"})[0] == 200
     assert request("/input/key", TOKEN, {"keys": "must-not-be-delivered"})[0] == 423
     screenshot = f"/artifacts/candidate-{MODE}.png"

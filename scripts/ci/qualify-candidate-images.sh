@@ -38,6 +38,15 @@ probe_failure() {
     sed -nE '/^WINE11_CANDIDATE_PROBE category=[A-Za-z]+ line=[0-9]{1,6}$/p' "$2" | head -n 3
     fail "$1"
 }
+emit_screenshot() {
+    local screenshot="$1" public_name="$2" screenshot_bytes screenshot_sha
+    screenshot_bytes="$(stat -c %s "$screenshot")"
+    (( screenshot_bytes > 0 && screenshot_bytes <= 256000 )) || fail screenshot_public_limit
+    screenshot_sha="$(sha256sum "$screenshot" | cut -c 1-64)"
+    printf 'WINE11_CANDIDATE_SCREENSHOT name=%s bytes=%s sha256=%s base64=' "$public_name" "$screenshot_bytes" "$screenshot_sha"
+    base64 -w 0 "$screenshot"
+    printf '\n'
+}
 docker build --file docker/base.Dockerfile --target runtime \
     --tag winebot-base:candidate . >"$work/base-build.log" 2>&1 || build_failure base_build "$work/base-build.log"
 for mode in runtime instrumented; do
@@ -55,6 +64,8 @@ instrumented_bytes="$(docker image inspect --format '{{.Size}}' winebot:candidat
 [[ "$runtime_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail runtime_identity
 [[ "$instrumented_id" =~ ^sha256:[0-9a-f]{64}$ ]] || fail instrumented_identity
 [[ "$runtime_bytes" =~ ^[0-9]+$ && "$instrumented_bytes" =~ ^[0-9]+$ ]] || fail size_unavailable
+printf 'WINE11_CANDIDATE stage=images_built runtime_id=%s runtime_bytes=%s instrumented_id=%s instrumented_bytes=%s\n' \
+    "$runtime_id" "$runtime_bytes" "$instrumented_id" "$instrumented_bytes"
 (( runtime_bytes < instrumented_bytes )) || fail mode_size_regression
 # Keep an explicit generous ceiling; actual measurements are in the receipt.
 (( runtime_bytes <= 3500000000 && instrumented_bytes <= 4000000000 )) || fail size_budget
@@ -82,7 +93,7 @@ for mode in runtime instrumented; do
     done
     compose=(docker compose -p "$project" -f compose/disposable.yml)
     "${compose[@]}" config --quiet >/dev/null 2>&1 || fail compose_contract
-    if ! "${compose[@]}" up --no-build --detach --wait --wait-timeout 240 winebot >"$work/start.log" 2>&1; then
+    if ! "${compose[@]}" up --no-build --detach --wait --wait-timeout 240 >"$work/start.log" 2>&1; then
         "${compose[@]}" logs --no-color --tail 200 winebot 2>&1 |
             docker run --rm -i --network none --read-only --cap-drop ALL \
               --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" \
@@ -95,6 +106,15 @@ for mode in runtime instrumented; do
     [ "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$cid")" = true ] || fail mutable_root
     [ "$(docker inspect --format '{{.Config.User}}' "$cid")" = 1000:1000 ] || fail root_identity
     [ "$(docker inspect --format '{{json .HostConfig.CapDrop}}' "$cid")" = '["ALL"]' ] || fail capabilities
+    [ "$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$cid")" = 1 ] || fail workload_network_count
+    workload_network="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}' "$cid")"
+    [ "$(docker network inspect --format '{{.Internal}}' "$workload_network")" = true ] || fail workload_network_external
+    [ -z "$(docker port "$cid")" ] || fail workload_ports_published
+    ingress_id="$("${compose[@]}" ps -q ingress)"
+    [ -n "$ingress_id" ] || fail ingress_missing
+    [ "$(docker inspect --format '{{.Image}}' "$ingress_id")" = "$WINEBOT_RUNTIME_IMAGE" ] || fail ingress_wrong_image
+    [ "$(docker port "$ingress_id" 8000/tcp)" = "127.0.0.1:${WINEBOT_API_PORT:-8000}" ] || fail ingress_api_binding
+    [ "$(docker port "$ingress_id" 6080/tcp)" = "127.0.0.1:${WINEBOT_VIEWER_PORT:-6080}" ] || fail ingress_viewer_binding
     # Host networking here observes the host-published loopback endpoints;
     # the application container retains its isolated internal network.
     docker run --rm -i --network host --read-only --cap-drop ALL \
@@ -108,21 +128,27 @@ for mode in runtime instrumented; do
             < tests/qualification/candidate_runtime_probe.py >"$work/probe.log" 2>&1; then
             probe_failure "${mode}_${phase}" "$work/probe.log"
         fi
+        sed -nE '/^WINE11_CANDIDATE_TRACE mode=(runtime|instrumented) result=pass$/p' "$work/probe.log"
         printf 'WINE11_CANDIDATE mode=%s phase=%s result=pass\n' "$mode" "$phase"
     done
     docker cp "$cid:/artifacts/candidate-$mode.png" "artifacts/candidate-images/$mode.png" >/dev/null 2>&1 || fail screenshot_copy
-    screenshot="artifacts/candidate-images/$mode.png"
-    screenshot_bytes="$(stat -c %s "$screenshot")"
-    (( screenshot_bytes <= 256000 )) || fail screenshot_public_limit
-    screenshot_sha="$(sha256sum "$screenshot" | cut -c 1-64)"
-    printf 'WINE11_CANDIDATE_SCREENSHOT name=%s.png bytes=%s sha256=%s base64=' "$mode" "$screenshot_bytes" "$screenshot_sha"
-    base64 -w 0 "$screenshot"
-    printf '\n'
+    emit_screenshot "artifacts/candidate-images/$mode.png" "$mode.png"
+    if ! CANDIDATE_SOURCE_SHA="$source_sha" docker compose \
+        -f compose/docker-compose.yml -f compose/candidate-browser-probe.yml \
+        --profile test --profile interactive run --rm --no-deps --pull never -T \
+        test-runner python tests/qualification/candidate_browser_probe.py \
+        >"$work/browser.log" 2>&1; then
+        sed -nE '/^WINE11_CANDIDATE_BROWSER phase=[a-z_]+ category=[A-Za-z]+ line=[0-9]+ result=fail$/p' "$work/browser.log" | head -n 3
+        fail "${mode}_browser"
+    fi
+    grep -Eq "^WINE11_CANDIDATE_BROWSER mode=$mode result=pass$" "$work/browser.log" || fail browser_result_missing
+    printf 'WINE11_CANDIDATE_BROWSER mode=%s result=pass\n' "$mode"
+    emit_screenshot "artifacts/candidate-images/$mode-dashboard.png" "$mode-dashboard.png"
     # Exercise abrupt disposable runtime loss with the exact same persistent
     # external volumes. No production container or foreign volume is touched.
     "${compose[@]}" kill -s SIGKILL winebot >/dev/null 2>&1 || fail fault_injection
     [ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 137 ] || fail fault_not_observed
-    "${compose[@]}" up --no-build --force-recreate --detach --wait --wait-timeout 240 winebot \
+    "${compose[@]}" up --no-build --force-recreate --detach --wait --wait-timeout 240 \
         >"$work/recreate.log" 2>&1 || fail recreate
     cid="$("${compose[@]}" ps -q winebot)"
     if ! docker exec -i "$cid" python3 - "$mode" replay \
@@ -135,6 +161,6 @@ for mode in runtime instrumented; do
 done
 
 cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","post-stop-input-denial","synthetic-desktop-screenshot","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
 EOF
 printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"

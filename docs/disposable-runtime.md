@@ -43,8 +43,15 @@ private random credentials, prepares six distinct external volumes, and waits
 for real API readiness (`status=ok` and all runtime invariants satisfied).
 Open `http://127.0.0.1:8000/ui`. The command prints the location of the private
 credential file; `scripts/bin/winebot-runtime credentials --name desktop`
-prints its contents in your local terminal. Enter the API control token and VNC
-password in the dashboard Configuration panel. Never put credentials in a URL.
+prints its contents in your local terminal. In the dashboard **Configuration**
+panel, enter the API control token and click **Save Token**. Under **VNC Access**,
+set **VNC Port** to **6080**, enter the VNC password, and click **Save Password**.
+Leave **VNC Host** blank to use the dashboard's hostname. The default dashboard
+port 8000 also selects viewer port 6080 when the VNC Port field is blank.
+**Save Password** submits a requested password or reconnects the viewer. After
+changing a host or port, click **Reconnect** above the desktop (or **Reconnect
+VNC** in the settings panel) to open a fresh connection with those settings.
+Never put credentials in a URL.
 
 For a separate instrumented workcell, use the instrumented digest, another
 instance name, and unused loopback ports:
@@ -54,6 +61,13 @@ scripts/bin/winebot-runtime start --name investigation \
   --image ghcr.io/sempersupra/winebot@sha256:<qualified-instrumented-digest> \
   --mode instrumented --visual cv --api-port 8010 --viewer-port 6090
 ```
+
+For this example, open `http://127.0.0.1:8010/ui` and retrieve the separate
+credentials with `scripts/bin/winebot-runtime credentials --name investigation`.
+Save that instance's API token, then set **Configuration → VNC Access → VNC
+Port** to **6090**. Enter its VNC password, click **Save Password**, and click
+**Reconnect**. The dashboard cannot infer a custom viewer port from API port
+8010; enter the value supplied to `--viewer-port` explicitly.
 
 The launcher stores instance choices with its private credentials. Contradictory
 explicit mode, visual or port options are rejected on subsequent starts. A new
@@ -83,7 +97,14 @@ separately versioned immutable application pack, use the existing
 `compose/disposable.yml` publishes only loopback API and viewer ports, drops all
 runtime capabilities, enables no-new-privileges and sets 2 CPU equivalents,
 3 GiB memory without additional swap, and 512 processes. Its internal Docker
-network blocks normal outbound access. Applications requiring external services
+network blocks normal outbound access. A bounded ingress process from the same
+image publishes the loopback ports and forwards only API 8000 and viewer 6080
+to the Wine service. It receives no state volumes or credentials; only that
+process also joins a normal Docker network. Its separate limit is 128 MiB,
+0.5 CPU equivalents and 32 processes. This avoids Docker's
+[internal-only port publication limitation](https://github.com/moby/moby/discussions/53256)
+without giving the Wine workload an external network route.
+Applications requiring external services
 need an explicitly reviewed network override. The workload receives neither a
 Docker socket nor the launcher's host control directory.
 
@@ -153,14 +174,22 @@ instrumented tooling layer is a composition point for those outer systems.
 ## Candidate qualification and publication
 
 Public hosted CI builds both final images, exercises actual Wine Notepad input
-and persisted save through the API, checks read-only/token/control negatives,
-captures only synthetic desktop pixels, and verifies state after abrupt
+and persisted save through the API, checks read-only/token/control negatives
+and independent Windows input events, then stops and restarts the tracer.
+It compares a real noVNC framebuffer with the native Wine screenshot, checks
+human/CV presentation, captures only synthetic desktop pixels, and verifies state after abrupt
 container replacement. The same tested local objects are scanned, assigned
 source-specific tags, pushed, pulled by registry digest, signed and verified.
 Package inventories are attached as attestations. Raw runtime logs, private
 source, credentials and user data are excluded from public publication.
 
-Read the exact run's `qualification.json` and `publication.json`; a green older
+The published digests then pass through the actual user launcher: custom
+loopback ports, observer access, stop, saved-name restart, unchanged credentials,
+and exact persistent bytes in a newly created container. This produces
+`deployment.json` only after owned fixture cleanup also succeeds.
+
+Read the exact run's `qualification.json`, `publication.json` and
+`deployment.json`; a green older
 source or a pushed tag alone is insufficient. Candidate publication does not
 assert WinInspect provider acceptance, complete reverse engineering coverage,
 physical-hardware qualification, protected hostile-actor control, or a stable

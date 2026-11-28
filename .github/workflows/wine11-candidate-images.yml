@@ -8,12 +8,16 @@ on:
       - 'api/**'
       - 'automation/**'
       - 'compose/disposable.yml'
+      - 'compose/candidate-browser-probe.yml'
       - 'requirements/requirements-rel.txt'
       - 'scripts/init/**'
       - 'scripts/layers/**'
       - 'scripts/internal/**'
       - 'scripts/ci/*candidate*'
-      - 'tests/qualification/candidate_*_probe.py'
+      - 'scripts/ci/test.sh'
+      - 'scripts/bin/winebot-runtime'
+      - 'scripts/diagnostics/runtime-ready.py'
+      - 'tests/**'
   push:
     # Existing owner-authorized integration work. No release/stable tag moves.
     branches: ['rdte/r066-installer-integrated-20261127']
@@ -23,12 +27,16 @@ on:
       - 'api/**'
       - 'automation/**'
       - 'compose/disposable.yml'
+      - 'compose/candidate-browser-probe.yml'
       - 'requirements/requirements-rel.txt'
       - 'scripts/init/**'
       - 'scripts/layers/**'
       - 'scripts/internal/**'
       - 'scripts/ci/*candidate*'
-      - 'tests/qualification/candidate_*_probe.py'
+      - 'scripts/ci/test.sh'
+      - 'scripts/bin/winebot-runtime'
+      - 'scripts/diagnostics/runtime-ready.py'
+      - 'tests/**'
 
 permissions: {}
 
@@ -82,6 +90,10 @@ jobs:
             artifacts/candidate-images/qualification.json
             artifacts/candidate-images/runtime.png
             artifacts/candidate-images/instrumented.png
+            artifacts/candidate-images/runtime-dashboard.png
+            artifacts/candidate-images/instrumented-dashboard.png
+            artifacts/candidate-images/runtime-browser.json
+            artifacts/candidate-images/instrumented-browser.json
             artifacts/candidate-images/runtime.cdx.json
             artifacts/candidate-images/instrumented.cdx.json
           if-no-files-found: warn
@@ -125,6 +137,8 @@ jobs:
         uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
       - name: Publish tested objects and verify registry digests
         run: bash scripts/ci/publish-candidate-images.sh
+      - name: Qualify the published digests through the user host launcher
+        run: bash scripts/ci/qualify-published-candidates.sh
       - name: Preserve public synthetic screenshots and signed-image receipts
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -133,8 +147,13 @@ jobs:
           path: |
             artifacts/candidate-images/qualification.json
             artifacts/candidate-images/publication.json
+            artifacts/candidate-images/deployment.json
             artifacts/candidate-images/runtime.png
             artifacts/candidate-images/instrumented.png
+            artifacts/candidate-images/runtime-dashboard.png
+            artifacts/candidate-images/instrumented-dashboard.png
+            artifacts/candidate-images/runtime-browser.json
+            artifacts/candidate-images/instrumented-browser.json
             artifacts/candidate-images/runtime.cdx.json
             artifacts/candidate-images/instrumented.cdx.json
           if-no-files-found: warn

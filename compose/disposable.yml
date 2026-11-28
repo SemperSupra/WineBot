@@ -69,9 +69,6 @@ services:
       API_TOKEN: ${WINEBOT_API_TOKEN:?provide an API control token}
       API_READONLY_TOKEN: ${WINEBOT_API_READONLY_TOKEN:-}
       VNC_PASSWORD: ${WINEBOT_VNC_PASSWORD:?provide a VNC password}
-    ports:
-      - "127.0.0.1:${WINEBOT_API_PORT:-8000}:8000"
-      - "127.0.0.1:${WINEBOT_VIEWER_PORT:-6080}:6080"
     networks: [session]
     volumes:
       - type: volume
@@ -105,9 +102,41 @@ services:
       retries: 30
       start_period: 30s
 
+  # Internal-only networks have no gateway through which Docker can publish
+  # ports. This fixed-destination relay exposes the two services while the
+  # Wine process remains on the offline network. It receives no credentials
+  # or persistent volumes and does not start Wine or the API itself.
+  ingress:
+    image: ${WINEBOT_RUNTIME_IMAGE:?set a qualified WineBot image digest}
+    entrypoint: ["python3", "-B", "/scripts/internal/disposable-ingress.py"]
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    restart: "no"
+    depends_on:
+      winebot:
+        condition: service_healthy
+    networks: [session, front]
+    ports:
+      - "127.0.0.1:${WINEBOT_API_PORT:-8000}:8000"
+      - "127.0.0.1:${WINEBOT_VIEWER_PORT:-6080}:6080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 2).close() for p in (8000, 6080)]"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
 networks:
   session:
     internal: true
+  front: {}
 
 volumes:
   prefix:

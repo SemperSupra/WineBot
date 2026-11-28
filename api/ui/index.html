@@ -1206,6 +1206,9 @@
     const inputDebugLog = document.getElementById("input-debug-log");
     const vncCrosshair = document.getElementById("vnc-crosshair");
     let crosshairCtx = null;
+    let viewerGeometryObserver = null;
+    let viewerGeometryFrame = null;
+    let lastViewerGeometry = "";
 
     // Toast logic
     function showToast(message, type = "info", duration = 4000) {
@@ -1688,6 +1691,11 @@
 
 
     function resetVncCanvas() {
+      viewerGeometryObserver?.disconnect();
+      viewerGeometryObserver = null;
+      if (viewerGeometryFrame !== null) cancelAnimationFrame(viewerGeometryFrame);
+      viewerGeometryFrame = null;
+      lastViewerGeometry = "";
       const canvases = vncContainer.querySelectorAll("canvas:not(#vnc-crosshair)");
       canvases.forEach((canvas) => canvas.remove());
       vncTraceCanvas = null;
@@ -2044,7 +2052,7 @@
             icon.textContent = "●";
             icon.style.color = "var(--ok)";
             title.textContent = "System Operational";
-            detail.textContent = `All services running. Session: ${lifecycleData?.session_id || "Active"}`;
+            detail.textContent = `Core runtime services running. Session: ${lifecycleData?.session_id || "Active"}`;
         }
     }
 
@@ -2646,11 +2654,40 @@
       });
     }
 
+    function reportViewerGeometry() {
+      const canvas = vncContainer.querySelector("canvas:not(#vnc-crosshair)");
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const presentation = document.body.dataset.viewerPresentation === "cv" ? "CV inspection" : "Human view";
+      const geometry = `${presentation}: source ${canvas.width}x${canvas.height}, browser ${Math.round(rect.width)}x${Math.round(rect.height)}, source pixels per CSS pixel ${scaleX.toFixed(2)}x${scaleY.toFixed(2)}`;
+      if (geometry === lastViewerGeometry) return;
+      lastViewerGeometry = geometry;
+      logMessage("info", `Viewer geometry — ${geometry}.`);
+      if (presentation === "CV inspection" && (Math.abs(scaleX - 1) > 0.02 || Math.abs(scaleY - 1) > 0.02)) {
+        logMessage("warn", "CV viewer geometry is not 1:1. Check the displayed source and browser dimensions before comparing pixels.");
+      }
+    }
+
+    function scheduleViewerGeometry() {
+      if (viewerGeometryFrame !== null) cancelAnimationFrame(viewerGeometryFrame);
+      // Let noVNC and browser layout settle before describing the current geometry.
+      viewerGeometryFrame = requestAnimationFrame(() => {
+        viewerGeometryFrame = requestAnimationFrame(() => {
+          viewerGeometryFrame = null;
+          reportViewerGeometry();
+        });
+      });
+    }
+
     function syncViewerControls() {
       document.getElementById("toolbar-scale").setAttribute("aria-pressed", String(vncScaleToggle.checked));
       document.getElementById("toolbar-viewonly").setAttribute("aria-pressed", String(vncViewOnlyToggle.checked));
       // noVNC clipViewport=false provides scrolling for an unscaled oversized desktop.
       if (rfbInstance) rfbInstance.clipViewport = false;
+      scheduleViewerGeometry();
     }
 
     function initViewerPresentation() {
@@ -2921,13 +2958,9 @@
               });
             }, { passive: true });
             
-            const rect = canvas.getBoundingClientRect();
-            const scaleX = rect.width ? (canvas.width / rect.width) : 0;
-            const scaleY = rect.height ? (canvas.height / rect.height) : 0;
-            logMessage("info", `VNC canvas ${canvas.width}x${canvas.height}, client ${Math.round(rect.width)}x${Math.round(rect.height)} (scale ${scaleX.toFixed(2)}x${scaleY.toFixed(2)})`);
-            if (scaleX && scaleY && (Math.abs(scaleX - 1) > 0.02 || Math.abs(scaleY - 1) > 0.02)) {
-              logMessage("warn", "VNC canvas is scaled in the browser. Mouse clicks can be offset; consider 100% zoom or 1:1 mode.");
-            }
+            viewerGeometryObserver = new ResizeObserver(scheduleViewerGeometry);
+            viewerGeometryObserver.observe(canvas);
+            scheduleViewerGeometry();
           }
           logMessage("info", "Live session connected.");
           if (sessionEndedReason === "vnc") {
