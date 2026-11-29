@@ -1,0 +1,218 @@
+name: Historical candidate receipt custody RDTE
+
+# Bounded audit of the public R075/R076 receipt, not a permanent release gate.
+# The fixture expires 2026-12-12; remove this audit workflow after reconciliation.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/historical-candidate-custody.yml'
+
+permissions: {}
+
+jobs:
+  audit:
+    if: github.repository == 'SemperSupra/WineBot' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.number == 253
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: {{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Retrieve bounded public evidence by fixed IDs
+        env:
+          GH_TOKEN: {{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -f 1024
+          dir="$RUNNER_TEMP/winebot-receipt-audit"
+          mkdir -m 700 "$dir"
+          repo=repos/SemperSupra/WineBot/actions
+          gh api "$repo/runs/46193146510" > "$dir/run.json"
+          gh api "$repo/jobs/141128297070" > "$dir/job.json"
+          gh api "$repo/artifacts/15282598696" > "$dir/artifact.json"
+          gh api "$repo/artifacts/15282598696/zip" > "$dir/receipt.zip"
+      - name: Verify exact run, job, artifact and bounded receipt
+        env:
+          SOURCE_SHA: {{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 - "$RUNNER_TEMP/winebot-receipt-audit" <<'PY'
+          import copy
+          import hashlib
+          import io
+          import json
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          SOURCE = "8efcc5133dd773af9bae0d9b9555bbab0c011a65"
+          REPO = 1141013461
+          RUN = 46193146510
+          JOB = 141128297070
+          ARTIFACT = 15282598696
+          ARCHIVE = "sha256:d7ad24184f77cbb4daf10312fda5d6e449a214c4a8635e085be36ca38034c2cd"
+          STEPS = (
+              "Checkout exact public candidate source",
+              "Assert closed publication boundary before building",
+              "Run the complete required unit suite before image qualification",
+              "Build and qualify both final image objects",
+              "Scan tested objects and generate package inventories",
+              "Preserve bounded qualification receipt only",
+          )
+          CHECKS = {
+              "wine11-version", "read-only-uid1000", "mode-capabilities",
+              "internal-workload-network", "host-published-api-viewer",
+              "read-only-token-denial", "actual-windows-notepad-save",
+              "brokered-ahk-input", "independent-windows-input-sensor",
+              "windows-tracer-stop-restart", "post-stop-input-denial",
+              "synthetic-desktop-screenshot", "live-dashboard-rfb-pixels",
+              "human-cv-viewer-geometry", "sigkill-recreate-state-replay",
+          }
+
+          class Rejected(ValueError):
+              pass
+
+          def require(condition, reason):
+              if not condition:
+                  raise Rejected(reason)
+
+          def unique(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result, "duplicate_key")
+                  result[key] = value
+              return result
+
+          def decode(data):
+              return json.loads(data, object_pairs_hook=unique)
+
+          def hash_bytes(data):
+              return "sha256:" + hashlib.sha256(data).hexdigest()
+
+          def validate_metadata(run, job, artifact):
+              require(run["id"] == RUN and run["head_sha"] == SOURCE
+                      and run["repository"]["id"] == REPO
+                      and run["head_repository"]["id"] == REPO
+                      and run["event"] == "pull_request"
+                      and run["workflow_id"] == 433829357
+                      and run["path"].split("@", 1)[0] == ".github/workflows/wine11-candidate-images.yml",
+                      "run_identity")
+              require(run["status"] == "completed" and run["conclusion"] == "success"
+                      and type(run["run_attempt"]) is int and run["run_attempt"] > 0,
+                      "run_status")
+              require(job["id"] == JOB and job["run_id"] == RUN
+                      and job["run_attempt"] == run["run_attempt"]
+                      and job["name"] == "qualify", "job_identity")
+              require(job["status"] == "completed" and job["conclusion"] == "success"
+                      and "ubuntu-24.04" in job["labels"], "job_status")
+              for name in STEPS:
+                  matches = [s for s in job["steps"] if s["name"] == name]
+                  require(len(matches) == 1 and matches[0]["status"] == "completed"
+                          and matches[0]["conclusion"] == "success", "required_step")
+              origin = artifact["workflow_run"]
+              require(artifact["id"] == ARTIFACT and origin["id"] == RUN
+                      and origin["repository_id"] == REPO
+                      and origin["head_repository_id"] == REPO
+                      and origin["head_sha"] == SOURCE
+                      and artifact["name"] == f"wine11-candidate-qualification-{RUN}",
+                      "artifact_identity")
+              require(artifact["expired"] is False and artifact["digest"] == ARCHIVE
+                      and type(artifact["size_in_bytes"]) is int
+                      and 0 < artifact["size_in_bytes"] <= 65536, "artifact_status")
+
+          def validate_archive(data, artifact, attempt):
+              require(len(data) == artifact["size_in_bytes"] and len(data) <= 65536
+                      and hash_bytes(data) == ARCHIVE, "archive_digest")
+              with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                  entries = archive.infolist()
+                  require(len(entries) == 1 and entries[0].filename == "qualification.json"
+                          and not entries[0].is_dir() and 0 < entries[0].file_size <= 8192
+                          and not entries[0].flag_bits & 1, "archive_members")
+                  with archive.open(entries[0]) as stream:
+                      receipt_bytes = stream.read(8193)
+                  require(len(receipt_bytes) <= 8192, "receipt_size")
+              receipt = decode(receipt_bytes)
+              require(set(receipt) == {"schema", "source_revision", "qualification",
+                      "envelope", "hosted_runner", "run_id", "run_attempt", "images",
+                      "checks", "wininspect_provider_bundled",
+                      "hostile_actor_containment_qualified", "physical_hardware_qualified"},
+                      "receipt_schema")
+              require(receipt["schema"] == "winebot.candidate-images/1"
+                      and receipt["source_revision"] == SOURCE
+                      and receipt["run_id"] == str(RUN)
+                      and receipt["run_attempt"] == str(attempt)
+                      and receipt["qualification"] == "pass"
+                      and receipt["envelope"] == "single-operator-disposable-linux-oci"
+                      and receipt["hosted_runner"] == "ubuntu-24.04", "receipt_identity")
+              require(all(receipt[k] is False for k in (
+                      "wininspect_provider_bundled", "hostile_actor_containment_qualified",
+                      "physical_hardware_qualified")), "receipt_scope")
+              require(len(receipt["checks"]) == len(CHECKS)
+                      and set(receipt["checks"]) == CHECKS, "receipt_checks")
+              images = receipt["images"]
+              require(isinstance(images, list) and len(images) == 2, "image_count")
+              for image in images:
+                  require(set(image) == {"mode", "local_image_id", "bytes"}
+                          and isinstance(image["local_image_id"], str)
+                          and re.fullmatch(r"sha256:[0-9a-f]{64}", image["local_image_id"])
+                          and type(image["bytes"]) is int and image["bytes"] > 0, "image_schema")
+              by_mode = {image["mode"]: image for image in images}
+              require(set(by_mode) == {"runtime", "instrumented"}, "image_modes")
+              runtime, instrumented = by_mode["runtime"], by_mode["instrumented"]
+              require(runtime["local_image_id"] != instrumented["local_image_id"]
+                      and runtime["bytes"] < instrumented["bytes"]
+                      and runtime["bytes"] <= 3500000000
+                      and instrumented["bytes"] <= 4000000000, "image_identity")
+              return hash_bytes(receipt_bytes)
+
+          def reject(call, expected):
+              try:
+                  call()
+              except Rejected as exc:
+                  require(str(exc) == expected, "negative_wrong_reason")
+              else:
+                  raise Rejected("negative_accepted")
+
+          try:
+              root = Path(sys.argv[1])
+              run, job, artifact = (decode((root / name).read_bytes()) for name in
+                                    ("run.json", "job.json", "artifact.json"))
+              validate_metadata(run, job, artifact)
+              data = (root / "receipt.zip").read_bytes()
+              receipt_hash = validate_archive(data, artifact, run["run_attempt"])
+              stale = copy.deepcopy(run)
+              stale["head_sha"] = "0" * 40
+              reject(lambda: validate_metadata(stale, job, artifact), "run_identity")
+              other = copy.deepcopy(job)
+              other["run_id"] = 1
+              reject(lambda: validate_metadata(run, other, artifact), "job_identity")
+              failed = copy.deepcopy(job)
+              next(s for s in failed["steps"] if s["name"] == STEPS[2])["conclusion"] = "failure"
+              reject(lambda: validate_metadata(run, failed, artifact), "required_step")
+              expired = copy.deepcopy(artifact)
+              expired["expired"] = True
+              reject(lambda: validate_metadata(run, job, expired), "artifact_status")
+              reject(lambda: validate_archive(data[:-1] + bytes([data[-1] ^ 1]),
+                                              artifact, run["run_attempt"]), "archive_digest")
+              print("HISTORICAL_CUSTODY result=pass receipt_sha256=" + receipt_hash
+                    + " negatives=5 scope=single_operator publication=blocked")
+          except Rejected as exc:
+              print("HISTORICAL_CUSTODY result=fail reason=" + str(exc))
+              sys.exit(1)
+          except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError,
+                  RuntimeError, zipfile.BadZipFile):
+              print("HISTORICAL_CUSTODY result=fail reason=invalid_evidence")
+              sys.exit(1)
+          PY
+      - name: Clean up bounded local evidence
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/winebot-receipt-audit"
