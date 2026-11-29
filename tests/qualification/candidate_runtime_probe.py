@@ -1,5 +1,6 @@
 """Live OCI qualification, streamed into the tested container; no mock providers."""
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -33,7 +34,7 @@ def report_failure(kind, value, traceback):
 
 sys.excepthook = report_failure
 assert MODE in {"runtime", "instrumented"}
-assert PHASE in {"health", "journey", "replay"}
+assert PHASE in {"health", "journey", "pressure", "replay"}
 TOKEN = os.environ["API_TOKEN"]
 READONLY = os.environ["API_READONLY_TOKEN"]
 FILE = Path("/userdata/winebot-candidate-probe.txt")
@@ -199,6 +200,52 @@ if PHASE == "journey":
     # The screenshot contains only this freshly generated public fixture.
     Path("/config/candidate-replay.txt").write_text(TEXT)
     Path("/home/winebot/candidate-replay.txt").write_text(TEXT)
+elif PHASE == "pressure":
+    # Concurrent read/denial workload against the real post-STOP service.
+    # These are bounded clients, not independently authenticated writers.
+    def counters():
+        result = {}
+        for filename, keys in (
+            ("memory.events", ("max", "oom", "oom_kill")),
+            ("pids.events", ("max",)),
+        ):
+            values = dict(
+                line.split() for line in
+                (Path("/sys/fs/cgroup") / filename).read_text().splitlines()
+            )
+            for key in keys:
+                result[(filename, key)] = int(values[key])
+        return result
+
+    before = counters()
+    file_digest = hashlib.sha256(FILE.read_bytes()).hexdigest()
+    assert file_digest == Path("/config/candidate-file-sha256").read_text()
+    deadline = time.monotonic() + 90
+
+    def client():
+        for _ in range(40):
+            assert time.monotonic() < deadline
+            status, observed = request("/health/runtime", READONLY, timeout=3)
+            assert status == 200 and observed["mode"] == MODE
+            assert observed["source_revision"] == os.environ["WINEBOT_SOURCE_REVISION"]
+            assert request("/input/key", READONLY, {
+                "keys": "must-not-be-delivered",
+            }, timeout=3)[0] == 403
+            assert request("/input/key", TOKEN, {
+                "keys": "must-not-be-delivered",
+            }, timeout=3)[0] == 423
+            time.sleep(0.5)
+        return 120
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(client) for _ in range(4)]
+        assert sum(future.result(timeout=100) for future in futures) == 480
+    assert counters() == before, "resource limit events increased"
+    assert hashlib.sha256(FILE.read_bytes()).hexdigest() == file_digest
+    status, health = request("/health", TOKEN)
+    assert status == 200 and health["status"] == "ok" and health["invariants_ok"]
+    print(f"WINE11_CANDIDATE_PRESSURE mode={MODE} clients=4 requests=480 result=pass",
+          flush=True)
 elif PHASE == "replay":
     assert saved_text() == TEXT, "saved application data changed on recreation"
     assert hashlib.sha256(FILE.read_bytes()).hexdigest() == Path("/config/candidate-file-sha256").read_text()
