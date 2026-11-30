@@ -134,30 +134,45 @@ run_sidecar() {
     printf 'WINEBOT_CRE_BRIDGE mode=%s phase=%s result=pass\n' "$mode" "$phase"
 }
 
-run_sidecar actuate operator
-run_sidecar observe observer
-if [[ $mode == instrumented ]]; then
-    run_sidecar sensor operator
-fi
-run_sidecar stop operator
-
 # Independent read-only byte check in a THIRD container, outside WineBot and
 # CRE, without API credentials, Docker socket, guest process namespace or net.
-if ! timeout -k 5s 35s docker run --rm --network none --user 1000:1000 \
-    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-    --pids-limit 16 --memory 96m --memory-swap 96m --cpus 0.25 \
-    --mount "type=volume,src=$WINEBOT_USERDATA_VOLUME,dst=/verify,readonly" \
-    --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" -B -c '
+verify_saved() {
+    local expected=$1 stage=$2
+    if ! timeout -k 5s 35s docker run --rm --network none --user 1000:1000 \
+        --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+        --pids-limit 16 --memory 96m --memory-swap 96m --cpus 0.25 \
+        --mount "type=volume,src=$WINEBOT_USERDATA_VOLUME,dst=/verify,readonly" \
+        --env "CRE_EXPECTED_TEXT=$expected" \
+        --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" -B -c '
+import os
+import time
 from pathlib import Path
-raw = Path("/verify/cre-wine11-fixture.txt").read_bytes()
-text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig")
-assert text == "CRE WineBot source-exact actuator witness"
+deadline = time.monotonic() + 8
+while True:
+    raw = Path("/verify/cre-wine11-fixture.txt").read_bytes()
+    text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig")
+    if text == os.environ["CRE_EXPECTED_TEXT"]:
+        break
+    assert time.monotonic() < deadline
+    time.sleep(0.2)
 print("CRE_INDEPENDENT_BYTES_PASS")
 ' >"$work/verify.log" 2>&1; then
-    fail independent_byte_mismatch
+        fail "$stage"
+    fi
+    grep -Fxq 'CRE_INDEPENDENT_BYTES_PASS' "$work/verify.log" || fail "$stage"
+    printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=pass\n' "$mode" "$stage"
+}
+
+run_sidecar actuate operator
+run_sidecar observe observer
+verify_saved 'CRE WineBot source-exact actuator witness' initial_bytes
+if [[ $mode == instrumented ]]; then
+    run_sidecar sensor-off operator
+    verify_saved 'CRE sensor disabled witness' disabled_sensor_bytes
+    run_sidecar sensor-on operator
 fi
-grep -Fxq 'CRE_INDEPENDENT_BYTES_PASS' "$work/verify.log" || fail independent_byte_mismatch
+run_sidecar stop operator
+verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
-printf 'WINEBOT_CRE_BRIDGE mode=%s stage=independent_bytes result=pass\n' "$mode"
 printf 'WINEBOT_CRE_BRIDGE mode=%s stage=qualified source=%s boundary=public-oci-interface-only result=pass\n' \
     "$mode" "$source_sha"

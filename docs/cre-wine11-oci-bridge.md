@@ -31,6 +31,8 @@ It does not add a competing scheduler, credential issuer or control broker.
 | Observer-only credential and denied keyboard/trace mutation | Required | Required |
 | Windows AHK hook keydown+keyup, independent of broker key-sent | Must be absent | Required |
 | Operator toggle of Windows hook stop/start with readback | Disabled | Required |
+| Disabled hook emits no fresh window key events during a distinct independently verified real GUI save | Not applicable | Required |
+| Restarted hook emits fresh keydown/up during independently verified restoration of original text | Not applicable | Required |
 | WinInspect observation capability discovery | 409 disabled | Not-installed, unverified |
 | STOP_NOW and writer's subsequent input denial | Required | Required |
 | Independent persisted byte check from a network-none container | Required | Required |
@@ -66,6 +68,8 @@ Ubuntu 24.04, each with a hard 45-minute timeout. The entrypoint is
 scripts/cre/qualify-oci-bridge.sh; it checks exact commit identity, source
 cleanliness and the unconditional R075 publication hold before any build.
 A partial or stale receipt is never treated as success.
+
+The hook differential uses the existing Windows event timestamp filter and window scope. A separate network-none verifier checks the initial, disabled-sensor and final saved data; stale hook records cannot satisfy the restarted-sensor predicate. It does not establish arbitrary key fidelity, reliable capture of every transition, or synchronized remote clocks.
 
 Acceptance requires both actual built-mode CI jobs to pass (not merely syntax
 checks), fixed independent sensor and actuator stage markers and byte readback.

@@ -18,6 +18,7 @@ SESSION = os.environ.get("CRE_FIXTURE_SESSION", "")
 SOURCE = os.environ.get("CRE_FIXTURE_SOURCE", "")
 TOKEN = os.environ.get("CRE_FIXTURE_TOKEN", "")
 TEXT = "CRE WineBot source-exact actuator witness"
+OFF_TEXT = "CRE sensor disabled witness"
 WINDOW = "cre-wine11-fixture.txt"
 HOST = "http://winebot:8000"
 
@@ -101,7 +102,11 @@ def run_actuator():
         "challenge_token": challenge["token"],
     })
     assert code == 200
-    for key in ("ctrl+a", TEXT, "ctrl+s"):
+    send_text(TEXT)
+
+
+def send_text(text):
+    for key in ("ctrl+a", text, "ctrl+s"):
         code, result = rpc("/input/key", body={
             "keys": key, "window_title": WINDOW, "backend": "ahk",
         })
@@ -131,15 +136,53 @@ def read_sensor():
         time.sleep(0.2)
 
 
-def toggle_sensor():
+def fresh_window_events(since_ms):
+    code, response = rpc(f"/input/events?source=windows&limit=200&since_epoch_ms={since_ms}")
+    assert code == 200 and isinstance(response["events"], list)
+    return {
+        item["event"]
+        for item in response["events"]
+        if item.get("tool") == "ahk_hook"
+        and WINDOW in item.get("window_title", "")
+        and item.get("event") in {"keydown", "keyup"}
+        and type(item.get("timestamp_epoch_ms")) is int
+        and item["timestamp_epoch_ms"] >= since_ms
+    }
+
+
+def sensor_off():
     assert MODE == "instrumented"
     assert wait_trace(True)["running"] is True
     code, response = rpc("/input/trace/windows/stop", body={})
     assert code == 200 and response["status"] == "stopped"
     assert wait_trace(False)["running"] is False
+    # Allow the terminating sampler to drain. The independent verifier checks
+    # that the intervening real GUI save changed bytes, not just API status.
+    time.sleep(0.5)
+    since = time.time_ns() // 1_000_000
+    send_text(OFF_TEXT)
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        assert not fresh_window_events(since), "disabled_sensor_emitted_fresh_key_event"
+        time.sleep(0.2)
+    assert wait_trace(False)["running"] is False
+
+
+def sensor_on():
+    assert MODE == "instrumented"
+    assert wait_trace(False)["running"] is False
     code, response = rpc("/input/trace/windows/start", body={"backend": "ahk"})
     assert code == 200 and response["status"] == "started"
     assert wait_trace(True)["backend"] == "ahk"
+    # A running PID is not enough: fresh, time-bounded events for this window
+    # must be observed after a second real, independently verified GUI save.
+    time.sleep(0.5)
+    since = time.time_ns() // 1_000_000
+    send_text(TEXT)
+    deadline = time.monotonic() + 8
+    while not {"keydown", "keyup"} <= fresh_window_events(since):
+        assert time.monotonic() < deadline, "restored_sensor_missing_fresh_key_pair"
+        time.sleep(0.2)
 
 
 def stop_and_deny():
@@ -149,7 +192,7 @@ def stop_and_deny():
 
 
 assert MODE in ("runtime", "instrumented")
-assert PHASE in ("actuate", "observe", "sensor", "stop")
+assert PHASE in ("actuate", "observe", "sensor-off", "sensor-on", "stop")
 assert len(SOURCE) == 40 and all(c in "0123456789abcdef" for c in SOURCE)
 assert SESSION and len(SESSION) < 96 and all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in SESSION)
 assert TOKEN and len(TOKEN) < 512
@@ -159,8 +202,10 @@ if PHASE == "actuate":
     run_actuator()
 elif PHASE == "observe":
     read_sensor()
-elif PHASE == "sensor":
-    toggle_sensor()
+elif PHASE == "sensor-off":
+    sensor_off()
+elif PHASE == "sensor-on":
+    sensor_on()
 else:
     stop_and_deny()
 print(f"WINEBOT_CRE_BRIDGE mode={MODE} phase={PHASE} result=pass", flush=True)
