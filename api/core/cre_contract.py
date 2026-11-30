@@ -5,9 +5,10 @@ It never dispatches, starts instrumentation, enumerates private targets, or
 asserts guest/host security from the guest's own self-report.
 """
 
+import contextlib
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,8 @@ def _resource_events(root: Path = Path("/sys/fs/cgroup")) -> dict[str, Any]:
     try:
         readings: dict[str, dict[str, int]] = {}
         for file in ("memory.events", "pids.events"):
-            data = (root / file).read_bytes()
+            with (root / file).open("rb") as handle:
+                data = handle.read(4097)
             if len(data) > 4096:
                 return result
             entries: dict[str, int] = {}
@@ -178,15 +180,13 @@ def snapshot(provider: dict[str, Any]) -> dict[str, Any]:
     selected = runtime_modes.mode()
     trace_running = False
     if present and selected == "instrumented":
-        try:
+        with contextlib.suppress(OSError, ValueError):
             trace_running = bool(input_trace_windows_running(session_dir))
-        except (OSError, ValueError):
-            pass
     return {
         "contract": CONTRACT,
         "source_revision": _pin(),
         "mode": selected,
-        "observed_at": datetime.now(timezone.utc).isoformat(),
+        "observed_at": datetime.now(UTC).isoformat(),
         "producer": SOURCE,
         "freshness": "on-request-not-transactionally-atomic",
         "sequence": None,
