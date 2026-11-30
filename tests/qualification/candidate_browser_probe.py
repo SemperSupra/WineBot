@@ -150,6 +150,46 @@ def main():
             # A few caret/cursor/clock pixels may change between native and RFB capture.
             assert match >= 0.98
 
+            PHASE = "keyboard_dashboard"
+            # Exercise the live dashboard with keyboard input only after view-only
+            # admission. Do not synthesize focus or dispatch events into Wine.
+            def tab_to(target, key="Tab"):
+                for _ in range(80):
+                    page.keyboard.press(key)
+                    if target.evaluate("element => element === document.activeElement"):
+                        assert target.evaluate("element => element.matches(':focus-visible')")
+                        return
+                raise AssertionError("keyboard_focus_unreachable")
+
+            keyboard_settings = page.get_by_role("button", name="Toggle VNC Settings", exact=True)
+            presentation = page.locator("#viewer-presentation")
+            expect(presentation).to_be_hidden()
+            tab_to(keyboard_settings)
+            page.keyboard.press("Enter")
+            expect(presentation).to_be_visible()
+            tab_to(presentation)
+            # Native select keyboard interaction; derive order from the actual DOM.
+            def choose_presentation(value):
+                values = presentation.locator("option").evaluate_all(
+                    "options => options.map(option => option.value)"
+                )
+                assert value in values
+                page.keyboard.press("Home")
+                for _ in range(values.index(value)):
+                    page.keyboard.press("ArrowDown")
+                expect(presentation).to_have_value(value)
+
+            choose_presentation("cv")
+            expect(page.locator("#vnc-scale")).to_be_disabled()
+            choose_presentation("human")
+            tab_to(keyboard_settings, "Shift+Tab")
+            page.keyboard.press("Space")
+            expect(presentation).to_be_hidden()
+            expect(keyboard_settings).to_be_focused()
+            expect(page.locator("#toolbar-viewonly")).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#badge-vnc")).to_have_text("connected")
+            print(f"WINE11_CANDIDATE_KEYBOARD mode={mode} result=pass", flush=True)
+
             PHASE = "cv_geometry"
             settings = page.get_by_role("button", name="Toggle VNC Settings", exact=True)
             settings.click()
@@ -213,6 +253,7 @@ def main():
                     "bytes": len(screenshot),
                     "sha256": hashlib.sha256(screenshot).hexdigest(),
                 },
+                "dashboard_keyboard_focus_qualified": True,
                 "assistive_technology_qualified": False,
                 "wininspect_event_delivery_qualified": False,
             }
