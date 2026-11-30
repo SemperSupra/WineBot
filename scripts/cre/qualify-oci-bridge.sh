@@ -149,12 +149,16 @@ run_sidecar() {
             printf 'WINEBOT_CRE_BRIDGE mode=%s phase=missing-target result=fail\n' "$mode"
             return 1
         fi
-        fail "${phase}_probe"
+        printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s_probe result=fail\n' "$mode" "$phase" >&2
+        return 1
     fi
     if [[ $phase == missing-target ]]; then
         grep -E "^WINEBOT_CRE_BRIDGE mode=$mode check=missing_(xdotool|ahk)_(refusal|hook_absence) result=(pass|fail)$" "$log" || fail missing_target_receipt
     fi
-    grep -Fxq "WINEBOT_CRE_BRIDGE mode=$mode phase=$phase result=pass" "$log" || fail "${phase}_receipt"
+    if ! grep -Fxq "WINEBOT_CRE_BRIDGE mode=$mode phase=$phase result=pass" "$log"; then
+        printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s_receipt result=fail\n' "$mode" "$phase" >&2
+        return 1
+    fi
     printf 'WINEBOT_CRE_BRIDGE mode=%s phase=%s result=pass\n' "$mode" "$phase"
 }
 
@@ -185,9 +189,13 @@ while True:
     time.sleep(0.2)
 print("CRE_INDEPENDENT_BYTES_PASS")
 ' >"$work/verify.log" 2>&1; then
-        fail "$stage"
+        printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=fail\n' "$mode" "$stage" >&2
+        return 1
     fi
-    grep -Fxq 'CRE_INDEPENDENT_BYTES_PASS' "$work/verify.log" || fail "$stage"
+    if ! grep -Fxq 'CRE_INDEPENDENT_BYTES_PASS' "$work/verify.log"; then
+        printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=fail\n' "$mode" "$stage" >&2
+        return 1
+    fi
     printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=pass\n' "$mode" "$stage"
 }
 
@@ -211,16 +219,17 @@ run_sidecar lease-regrant operator
 run_sidecar target-pair operator
 verify_saved 'CRE second window selected' sibling_selected cre-wine11-sibling.txt
 verify_saved 'CRE WineBot source-exact actuator witness' original_unchanged
-# Even if the actuator reports unexpected success, retain an independent
-# persisted-state witness before failing the new missing-target qualification.
+# Keep every missing-target assertion mandatory, but do not abandon STOP
+# or confirmed retirement on the first independent mismatch. A failed
+# assertion must remain a terminal non-qualification after cleanup.
 missing_target_ok=1
 run_sidecar missing-target operator || missing_target_ok=0
-verify_saved 'CRE WineBot source-exact actuator witness' missing_target_original_unchanged
-verify_saved 'CRE second window selected' missing_target_sibling_unchanged cre-wine11-sibling.txt
-((missing_target_ok)) || fail missing_target_refusal_or_observation
-run_sidecar stop operator
-verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
-verify_saved 'CRE second window selected' sibling_after_stop cre-wine11-sibling.txt
+verify_saved 'CRE WineBot source-exact actuator witness' missing_target_original_unchanged || missing_target_ok=0
+verify_saved 'CRE second window selected' missing_target_sibling_unchanged cre-wine11-sibling.txt || missing_target_ok=0
+stop_ok=1
+run_sidecar stop operator || stop_ok=0
+verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes || stop_ok=0
+verify_saved 'CRE second window selected' sibling_after_stop cre-wine11-sibling.txt || stop_ok=0
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
 # Do not declare qualification while cleanup is merely a best-effort EXIT
 # trap. Require positive successful provider inventories and exact absence.
@@ -256,5 +265,8 @@ for volume in "${created_volumes[@]}"; do
 done
 created_volumes=()
 printf 'WINEBOT_CRE_BRIDGE mode=%s stage=retirement_confirmed_absent result=pass\n' "$mode"
+# A cleanup success cannot promote a failed actuator or effect assertion.
+((missing_target_ok)) || fail missing_target_refusal_or_observation
+((stop_ok)) || fail stop_or_post_stop_effect
 printf 'WINEBOT_CRE_BRIDGE mode=%s stage=qualified source=%s boundary=public-oci-interface-only result=pass\n' \
     "$mode" "$source_sha"

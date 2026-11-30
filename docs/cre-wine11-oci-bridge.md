@@ -157,3 +157,7 @@ raw event or response data. An actual failure is a production-owner blocker,
 not permission to relax this test or modify other workcells. X11 identifiers
 and AHK title matching remain distinct; this does not prove arbitrary native
 handle, stale-window race or in-flight cancellation behavior.
+
+### Unresolved-target failure containment
+
+The exact predecessor `61783783c388b4e6720a67f2fada80022c1611a5` failed the AHK missing-window refusal in both Wine 11 modes (public Actions run [46414370762](https://github.com/SemperSupra/WineBot/actions/runs/46414370762)). Instrumented AHK hook absence and independent sibling saved-content preservation also failed; xdotool refusal passed. This is a production actuator targeting defect, not permission to repair the actuator in this workcell. The negative assertions remain mandatory. The runner now attempts both independent readbacks, STOP and the same confirmed Docker retirement even after a missing-target failure. A successful STOP or retirement never turns an actuator/effect failure into qualification. Post-STOP content checks retain the original expected content; a pre-existing mismatch can therefore still fail them. This is failure-path evidence, not a production fix or arbitrary vantage integration. No raw evidence, registry push or bridge artifact upload.
