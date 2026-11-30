@@ -85,10 +85,10 @@ def validate(plan):
         problems.append("gate-inventory")
     else:
         ids = [row.get("id") if isinstance(row, dict) else None for row in gate_rows]
-        if set(ids) != set(GATES) or len(ids) != len(set(ids)):
+        if not all(isinstance(item, str) for item in ids) or len(ids) != len(set(ids)) or set(ids) != set(GATES):
             problems.append("gate-identity")
         for row in gate_rows:
-            if not isinstance(row, dict) or row.get("status") not in STATES:
+            if not isinstance(row, dict) or not isinstance(row.get("status"), str) or row.get("status") not in STATES:
                 problems.append("gate-status")
                 continue
             receipt = row.get("receipt")
@@ -103,15 +103,15 @@ def validate(plan):
         problems.append("venue-inventory")
     else:
         ids = [row.get("id") if isinstance(row, dict) else None for row in venue_rows]
-        if set(ids) != set(VENUES) or len(ids) != len(set(ids)):
+        if not all(isinstance(item, str) for item in ids) or len(ids) != len(set(ids)) or set(ids) != set(VENUES):
             problems.append("venue-identity")
         for row in venue_rows:
             if not isinstance(row, dict):
                 problems.append("venue-shape")
                 continue
-            if row.get("kind") != VENUES.get(row.get("id")):
+            if not isinstance(row.get("id"), str) or row.get("kind") != VENUES.get(row["id"]):
                 problems.append("venue-kind")
-            if row.get("status") not in STATES:
+            if not isinstance(row.get("status"), str) or row.get("status") not in STATES:
                 problems.append("venue-status")
             dev = row.get("device_capabilities")
             if not isinstance(dev, dict) or set(dev) != DEVICES:
