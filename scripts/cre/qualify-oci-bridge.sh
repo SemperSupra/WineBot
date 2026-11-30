@@ -24,10 +24,17 @@ fi
 work=$(mktemp -d)
 project="winebot-cre-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${mode}"
 probe_name="${project}-sidecar"
+verify_name="${project}-verifier"
+workcell_label="org.winebot.cre.workcell=$project"
 created_volumes=()
 started=0
 cleanup() {
-    docker rm -f "$probe_name" >/dev/null 2>&1 || true
+    # Emergency cleanup only touches exact names owned by this run.
+    for owned_name in "$probe_name" "$verify_name"; do
+        if [[ $(docker inspect --type container --format '{{index .Config.Labels "org.winebot.cre.workcell"}}' "$owned_name" 2>/dev/null) == "$project" ]]; then
+            docker rm -f "$owned_name" >/dev/null 2>&1 || true
+        fi
+    done
     if ((started)); then
         docker compose -p "$project" -f compose/disposable.yml down --remove-orphans > /dev/null 2>&1 || true
     fi
@@ -75,6 +82,10 @@ started=1
 cid=$("${compose[@]}" ps -q winebot)
 [[ -n $cid && $(docker inspect --format '{{.Image}}' "$cid") == "$WINEBOT_RUNTIME_IMAGE" ]] || fail wrong_target
 [[ $(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$cid") == true ]] || fail writable_winebot
+wine_version=$(timeout -k 3s 10s docker exec "$cid" wine --version 2>"$work/wine-version.log") || fail actual_wine_version
+[[ $wine_version =~ ^wine-([0-9]+)\. ]] || fail actual_wine_version
+(( BASH_REMATCH[1] >= 11 )) || fail actual_wine_below_11
+printf 'WINEBOT_CRE_BRIDGE mode=%s stage=actual_wine11plus result=pass\n' "$mode"
 network="${project}_session"
 [[ $(docker network inspect --format '{{.Internal}}' "$network") == true ]] || fail target_network_not_internal
 
@@ -120,7 +131,7 @@ run_sidecar() {
     esac
     log="$work/$phase.log"
     if ! timeout -k 5s 65s docker run --rm --name "$probe_name" \
-        --network "$network" --user 1000:1000 \
+        --network "$network" --label "$workcell_label" --user 1000:1000 \
         --read-only --cap-drop ALL --security-opt no-new-privileges:true \
         --pids-limit 32 --memory 128m --memory-swap 128m --cpus 0.5 \
         --mount "type=bind,src=$PWD/scripts/cre/sidecar_probe.py,dst=/cre-probe.py,readonly" \
@@ -138,7 +149,7 @@ run_sidecar() {
 # CRE, without API credentials, Docker socket, guest process namespace or net.
 verify_saved() {
     local expected=$1 stage=$2
-    if ! timeout -k 5s 35s docker run --rm --network none --user 1000:1000 \
+    if ! timeout -k 5s 35s docker run --rm --name "$verify_name" --label "$workcell_label" --network none --user 1000:1000 \
         --read-only --cap-drop ALL --security-opt no-new-privileges:true \
         --pids-limit 16 --memory 96m --memory-swap 96m --cpus 0.25 \
         --mount "type=volume,src=$WINEBOT_USERDATA_VOLUME,dst=/verify,readonly" \
@@ -174,5 +185,39 @@ fi
 run_sidecar stop operator
 verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
+# Do not declare qualification while cleanup is merely a best-effort EXIT
+# trap. Require positive successful provider inventories and exact absence.
+# This is Docker-scoped retirement only, not host/guest process attestation.
+project_ids=$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project") || fail retirement_inventory_before
+grep -Fxq -- "$cid" <<<"$project_ids" || fail retirement_missing_target
+if ! "${compose[@]}" down --remove-orphans >"$work/down.log" 2>&1; then
+    fail retirement_compose_down
+fi
+started=0
+for volume in "${created_volumes[@]}"; do
+    docker volume rm "$volume" >>"$work/down.log" 2>&1 || fail retirement_volume_remove
+done
+all_ids=$(docker ps -aq --no-trunc) || fail retirement_container_inventory
+while IFS= read -r owned_id; do
+    [[ -n $owned_id ]] || continue
+    if grep -Fxq -- "$owned_id" <<<"$all_ids"; then fail retirement_container_present; fi
+done <<<"$project_ids"
+compose_left=$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project") || fail retirement_compose_inventory
+probe_left=$(docker ps -aq --no-trunc --filter "label=$workcell_label") || fail retirement_probe_inventory
+[[ -z $compose_left && -z $probe_left ]] || fail retirement_owned_container_present
+names=$(docker ps -a --format '{{.Names}}') || fail retirement_name_inventory
+for owned_name in "$probe_name" "$verify_name"; do
+    if grep -Fxq -- "$owned_name" <<<"$names"; then fail retirement_named_container_present; fi
+done
+networks=$(docker network ls --format '{{.Name}}') || fail retirement_network_inventory
+for owned_network in "$network" "${project}_front"; do
+    if grep -Fxq -- "$owned_network" <<<"$networks"; then fail retirement_network_present; fi
+done
+remaining_volumes=$(docker volume ls --format '{{.Name}}') || fail retirement_volume_inventory
+for volume in "${created_volumes[@]}"; do
+    if grep -Fxq -- "$volume" <<<"$remaining_volumes"; then fail retirement_volume_present; fi
+done
+created_volumes=()
+printf 'WINEBOT_CRE_BRIDGE mode=%s stage=retirement_confirmed_absent result=pass\n' "$mode"
 printf 'WINEBOT_CRE_BRIDGE mode=%s stage=qualified source=%s boundary=public-oci-interface-only result=pass\n' \
     "$mode" "$source_sha"

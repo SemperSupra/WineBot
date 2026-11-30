@@ -81,3 +81,17 @@ Authoritative handoffs:
 - WineBot: https://github.com/mark-e-deyoung/winebot-research/issues/3
 - CRE: https://github.com/mark-e-deyoung/ghidra-tools/issues/4
 - WineBot owning delivery PR: https://github.com/SemperSupra/WineBot/pull/250
+
+## R084 follow-on: positive retirement and engine-version checks
+
+The final `qualified` marker now requires independent actual `wine --version`
+major 11 or later and successful Docker provider inventory **after** explicit
+Compose teardown and removal of this run's six synthetic external volumes.
+Exact pre-teardown Compose container IDs, the Compose project label, the unique
+sidecar/verifier workcell label and names, and both expected network and volume
+names must be absent from successful inventories. An inventory failure is a
+failed qualification, not evidence of absence. Emergency cleanup remains best
+effort on failure and cannot generate PASS. No global prune or deletion of
+unrelated objects; this checks Docker-scoped retirement, not arbitrary host
+process or hardware retirement. The verifier checks decoded fixture file text,
+not a fixed encoding or byte-identical cross-platform file representation.
