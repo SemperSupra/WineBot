@@ -1,0 +1,79 @@
+# CRE × WineBot 11 — OCI bridge smoke (R084)
+
+This is a source-exact, public-only cross-product **interface feasibility** test,
+not a release of the private CRE runtime. It makes two separate, parallel
+standard free-tier hosted builds from the same pinned WineHQ 11 WineBot source:
+one ordinary runtime and one instrumented image.
+
+## Placement
+
+The WineBot target runs in its existing read-only, resource-limited Docker
+container with six external synthetic fixture volumes. A **separate** CRE-
+compatible probe runs as a container with only the WineBot internal session
+network, UID/GID 1000, read-only root, all capabilities dropped, no privilege
+escalation, capped memory/PIDs/CPU, and one role-specific API token per process.
+It does not share WineBot state volumes, the Docker socket or host PID namespace.
+An independent third container, with network disabled and a read-only fixture
+volume, checks the actual saved Notepad data.
+
+The sidecar currently reuses the locally built WineBot OCI filesystem to avoid
+a third, unpinned interpreter image. The Python probe is a narrowly scoped
+public implementation of the **integration surface**, not the private CRE
+workspace binary, a production CRE sidecar image, or a general debugger.
+It does not add a competing scheduler, credential issuer or control broker.
+
+## What is exercised
+
+| Boundary | Runtime | Instrumented |
+| --- | --- | --- |
+| Exact source and passive winebot.runtime/1 discovery | Required | Required |
+| Native Wine 11 Notepad GUI, granted brokered AHK keyboard and save | Required | Required |
+| Observer-only credential and denied keyboard/trace mutation | Required | Required |
+| Windows AHK hook keydown+keyup, independent of broker key-sent | Must be absent | Required |
+| Operator toggle of Windows hook stop/start with readback | Disabled | Required |
+| WinInspect observation capability discovery | 409 disabled | Not-installed, unverified |
+| STOP_NOW and writer's subsequent input denial | Required | Required |
+| Independent persisted byte check from a network-none container | Required | Required |
+| No host Docker socket, guest data mount, capabilities or writable root in the probe | Required | Required |
+
+The actual control action remains mediated by WineBot; the probe cannot bypass
+the broker. The observer cannot actuate. Published logs use fixed stage markers;
+credentials, screenshots, event payloads, process contents and private CRE
+source are never published. Only disposable generated test volumes are removed.
+
+## What is *not* qualified
+
+The private CRE instrumented runtime is **not built or deployed** by this test.
+The CRE workspace's frozen API 1.1 and cre.products/1 remain with their owner.
+WinInspect v0.5.0/wire 0.4.0 is not admitted; no genuine WinInspect provider or
+event feed is claimed. Dynamic watchpoint/GDB attachment to Wine internals,
+Wine server/kernel/syscall and driver hooks, arbitrary vantage-point selection,
+QEMU/VHE GPU/MMIO/DMA/IRQ, native WinBot oracle, independently authenticated
+multi-actor control, hostile guest isolation, native assistive technology,
+virtual-machine fidelity and physical hardware remain separate gates.
+
+For those deeper vantages, prefer a separately approved host or VM monitor
+and typed least-authority relay; **do not** add Docker privileged mode, host
+PID or SYS_PTRACE to the default target/observer just to make a test pass.
+Linux containers isolate processes; they are not substitutes for a hypervisor
+or a physical device probe.
+
+## Reproduction and custody
+
+The workflow at .github/workflows/cre-wine11-oci-bridge.yml is PR-only,
+same-repository-only, and executes two mode jobs in parallel on public hosted
+Ubuntu 24.04, each with a hard 45-minute timeout. The entrypoint is
+scripts/cre/qualify-oci-bridge.sh; it checks exact commit identity, source
+cleanliness and the unconditional R075 publication hold before any build.
+A partial or stale receipt is never treated as success.
+
+Acceptance requires both actual built-mode CI jobs to pass (not merely syntax
+checks), fixed independent sensor and actuator stage markers and byte readback.
+New registry publication, hardware approval and protected-main merge are
+forbidden. All eight pre-hardware gates remain open; status is
+NOT_READY_FOR_HARDWARE_TEST.
+
+Authoritative handoffs:
+- WineBot: https://github.com/mark-e-deyoung/winebot-research/issues/3
+- CRE: https://github.com/mark-e-deyoung/ghidra-tools/issues/4
+- WineBot owning delivery PR: https://github.com/SemperSupra/WineBot/pull/250
