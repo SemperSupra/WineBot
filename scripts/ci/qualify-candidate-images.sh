@@ -142,40 +142,7 @@ for mode in runtime instrumented; do
     # minutes. This is not a hostile actor or physical hardware test.
     soak_events() {
         timeout 10 docker exec "$cid" cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/pids.events |
-            grep -E '^(max|oom|oom_kill) [0-9]+ "artifacts/candidate-images/$mode.png" >/dev/null 2>&1 || fail screenshot_copy
-    emit_screenshot "artifacts/candidate-images/$mode.png" "$mode.png"
-    if ! CANDIDATE_SOURCE_SHA="$source_sha" docker compose \
-        -f compose/docker-compose.yml -f compose/candidate-browser-probe.yml \
-        --profile test --profile interactive run --rm --no-deps --pull never -T \
-        test-runner python tests/qualification/candidate_browser_probe.py \
-        >"$work/browser.log" 2>&1; then
-        sed -nE '/^WINE11_CANDIDATE_BROWSER phase=[a-z_]+ category=[A-Za-z]+ line=[0-9]+ result=fail$/p' "$work/browser.log" | head -n 3
-        fail "${mode}_browser"
-    fi
-    grep -Eq "^WINE11_CANDIDATE_BROWSER mode=$mode result=pass$" "$work/browser.log" || fail browser_result_missing
-    printf 'WINE11_CANDIDATE_BROWSER mode=%s result=pass\n' "$mode"
-    emit_screenshot "artifacts/candidate-images/$mode-dashboard.png" "$mode-dashboard.png"
-    # Exercise abrupt disposable runtime loss with the exact same persistent
-    # external volumes. No production container or foreign volume is touched.
-    "${compose[@]}" kill -s SIGKILL winebot >/dev/null 2>&1 || fail fault_injection
-    [ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 137 ] || fail fault_not_observed
-    "${compose[@]}" up --no-build --force-recreate --detach --wait --wait-timeout 240 \
-        >"$work/recreate.log" 2>&1 || fail recreate
-    cid="$("${compose[@]}" ps -q winebot)"
-    if ! docker exec -i "$cid" python3 - "$mode" replay \
-        < tests/qualification/candidate_runtime_probe.py >"$work/replay.log" 2>&1; then
-        probe_failure "${mode}_replay" "$work/replay.log"
-    fi
-    printf 'WINE11_CANDIDATE mode=%s phase=replay result=pass\n' "$mode"
-    "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || fail teardown
-    project=""
-done
-
-cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
-EOF
-printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"
-
+            grep -E '^(max|oom|oom_kill) [0-9]+$'
     }
     soak_before="$(soak_events)" || fail "${mode}_soak_counters"
     [ "$(printf '%s\n' "$soak_before" | wc -l)" -eq 4 ] || fail "${mode}_soak_counter_shape"
@@ -235,6 +202,6 @@ printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\
 done
 
 cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
 EOF
 printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"
