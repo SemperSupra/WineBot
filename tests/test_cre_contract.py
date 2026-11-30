@@ -47,7 +47,7 @@ def test_authentication_and_readonly_role_are_preserved():
     # observer credential.  No CRE-specific mutation route is created.
     assert client.post("/input/key", headers=READER,
                        json={"keys": "MUST_NOT_DELIVER"}).status_code == 403
-    routes = [x for x in app.routes if x.path.startswith("/cre/")]
+    routes = [x for x in app.routes if getattr(x, "path", "").startswith("/cre/")]
     assert len(routes) == 2
     assert all(x.methods == {"GET"} for x in routes)
 
