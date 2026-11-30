@@ -1,0 +1,164 @@
+{
+  "schema": "winebot.hardware-venue-plan.v1",
+  "disposition": "NOT_READY_FOR_HARDWARE_TEST",
+  "reference_source_sha": "8efcc5133dd773af9bae0d9b9555bbab0c011a65",
+  "wine_major_floor": 11,
+  "image_digests": {
+    "runtime": null,
+    "instrumented": null
+  },
+  "controls": {
+    "physical_execution_authorized": false,
+    "publication_authorized": false,
+    "private_data_on_public_runners": false,
+    "modify_live_prefix": false,
+    "untrusted_host_mounts": false
+  },
+  "rollback": {
+    "use_isolated_prefix_clone": true,
+    "backup_receipt": null,
+    "restore_receipt": null,
+    "cleanup_receipt": null,
+    "external_side_effects_not_rollbackable": true
+  },
+  "gates": [
+    {
+      "id": "source-and-immutable-image",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "wine11-soak-and-recovery",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "disposable-state-and-rollback",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "real-application-and-game",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "installer-capture-and-replay",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "human-agent-control-and-accessibility",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "supply-chain-and-custody",
+      "status": "NOT_RUN",
+      "receipt": null
+    },
+    {
+      "id": "bounded-hardware-test-manifest",
+      "status": "NOT_RUN",
+      "receipt": null
+    }
+  ],
+  "venues": [
+    {
+      "id": "linux-amd64-container",
+      "kind": "container",
+      "status": "NOT_RUN",
+      "receipt": null,
+      "device_capabilities": {
+        "gpu": "UNKNOWN",
+        "display": "UNKNOWN",
+        "audio": "UNKNOWN",
+        "gamepad": "UNKNOWN",
+        "usb": "UNKNOWN",
+        "assistive_technology": "UNKNOWN"
+      },
+      "acceptance": [
+        "Recreate a fresh image by digest without writing to the host prefix",
+        "Verify effective UID, capabilities, cgroup limits, viewer and broker STOP"
+      ]
+    },
+    {
+      "id": "truenas-kvm-linux-vm",
+      "kind": "vm",
+      "status": "NOT_RUN",
+      "receipt": null,
+      "device_capabilities": {
+        "gpu": "UNKNOWN",
+        "display": "UNKNOWN",
+        "audio": "UNKNOWN",
+        "gamepad": "UNKNOWN",
+        "usb": "UNKNOWN",
+        "assistive_technology": "UNKNOWN"
+      },
+      "acceptance": [
+        "Record exact guest OS/kernel/virtio/display/drivers and CPU virtualization exposure",
+        "Run digest-pinned Linux container, isolate and replay prefix/user state"
+      ]
+    },
+    {
+      "id": "qemu-tcg-device-emulation",
+      "kind": "emulated",
+      "status": "NOT_RUN",
+      "receipt": null,
+      "device_capabilities": {
+        "gpu": "UNKNOWN",
+        "display": "UNKNOWN",
+        "audio": "UNKNOWN",
+        "gamepad": "UNKNOWN",
+        "usb": "UNKNOWN",
+        "assistive_technology": "UNKNOWN"
+      },
+      "acceptance": [
+        "Record emulated CPU, GPU/framebuffer, audio, USB and input interfaces as synthetic vantages",
+        "Demonstrate end-to-end device observations without claiming physical GPU or AT"
+      ]
+    },
+    {
+      "id": "winbot-native-windows-oracle",
+      "kind": "native-windows",
+      "status": "NOT_RUN",
+      "receipt": null,
+      "device_capabilities": {
+        "gpu": "UNKNOWN",
+        "display": "UNKNOWN",
+        "audio": "UNKNOWN",
+        "gamepad": "UNKNOWN",
+        "usb": "UNKNOWN",
+        "assistive_technology": "UNKNOWN"
+      },
+      "acceptance": [
+        "Use existing WinBot native Windows VM with exact OS media, licensing and target build provenance",
+        "Compare identical rights-cleared fixture postconditions to both Wine modes"
+      ]
+    },
+    {
+      "id": "physical-gpu-audio-input-at",
+      "kind": "physical",
+      "status": "NOT_RUN",
+      "receipt": null,
+      "device_capabilities": {
+        "gpu": "UNKNOWN",
+        "display": "UNKNOWN",
+        "audio": "UNKNOWN",
+        "gamepad": "UNKNOWN",
+        "usb": "UNKNOWN",
+        "assistive_technology": "UNKNOWN"
+      },
+      "acceptance": [
+        "Require separate owner admission and record exact GPU driver/display/audio/gamepad/assistive device identities",
+        "Verify rollback, human STOP, accessibility and native input/video/audio receipts on physically attached hardware"
+      ]
+    }
+  ],
+  "notes": [
+    "Planning-only evidence; no real venue was probed or approved by this file.",
+    "Historical November 28 GHCR development images are not hardware candidates.",
+    "Virtual/emulated device behavior never implies physical driver, audio, USB or assistive-technology acceptance.",
+    "No source change, registry publication or physical action is authorized by this manifest."
+  ]
+}
