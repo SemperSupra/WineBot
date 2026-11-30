@@ -193,6 +193,55 @@ if [[ $mode == instrumented ]]; then
 fi
 verify_saved 'CRE WineBot source-exact actuator witness' pre_stop_bytes
 verify_saved $'sibling seed\n' sibling_seed cre-wine11-sibling.txt
+# Expiry is distinct from explicit STOP: actual elapsed time, denied effect,
+# independent state readback, then a fresh authorized grant and positive edit.
+run_sidecar lease-expire operator
+verify_saved 'CRE WineBot source-exact actuator witness' expired_original_unchanged
+verify_saved 
+verify_saved 'CRE second window selected' sibling_selected cre-wine11-sibling.txt
+verify_saved 'CRE WineBot source-exact actuator witness' original_unchanged
+run_sidecar stop operator
+verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
+verify_saved 'CRE second window selected' sibling_after_stop cre-wine11-sibling.txt
+[[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
+# Do not declare qualification while cleanup is merely a best-effort EXIT
+# trap. Require positive successful provider inventories and exact absence.
+# This is Docker-scoped retirement only, not host/guest process attestation.
+project_ids=$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project") || fail retirement_inventory_before
+grep -Fxq -- "$cid" <<<"$project_ids" || fail retirement_missing_target
+if ! "${compose[@]}" down --remove-orphans >"$work/down.log" 2>&1; then
+    fail retirement_compose_down
+fi
+started=0
+for volume in "${created_volumes[@]}"; do
+    docker volume rm "$volume" >>"$work/down.log" 2>&1 || fail retirement_volume_remove
+done
+all_ids=$(docker ps -aq --no-trunc) || fail retirement_container_inventory
+while IFS= read -r owned_id; do
+    [[ -n $owned_id ]] || continue
+    if grep -Fxq -- "$owned_id" <<<"$all_ids"; then fail retirement_container_present; fi
+done <<<"$project_ids"
+compose_left=$(docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project") || fail retirement_compose_inventory
+probe_left=$(docker ps -aq --no-trunc --filter "label=$workcell_label") || fail retirement_probe_inventory
+[[ -z $compose_left && -z $probe_left ]] || fail retirement_owned_container_present
+names=$(docker ps -a --format '{{.Names}}') || fail retirement_name_inventory
+for owned_name in "$probe_name" "$verify_name"; do
+    if grep -Fxq -- "$owned_name" <<<"$names"; then fail retirement_named_container_present; fi
+done
+networks=$(docker network ls --format '{{.Name}}') || fail retirement_network_inventory
+for owned_network in "$network" "${project}_front"; do
+    if grep -Fxq -- "$owned_network" <<<"$networks"; then fail retirement_network_present; fi
+done
+remaining_volumes=$(docker volume ls --format '{{.Name}}') || fail retirement_volume_inventory
+for volume in "${created_volumes[@]}"; do
+    if grep -Fxq -- "$volume" <<<"$remaining_volumes"; then fail retirement_volume_present; fi
+done
+created_volumes=()
+printf 'WINEBOT_CRE_BRIDGE mode=%s stage=retirement_confirmed_absent result=pass\n' "$mode"
+printf 'WINEBOT_CRE_BRIDGE mode=%s stage=qualified source=%s boundary=public-oci-interface-only result=pass\n' \
+    "$mode" "$source_sha"
+sibling seed\n' expired_sibling_unchanged cre-wine11-sibling.txt
+run_sidecar lease-regrant operator
 run_sidecar target-pair operator
 verify_saved 'CRE second window selected' sibling_selected cre-wine11-sibling.txt
 verify_saved 'CRE WineBot source-exact actuator witness' original_unchanged

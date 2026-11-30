@@ -207,6 +207,56 @@ def inventory_pair():
     return result
 
 
+def lease_expire():
+    control = f"/sessions/{SESSION}/control"
+    code, state = rpc(control)
+    assert code == 200 and state["control_mode"] == "AGENT"
+    assert state["lease_expiry"] is not None and state["user_intent"] == "WAIT"
+    assert rpc(control + "/renew", body={"lease_seconds": 2})[0] == 200
+    code, state = rpc(control)
+    assert code == 200 and state["control_mode"] == "AGENT"
+    assert state["lease_expiry"] is not None
+    if MODE == "instrumented":
+        assert wait_trace(True)["backend"] == "ahk"
+    # Wait past the renewed duration, without a synthetic clock or STOP.
+    time.sleep(2.5)
+    since = time.time_ns() // 1_000_000
+    for key in ("ctrl+a", "CRE expired lease forbidden edit", "ctrl+s"):
+        code, _ = rpc("/input/key", body={
+            "keys": key, "window_title": WINDOW, "backend": "ahk",
+        })
+        assert code == 423, "expired_lease_input_admitted"
+        time.sleep(0.2)
+    assert rpc(control + "/renew", body={"lease_seconds": 60})[0] == 403
+    code, state = rpc(control)
+    assert code == 200 and state["session_id"] == SESSION
+    assert state["user_intent"] == "WAIT", "expiry_conflated_with_stop"
+    assert state["control_mode"] == "USER" and state["lease_expiry"] is None
+    if MODE == "instrumented":
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            assert not fresh_window_events(since, WINDOW), "expired_lease_emitted_original_keys"
+            assert not fresh_window_events(since, SECOND_WINDOW), "expired_lease_emitted_sibling_keys"
+            time.sleep(0.2)
+        assert wait_trace(True)["backend"] == "ahk"
+
+
+def lease_regrant():
+    control = f"/sessions/{SESSION}/control"
+    code, state = rpc(control)
+    assert code == 200 and state["control_mode"] == "USER"
+    assert state["user_intent"] == "WAIT" and state["lease_expiry"] is None
+    code, challenge = rpc(control + "/challenge", body={})
+    assert code == 200 and isinstance(challenge["token"], str)
+    assert rpc(control + "/grant", body={
+        "lease_seconds": 60, "user_ack": True,
+        "challenge_token": challenge["token"],
+    })[0] == 200
+    code, state = rpc(control)
+    assert code == 200 and state["session_id"] == SESSION
+    assert state["control_mode"] == "AGENT" and state["lease_expiry"] is not None
+
+
 def target_pair():
     before = inventory_pair()
     if MODE == "instrumented":
@@ -268,7 +318,7 @@ def stop_and_deny():
 
 
 assert MODE in ("runtime", "instrumented")
-assert PHASE in ("actuate", "observe", "inventory", "sensor-off", "sensor-on", "target-pair", "stop")
+assert PHASE in ("actuate", "observe", "inventory", "sensor-off", "sensor-on", "lease-expire", "lease-regrant", "target-pair", "stop")
 assert len(SOURCE) == 40 and all(c in "0123456789abcdef" for c in SOURCE)
 assert SESSION and len(SESSION) < 96 and all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in SESSION)
 assert TOKEN and len(TOKEN) < 512
@@ -280,6 +330,10 @@ elif PHASE == "observe":
     read_sensor()
 elif PHASE == "inventory":
     inventory_pair()
+elif PHASE == "lease-expire":
+    lease_expire()
+elif PHASE == "lease-regrant":
+    lease_regrant()
 elif PHASE == "target-pair":
     target_pair()
 elif PHASE == "sensor-off":

@@ -127,3 +127,19 @@ checked effects. X11 identifiers are not Windows HWNDs; title matching is not
 a proof of arbitrary unique native targeting or capture of every event.
 No private CRE runtime, new provider, system-call, debugger, VM or hardware
 vantage is added. No identifiers, event payloads or fixture files are uploaded.
+
+## R084 follow-on: lease expiry and explicit recovery
+
+Before selecting the second window, renew the existing hybrid-control grant
+for two seconds and wait for actual elapsed time. A complete targeted edit/save
+must be denied with 423, renewal must be denied with 403, and the same session
+must report USER control, no lease and WAIT rather than STOP. The independent
+network-none verifier checks both original and sibling saved text unchanged.
+Instrumented mode requires no fresh hook events for either fixture window
+during the denied sequence while the hook remains active. A new acknowledged
+challenge/grant must then succeed; the existing real sibling edit, hook pair
+and independently verified saved contents establish recovery of useful
+actuation before the separate STOP experiment. Runtime claims no independent
+key sensing. This is a bounded same-session lease-expiry and recovery witness,
+not durable authority across process crashes, concurrent actor isolation, or
+arbitrary host/VM/device instrumentation.
