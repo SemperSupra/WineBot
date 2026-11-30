@@ -278,6 +278,54 @@ def target_pair():
         assert wait_trace(True)["backend"] == "ahk"
 
 
+def missing_target():
+    # A valid lease is deliberately present: policy denial would not prove
+    # fail-closed target resolution. The two live windows are positive controls.
+    control = f"/sessions/{SESSION}/control"
+    code, state = rpc(control)
+    assert code == 200 and state["control_mode"] == "AGENT"
+    assert state["user_intent"] == "WAIT" and state["lease_expiry"] is not None
+    before = inventory_pair()
+    absent = "CRE synthetic nonexistent window 84"
+    code, listing = rpc("/windows")
+    assert code == 200
+    assert not any(absent in item.get("title", "") for item in listing["windows"])
+    if MODE == "instrumented":
+        assert wait_trace(True)["backend"] == "ahk"
+    problems = False
+    for backend in ("xdotool", "ahk"):
+        time.sleep(0.5)
+        since = time.time_ns() // 1_000_000
+        # Fixed harmless synthetic edit/save; xdotool and AHK both accept x.
+        # No request uses an actual valid target title or native handle.
+        statuses = []
+        for key in ("ctrl+a", "x", "ctrl+s"):
+            code, _ = rpc("/input/key", body={
+                "keys": key, "window_title": absent, "backend": backend,
+            })
+            statuses.append(code)
+        refused = all(code in (400, 404, 409, 422, 500) for code in statuses)
+        outcome = "pass" if refused else "fail"
+        print(f"WINEBOT_CRE_BRIDGE mode={MODE} check=missing_{backend}_refusal result={outcome}", flush=True)
+        problems = problems or not refused
+        if MODE == "instrumented":
+            fresh = False
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                fresh = fresh or bool(fresh_window_events(since, WINDOW) | fresh_window_events(since, SECOND_WINDOW))
+                time.sleep(0.2)
+            assert wait_trace(True)["backend"] == "ahk"
+            outcome = "fail" if fresh else "pass"
+            print(f"WINEBOT_CRE_BRIDGE mode={MODE} check=missing_{backend}_hook_absence result={outcome}", flush=True)
+            problems = problems or fresh
+    after = inventory_pair()
+    assert all(before[title] & after[title] for title in (WINDOW, SECOND_WINDOW))
+    code, state = rpc(control)
+    assert code == 200 and state["control_mode"] == "AGENT"
+    assert state["lease_expiry"] is not None and state["user_intent"] == "WAIT"
+    assert not problems, "unresolved_target_refusal_or_sensor_failure"
+
+
 def stop_and_deny():
     control = f"/sessions/{SESSION}/control"
     code, _ = rpc(f"/sessions/{SESSION}/user_intent", body={"intent": "STOP_NOW"})
@@ -318,7 +366,7 @@ def stop_and_deny():
 
 
 assert MODE in ("runtime", "instrumented")
-assert PHASE in ("actuate", "observe", "inventory", "sensor-off", "sensor-on", "lease-expire", "lease-regrant", "target-pair", "stop")
+assert PHASE in ("actuate", "observe", "inventory", "sensor-off", "sensor-on", "lease-expire", "lease-regrant", "target-pair", "missing-target", "stop")
 assert len(SOURCE) == 40 and all(c in "0123456789abcdef" for c in SOURCE)
 assert SESSION and len(SESSION) < 96 and all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in SESSION)
 assert TOKEN and len(TOKEN) < 512
@@ -336,6 +384,8 @@ elif PHASE == "lease-regrant":
     lease_regrant()
 elif PHASE == "target-pair":
     target_pair()
+elif PHASE == "missing-target":
+    missing_target()
 elif PHASE == "sensor-off":
     sensor_off()
 elif PHASE == "sensor-on":

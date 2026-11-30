@@ -143,3 +143,17 @@ actuation before the separate STOP experiment. Runtime claims no independent
 key sensing. This is a bounded same-session lease-expiry and recovery witness,
 not durable authority across process crashes, concurrent actor isolation, or
 arbitrary host/VM/device instrumentation.
+
+## R084 follow-on: unresolved target fail-closed witness
+
+While a valid acknowledged lease remains active and both positively exercised
+fixture windows remain live, request a fixed nonexistent window title using
+explicit X11 and AHK keyboard backends. A complete synthetic edit/save sequence
+must receive target/dispatch refusal (not lease denial), and instrumented mode
+must see no fresh fixture-window hook events. Independently verify both saved
+texts unchanged even if a backend reports unexpected success. Fixed result
+markers identify the backend and refusal/hook predicate without publishing
+raw event or response data. An actual failure is a production-owner blocker,
+not permission to relax this test or modify other workcells. X11 identifiers
+and AHK title matching remain distinct; this does not prove arbitrary native
+handle, stale-window race or in-flight cancellation behavior.

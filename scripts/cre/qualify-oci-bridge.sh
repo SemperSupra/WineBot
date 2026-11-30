@@ -143,7 +143,16 @@ run_sidecar() {
         --env "CRE_FIXTURE_SESSION=$session" \
         --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" \
         -B /cre-probe.py "$mode" "$phase" >"$log" 2>&1; then
+        if [[ $phase == missing-target ]]; then
+            # Report only the fixed allowlisted result markers, never raw logs.
+            grep -E "^WINEBOT_CRE_BRIDGE mode=$mode check=missing_(xdotool|ahk)_(refusal|hook_absence) result=(pass|fail)$" "$log" || true
+            printf 'WINEBOT_CRE_BRIDGE mode=%s phase=missing-target result=fail\n' "$mode"
+            return 1
+        fi
         fail "${phase}_probe"
+    fi
+    if [[ $phase == missing-target ]]; then
+        grep -E "^WINEBOT_CRE_BRIDGE mode=$mode check=missing_(xdotool|ahk)_(refusal|hook_absence) result=(pass|fail)$" "$log" || fail missing_target_receipt
     fi
     grep -Fxq "WINEBOT_CRE_BRIDGE mode=$mode phase=$phase result=pass" "$log" || fail "${phase}_receipt"
     printf 'WINEBOT_CRE_BRIDGE mode=%s phase=%s result=pass\n' "$mode" "$phase"
@@ -202,6 +211,13 @@ run_sidecar lease-regrant operator
 run_sidecar target-pair operator
 verify_saved 'CRE second window selected' sibling_selected cre-wine11-sibling.txt
 verify_saved 'CRE WineBot source-exact actuator witness' original_unchanged
+# Even if the actuator reports unexpected success, retain an independent
+# persisted-state witness before failing the new missing-target qualification.
+missing_target_ok=1
+run_sidecar missing-target operator || missing_target_ok=0
+verify_saved 'CRE WineBot source-exact actuator witness' missing_target_original_unchanged
+verify_saved 'CRE second window selected' missing_target_sibling_unchanged cre-wine11-sibling.txt
+((missing_target_ok)) || fail missing_target_refusal_or_observation
 run_sidecar stop operator
 verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
 verify_saved 'CRE second window selected' sibling_after_stop cre-wine11-sibling.txt
