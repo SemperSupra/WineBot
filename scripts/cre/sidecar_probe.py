@@ -13,7 +13,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-
 MODE, PHASE = sys.argv[1:3]
 SESSION = os.environ.get("CRE_FIXTURE_SESSION", "")
 SOURCE = os.environ.get("CRE_FIXTURE_SOURCE", "")
@@ -23,7 +22,7 @@ WINDOW = "cre-wine11-fixture.txt"
 HOST = "http://winebot:8000"
 
 
-def failed(kind, value, trace):
+def failed(kind, _value, _trace):
     # Never print raw exception text, headers, target output or credential.
     print(f"WINEBOT_CRE_BRIDGE mode={MODE} phase={PHASE} category={kind.__name__} result=fail", flush=True)
 
