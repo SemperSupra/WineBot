@@ -30,7 +30,7 @@ from api.core.versioning import (
     ARTIFACT_SCHEMA_VERSION,
     EVENT_SCHEMA_VERSION,
 )
-from api.routers import automation, control, health, input, lifecycle, observation, recording
+from api.routers import automation, control, cre, health, input, lifecycle, observation, recording
 from api.utils.config import config
 from api.utils.files import (
     append_lifecycle_event,
@@ -279,6 +279,7 @@ app.router.dependencies.append(Depends(verify_token_logic))
 
 # Include Routers
 app.include_router(health.router)
+app.include_router(cre.router)
 app.include_router(lifecycle.router)
 app.include_router(input.router)
 app.include_router(recording.router)
