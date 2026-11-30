@@ -34,7 +34,8 @@ It does not add a competing scheduler, credential issuer or control broker.
 | Disabled hook emits no fresh window key events during a distinct independently verified real GUI save | Not applicable | Required |
 | Restarted hook emits fresh keydown/up during independently verified restoration of original text | Not applicable | Required |
 | WinInspect observation capability discovery | 409 disabled | Not-installed, unverified |
-| STOP_NOW and writer's subsequent input denial | Required | Required |
+| STOP_NOW, denied fresh grant/renewal and complete targeted edit/save, unchanged independent saved content | Required | Required |
+| Still-running AHK sensor emits no fresh fixture-window keys during denied edit/save | Not applicable | Required |
 | Independent persisted byte check from a network-none container | Required | Required |
 | No host Docker socket, guest data mount, capabilities or writable root in the probe | Required | Required |
 
@@ -95,3 +96,17 @@ effort on failure and cannot generate PASS. No global prune or deletion of
 unrelated objects; this checks Docker-scoped retirement, not arbitrary host
 process or hardware retirement. The verifier checks decoded fixture file text,
 not a fixed encoding or byte-identical cross-platform file representation.
+
+## R084 follow-on: post-STOP denied-effect witness
+
+The independent verifier checks saved content immediately before STOP and
+again after a complete denied targeted edit/save sequence. The synthetic
+writer must receive refusal for renewal and for a fresh valid acknowledged
+grant, followed by 423 for each key request; the session must still report
+STOP, USER control and no lease. Instrumented mode also requires its previously
+positive Windows hook to remain running and report no fresh fixture-window
+keydown/up during the bounded denied sequence. The runtime mode checks saved
+content and broker state, not independent absence of keyboard delivery.
+This is a bounded same-session effect witness; it does not prove every
+in-memory GUI state remained unchanged, all events were captured, the control
+broker survives crashes, or arbitrary actors are isolated.

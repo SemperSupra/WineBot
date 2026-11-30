@@ -186,9 +186,42 @@ def sensor_on():
 
 
 def stop_and_deny():
+    control = f"/sessions/{SESSION}/control"
     code, _ = rpc(f"/sessions/{SESSION}/user_intent", body={"intent": "STOP_NOW"})
     assert code == 200
-    assert rpc("/input/key", body={"keys": "must-not-arrive"})[0] == 423
+    if MODE == "instrumented":
+        # An absent hook event is meaningful only if the known active sensor
+        # remains running. The preceding sensor-on phase proves fresh delivery.
+        assert wait_trace(True)["backend"] == "ahk"
+    time.sleep(0.5)
+    since = time.time_ns() // 1_000_000
+    # The synthetic operator has a writer credential but STOP must prohibit
+    # renewing and even a fresh valid acknowledged grant.
+    assert rpc(control + "/renew", body={"lease_seconds": 60})[0] == 403
+    code, challenge = rpc(control + "/challenge", body={})
+    assert code == 200 and isinstance(challenge["token"], str)
+    code, _ = rpc(control + "/grant", body={
+        "lease_seconds": 60, "user_ack": True,
+        "challenge_token": challenge["token"],
+    })
+    assert code == 403
+    # Attempt a whole edit/save against the same positively qualified target,
+    # rather than an untargeted single key that might not change saved data.
+    for key in ("ctrl+a", "CRE STOP forbidden edit", "ctrl+s"):
+        code, _ = rpc("/input/key", body={
+            "keys": key, "window_title": WINDOW, "backend": "ahk",
+        })
+        assert code == 423
+    code, state = rpc(control)
+    assert code == 200 and state["session_id"] == SESSION
+    assert state["user_intent"] == "STOP_NOW"
+    assert state["control_mode"] == "USER" and state["lease_expiry"] is None
+    if MODE == "instrumented":
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            assert not fresh_window_events(since), "denied_edit_emitted_fresh_key_event"
+            time.sleep(0.2)
+        assert wait_trace(True)["backend"] == "ahk"
 
 
 assert MODE in ("runtime", "instrumented")

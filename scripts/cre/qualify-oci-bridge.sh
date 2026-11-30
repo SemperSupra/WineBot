@@ -182,6 +182,7 @@ if [[ $mode == instrumented ]]; then
     verify_saved 'CRE sensor disabled witness' disabled_sensor_bytes
     run_sidecar sensor-on operator
 fi
+verify_saved 'CRE WineBot source-exact actuator witness' pre_stop_bytes
 run_sidecar stop operator
 verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
