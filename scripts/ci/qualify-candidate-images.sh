@@ -138,6 +138,73 @@ for mode in runtime instrumented; do
         "$work/pressure.log" || fail pressure_result_missing
     [ "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid")" = 'false 0 true' ] || fail pressure_container_state
     printf 'WINE11_CANDIDATE_PRESSURE mode=%s clients=4 requests=480 result=pass\n' "$mode"
+    # Sustain each exact image under post-STOP observation for at least 55
+    # minutes. This is not a hostile actor or physical hardware test.
+    soak_events() {
+        timeout 10 docker exec "$cid" cat /sys/fs/cgroup/memory.events /sys/fs/cgroup/pids.events |
+            grep -E '^(max|oom|oom_kill) [0-9]+ "artifacts/candidate-images/$mode.png" >/dev/null 2>&1 || fail screenshot_copy
+    emit_screenshot "artifacts/candidate-images/$mode.png" "$mode.png"
+    if ! CANDIDATE_SOURCE_SHA="$source_sha" docker compose \
+        -f compose/docker-compose.yml -f compose/candidate-browser-probe.yml \
+        --profile test --profile interactive run --rm --no-deps --pull never -T \
+        test-runner python tests/qualification/candidate_browser_probe.py \
+        >"$work/browser.log" 2>&1; then
+        sed -nE '/^WINE11_CANDIDATE_BROWSER phase=[a-z_]+ category=[A-Za-z]+ line=[0-9]+ result=fail$/p' "$work/browser.log" | head -n 3
+        fail "${mode}_browser"
+    fi
+    grep -Eq "^WINE11_CANDIDATE_BROWSER mode=$mode result=pass$" "$work/browser.log" || fail browser_result_missing
+    printf 'WINE11_CANDIDATE_BROWSER mode=%s result=pass\n' "$mode"
+    emit_screenshot "artifacts/candidate-images/$mode-dashboard.png" "$mode-dashboard.png"
+    # Exercise abrupt disposable runtime loss with the exact same persistent
+    # external volumes. No production container or foreign volume is touched.
+    "${compose[@]}" kill -s SIGKILL winebot >/dev/null 2>&1 || fail fault_injection
+    [ "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 137 ] || fail fault_not_observed
+    "${compose[@]}" up --no-build --force-recreate --detach --wait --wait-timeout 240 \
+        >"$work/recreate.log" 2>&1 || fail recreate
+    cid="$("${compose[@]}" ps -q winebot)"
+    if ! docker exec -i "$cid" python3 - "$mode" replay \
+        < tests/qualification/candidate_runtime_probe.py >"$work/replay.log" 2>&1; then
+        probe_failure "${mode}_replay" "$work/replay.log"
+    fi
+    printf 'WINE11_CANDIDATE mode=%s phase=replay result=pass\n' "$mode"
+    "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || fail teardown
+    project=""
+done
+
+cat > artifacts/candidate-images/qualification.json <<EOF
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+EOF
+printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"
+
+    }
+    soak_before="$(soak_events)" || fail "${mode}_soak_counters"
+    [ "$(printf '%s\n' "$soak_before" | wc -l)" -eq 4 ] || fail "${mode}_soak_counter_shape"
+    soak_start=$SECONDS
+    for sample in $(seq 1 55); do
+        sleep 60
+        if ! timeout 40 docker exec -i "$cid" python3 - "$mode" replay \
+            < tests/qualification/candidate_runtime_probe.py >"$work/soak.log" 2>&1; then
+            probe_failure "${mode}_soak_replay" "$work/soak.log"
+        fi
+        grep -Fxq "WINE11_CANDIDATE mode=$mode phase=replay result=pass" "$work/soak.log" || fail "${mode}_soak_missing"
+        [ "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid")" = 'false 0 true' ] || fail "${mode}_soak_container_state"
+        soak_after="$(soak_events)" || fail "${mode}_soak_counters"
+        [ "$soak_after" = "$soak_before" ] || fail "${mode}_soak_limit_events"
+        if (( sample % 5 == 0 )); then
+            printf 'WINE11_CANDIDATE_SOAK_PROGRESS mode=%s samples=%s elapsed_seconds=%s\n' "$mode" "$sample" "$((SECONDS - soak_start))"
+        fi
+    done
+    (( SECONDS - soak_start >= 3300 )) || fail "${mode}_soak_duration"
+    # Re-exercise STOP and read-only denials after the elapsed interval.
+    if ! timeout 120 docker exec -i "$cid" python3 - "$mode" pressure \
+        < tests/qualification/candidate_runtime_probe.py >"$work/post-soak.log" 2>&1; then
+        probe_failure "${mode}_post_soak_pressure" "$work/post-soak.log"
+    fi
+    grep -Fxq "WINE11_CANDIDATE_PRESSURE mode=$mode clients=4 requests=480 result=pass" "$work/post-soak.log" || fail "${mode}_post_soak_result_missing"
+    soak_after="$(soak_events)" || fail "${mode}_post_soak_counters"
+    [ "$soak_after" = "$soak_before" ] || fail "${mode}_post_soak_limit_events"
+    [ "$(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid")" = 'false 0 true' ] || fail "${mode}_post_soak_container_state"
+    printf 'WINE11_CANDIDATE_SOAK mode=%s samples=55 elapsed_seconds=%s result=pass\n' "$mode" "$((SECONDS - soak_start))"
     docker cp "$cid:/artifacts/candidate-$mode.png" "artifacts/candidate-images/$mode.png" >/dev/null 2>&1 || fail screenshot_copy
     emit_screenshot "artifacts/candidate-images/$mode.png" "$mode.png"
     if ! CANDIDATE_SOURCE_SHA="$source_sha" docker compose \
