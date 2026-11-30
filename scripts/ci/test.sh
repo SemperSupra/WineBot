@@ -32,6 +32,7 @@ pytest \
   tests/test_ci_unit_isolation.py \
   tests/test_winepath_startup_retry.py \
   tests/test_runtime_modes.py \
+  tests/test_cre_contract.py \
   tests/test_observation_api.py \
   tests/test_wininspect.py \
   tests/test_wininspect_error_redaction.py \
