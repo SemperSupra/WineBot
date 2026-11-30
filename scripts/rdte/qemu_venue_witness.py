@@ -5,12 +5,12 @@ Wine qualification. Only fixed-stage diagnostics are emitted. Python stdlib.
 """
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 ASSEMBLY = r"""
 .section .text
