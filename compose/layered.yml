@@ -45,6 +45,8 @@ services:
     init: true
     pids_limit: 512
     mem_limit: 3g
+    # The memory envelope includes no additional swap allowance.
+    memswap_limit: 3g
     cpus: 2
     tmpfs:
       - /tmp:rw,nosuid,nodev,mode=1777,size=256m
@@ -65,6 +67,7 @@ services:
       SCREEN: 1280x720x24
       WINEARCH: win64
       MODE: interactive
+      WINEBOT_RUNTIME_MODE: ${WINEBOT_RUNTIME_MODE:-instrumented}
       BUILD_INTENT: rel
       # 30-start-services.sh launches the API only when explicitly enabled.
       # Keep the private token-file healthcheck authenticated, never bypass it.

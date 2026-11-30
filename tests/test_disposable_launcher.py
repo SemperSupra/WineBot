@@ -1,0 +1,504 @@
+"""Execute the host launcher against a closed fake provider, never real Docker."""
+
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+IMAGE = "ghcr.io/sempersupra/winebot@sha256:" + "0" * 64
+
+
+@pytest.fixture
+def launcher(tmp_path):
+    executable_dir = tmp_path / "bin"
+    executable_dir.mkdir()
+    calls = tmp_path / "docker-calls.jsonl"
+    state = tmp_path / "provider.json"
+    state.write_text(json.dumps({"next": 1, "containers": {}, "volumes": {}}))
+    docker = executable_dir / "docker"
+    docker.write_text(
+        "#!" + sys.executable + "\n" + r"""import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+args = sys.argv[1:]
+state_path = Path(os.environ['WB_TEST_PROVIDER'])
+lock = open(str(state_path) + '.lock', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+with open(os.environ['WB_TEST_DOCKER_LOG'], 'a', encoding='utf-8') as stream:
+    stream.write(json.dumps(args) + '\n')
+data = json.loads(state_path.read_text())
+def done(code=0, output=None):
+    state_path.write_text(json.dumps(data))
+    if output is not None:
+        print(output)
+    sys.exit(code)
+def allocate(name, image, labels, running=False):
+    identity = format(data['next'], '064x')
+    data['next'] += 1
+    data['containers'][identity] = {
+        'name': name, 'image': image, 'labels': labels, 'running': running,
+    }
+    return identity
+if args[:2] == ['compose', 'version'] or args[:1] == ['pull']:
+    done()
+if args[:2] == ['image', 'inspect']:
+    done(output='WINEBOT_RUNTIME_MODE=runtime')
+if args[:1] == ['create']:
+    name = args[args.index('--name') + 1]
+    if any(item['name'] == name for item in data['containers'].values()):
+        done(1)
+    if name.endswith('-control-operation') and os.environ.get('WB_TEST_OP_ENTERED'):
+        state_path.write_text(json.dumps(data))
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        Path(os.environ['WB_TEST_OP_ENTERED']).touch()
+        deadline = time.monotonic() + 20
+        while not Path(os.environ['WB_TEST_OP_RELEASE']).exists():
+            if time.monotonic() > deadline:
+                sys.exit(96)
+            time.sleep(0.01)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = json.loads(state_path.read_text())
+        if any(item['name'] == name for item in data['containers'].values()):
+            done(1)
+    labels = dict(args[i + 1].split('=', 1) for i, arg in enumerate(args) if arg == '--label')
+    done(output=allocate(name, args[-1], labels))
+if args[:1] == ['rm']:
+    if args[1] not in data['containers']:
+        done(1)
+    if data['containers'][args[1]]['running']:
+        done(1)
+    del data['containers'][args[1]]
+    done()
+if args[:2] == ['volume', 'create']:
+    data['volumes'].setdefault(args[-1], {})
+    done(output=args[-1])
+if args[:2] == ['volume', 'inspect']:
+    if args[-1] not in data['volumes']:
+        done(1)
+    if '--format' in args:
+        template = args[args.index('--format') + 1]
+        if 'Driver' in template:
+            done(output='local')
+        if 'Options' in template:
+            done(output='null')
+        if 'Mountpoint' in template:
+            done(output='/synthetic-volumes/' + args[-1])
+        done(97)
+    done()
+if args[:1] == ['ps']:
+    filters = [args[i + 1] for i, arg in enumerate(args) if arg == '--filter']
+    if any(f.startswith('volume=') for f in filters):
+        if os.environ.get('WB_TEST_INVENTORY_FAIL') == '1':
+            done(42)
+        done(output='\n'.join(
+            key for key, item in data['containers'].items()
+            if item['labels'].get('com.docker.compose.service') == 'winebot'
+        ))
+    selected = []
+    for key, item in data['containers'].items():
+        keep = True
+        for entry in filters:
+            if entry.startswith('name=^/'):
+                keep &= item['name'] == entry[len('name=^/'):-1]
+            elif entry.startswith('label='):
+                label, value = entry[len('label='):].split('=', 1)
+                keep &= item['labels'].get(label) == value
+            else:
+                done(97)
+        if keep:
+            selected.append(key)
+    done(output='\n'.join(selected))
+if args[:1] == ['inspect']:
+    item = data['containers'].get(args[-1])
+    if item is None:
+        done(1)
+    template = args[args.index('--format') + 1]
+    labels = item['labels']
+    if 'io.winebot.control.owner' in template:
+        done(output=' '.join([
+            labels.get('io.winebot.control.owner', ''),
+            labels.get('io.winebot.control.kind', ''),
+            labels.get('io.winebot.control.project', ''),
+            labels.get('io.winebot.control.location', ''),
+            str(item['running']).lower(),
+        ]))
+    if '.Config.Image' in template:
+        done(output=' '.join([
+            item['image'], labels.get('com.docker.compose.project', ''),
+            labels.get('com.docker.compose.service', ''),
+        ]))
+    if '.State.Running' in template:
+        done(output=str(item['running']).lower())
+    if 'com.docker.compose.project' in template:
+        done(output=labels.get('com.docker.compose.project', ''))
+    done(97)
+if args[:1] == ['exec']:
+    done(42 if os.environ.get('WB_TEST_QUIESCE_FAIL') == '1' else 0)
+if args[:1] in (['stop'], ['kill']):
+    failure = 'WB_TEST_STOP_FAIL' if args[0] == 'stop' else 'WB_TEST_KILL_FAIL'
+    if os.environ.get(failure) == '1':
+        done(42)
+    item = data['containers'].get(args[-1])
+    if item is None:
+        done(1)
+    item['running'] = False
+    done()
+if args[:1] == ['compose']:
+    config = dict(line.split('=', 1) for line in Path(args[args.index('--env-file') + 1]).read_text().splitlines())
+    project = config['WINEBOT_PROJECT_NAME']
+    if 'up' in args:
+        # Let a different actual launcher process stop while startup is active.
+        # Create the late workload only after the stop attempt has returned.
+        if os.environ.get('WB_TEST_UP_ENTERED'):
+            state_path.write_text(json.dumps(data))
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            Path(os.environ['WB_TEST_UP_ENTERED']).touch()
+            deadline = time.monotonic() + 20
+            while not Path(os.environ['WB_TEST_UP_RELEASE']).exists():
+                if time.monotonic() > deadline:
+                    sys.exit(96)
+                time.sleep(0.01)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = json.loads(state_path.read_text())
+        allocate(project + '-winebot-1', config['WINEBOT_RUNTIME_IMAGE'], {
+            'com.docker.compose.project': project,
+            'com.docker.compose.service': 'winebot',
+        }, running=True)
+        done()
+    if 'down' in args:
+        data['containers'] = {
+            key: item for key, item in data['containers'].items()
+            if item['labels'].get('com.docker.compose.project') != project
+        }
+        done()
+    if 'ps' in args:
+        done()
+    done(97)
+# Refuse unmodeled calls; this fake cannot hide a new provider operation.
+done(97)
+""",
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    sync = executable_dir / "sync"
+    sync.write_text('#!/bin/sh\n[ "${WB_TEST_SYNC_FAIL:-0}" != 1 ] || exit 42\nexec /usr/bin/sync "$@"\n')
+    sync.chmod(0o755)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("WINEBOT_")}
+    env.update({
+        "PATH": str(executable_dir) + os.pathsep + os.environ["PATH"],
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "WB_TEST_DOCKER_LOG": str(calls),
+        "WB_TEST_PROVIDER": str(state),
+    })
+
+    def command(action, options):
+        return ["bash", str(ROOT / "scripts/bin/winebot-runtime"), action, "--name", "fixture", *options]
+
+    def run(*options, action="start", inventory_failure=False, overrides=None, background=False):
+        current_env = dict(env)
+        if inventory_failure:
+            current_env["WB_TEST_INVENTORY_FAIL"] = "1"
+        current_env.update(overrides or {})
+        if background:
+            return subprocess.Popen(command(action, options), env=current_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run(
+            command(action, options), env=current_env, capture_output=True,
+            text=True, timeout=25, check=False,
+        )
+
+    def read_calls():
+        return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    def configuration():
+        return tmp_path / "state/winebot/fixture/runtime.env"
+
+    def provider():
+        return json.loads(state.read_text())
+
+    return SimpleNamespace(
+        run=run, calls=read_calls, config=configuration, provider=provider,
+        env=env, docker=docker, root=tmp_path,
+    )
+
+
+def up_calls(launcher):
+    return [call for call in launcher.calls() if call[:1] == ["compose"] and "up" in call]
+
+
+def test_failed_volume_inventory_prevents_compose_start(launcher):
+    result = launcher.run("--image", IMAGE, inventory_failure=True)
+    assert any(call[:1] == ["ps"] and any("volume=" in arg for arg in call) for call in launcher.calls())
+    assert result.returncode != 0
+    assert "stage=volume_user_inventory_unavailable" in result.stderr
+    assert up_calls(launcher) == []
+    assert "WineBot ready:" not in result.stdout
+
+
+def test_unpinned_image_is_rejected_before_any_docker_call(launcher):
+    result = launcher.run("--image", "ghcr.io/sempersupra/winebot:stable")
+    assert result.returncode != 0
+    assert "stage=image_digest_required" in result.stderr
+    assert launcher.calls() == []
+    assert "WineBot ready:" not in result.stdout
+
+
+@pytest.mark.parametrize(("options", "reason"), [
+    (("--mode", "instrumented"), "mode_change_requires_new_instance"),
+    (("--visual", "cv"), "visual_change_requires_new_instance"),
+    (("--api-port", "8001"), "port_change_requires_new_instance"),
+    (("--viewer-port", "6081"), "port_change_requires_new_instance"),
+])
+def test_explicit_persisted_option_conflict_is_rejected_before_provider(launcher, options, reason):
+    first = launcher.run("--image", IMAGE)
+    assert first.returncode == 0, first.stderr
+    assert "WineBot ready:" in first.stdout
+    previous_calls = launcher.calls()
+    assert up_calls(launcher)
+    second = launcher.run(*options)
+    assert second.returncode != 0
+    assert "stage=" + reason in second.stderr
+    assert launcher.calls() == previous_calls
+    assert "WineBot ready:" not in second.stdout
+
+
+def test_second_private_root_cannot_take_over_same_instance(launcher):
+    first = launcher.run("--image", IMAGE)
+    assert first.returncode == 0, first.stderr
+    original_credentials = launcher.config().read_bytes()
+    original_provider = launcher.provider()
+    previous_up = up_calls(launcher)
+    second = launcher.run("--image", IMAGE, overrides={"XDG_STATE_HOME": str(launcher.root / "foreign-state")})
+    assert second.returncode != 0
+    assert "stage=owner_mismatch" in second.stderr
+    assert launcher.provider() == original_provider
+    assert launcher.config().read_bytes() == original_credentials
+    assert up_calls(launcher) == previous_up
+
+
+def test_copied_config_in_another_private_root_does_not_share_authority(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    copied = launcher.root / "copied-state/winebot/fixture"
+    copied.mkdir(parents=True)
+    config = copied / "runtime.env"
+    config.write_bytes(launcher.config().read_bytes())
+    config.chmod(0o600)
+    before = launcher.provider()
+    second = launcher.run(overrides={"XDG_STATE_HOME": str(launcher.root / "copied-state")})
+    assert second.returncode != 0 and "stage=owner_mismatch" in second.stderr
+    assert launcher.provider() == before
+
+
+def test_stop_persistence_failure_does_not_suppress_engine_termination(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    stopped = launcher.run(action="stop", overrides={"WB_TEST_SYNC_FAIL": "1"})
+    assert stopped.returncode != 0
+    assert "stage=stop_latch_unknown_restart_blocked" in stopped.stderr
+    assert any(call[:1] == ["stop"] for call in launcher.calls())
+    assert not any(item["running"] for item in launcher.provider()["containers"].values())
+    assert "stage=admission_blocked" in launcher.run().stderr
+
+
+def test_failed_wine_quiesce_still_terminates_and_blocks_restart(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    workload = next(key for key, item in before["containers"].items() if item["running"])
+    stopped = launcher.run(action="stop", overrides={"WB_TEST_QUIESCE_FAIL": "1"})
+    assert stopped.returncode != 0
+    assert "stage=stopped_unclean_restart_blocked" in stopped.stderr
+    calls = launcher.calls()
+    assert any(call[:1] == ["exec"] and call[1] == workload for call in calls)
+    assert any(call[:1] == ["stop"] and call[-1] == workload for call in calls)
+    assert workload not in launcher.provider()["containers"]
+    assert launcher.provider()["volumes"] == before["volumes"]
+    assert (launcher.config().parent / "admission.blocked").is_dir()
+    assert any(item["labels"].get("io.winebot.control.kind") == "stop" for item in launcher.provider()["containers"].values())
+    prior_up = up_calls(launcher)
+    restarted = launcher.run()
+    assert restarted.returncode != 0 and "stage=admission_blocked" in restarted.stderr
+    assert up_calls(launcher) == prior_up
+
+
+def test_engine_stop_failure_uses_exact_cid_kill_fallback(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    workload = next(key for key, item in launcher.provider()["containers"].items() if item["running"])
+    stopped = launcher.run(action="stop", overrides={"WB_TEST_STOP_FAIL": "1", "WB_TEST_QUIESCE_FAIL": "1"})
+    assert stopped.returncode != 0
+    assert "stage=stopped_unclean_restart_blocked" in stopped.stderr
+    assert any(call == ["kill", workload] for call in launcher.calls())
+    assert workload not in launcher.provider()["containers"]
+
+
+def test_unconfirmed_engine_termination_keeps_stop_and_admission_blocked(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    stopped = launcher.run(action="stop", overrides={"WB_TEST_STOP_FAIL": "1", "WB_TEST_KILL_FAIL": "1"})
+    assert stopped.returncode != 0
+    assert "stage=termination_unknown_restart_blocked" in stopped.stderr
+    assert any(item["running"] for item in launcher.provider()["containers"].values())
+    assert not any(call[:1] == ["compose"] and "down" in call for call in launcher.calls())
+    assert "stage=admission_blocked" in launcher.run().stderr
+
+
+def test_clean_stop_preserves_owner_and_volumes_for_saved_name_restart(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    first = launcher.provider()
+    credentials = launcher.config().read_bytes()
+    stopped = launcher.run(action="stop")
+    assert stopped.returncode == 0, stopped.stderr
+    remaining = launcher.provider()
+    assert remaining["volumes"] == first["volumes"] and len(remaining["volumes"]) == 6
+    assert len(remaining["containers"]) == 1
+    assert next(iter(remaining["containers"].values()))["labels"]["io.winebot.control.kind"] == "owner"
+    assert not (launcher.config().parent / "stop.requested").exists()
+    restarted = launcher.run()
+    assert restarted.returncode == 0, restarted.stderr
+    assert launcher.config().read_bytes() == credentials
+    assert len(up_calls(launcher)) == 2
+
+
+def test_stop_during_start_latches_then_kills_late_scoped_workload(launcher):
+    entered, release = launcher.root / "up-entered", launcher.root / "up-release"
+    starting = launcher.run("--image", IMAGE, background=True, overrides={
+        "WB_TEST_UP_ENTERED": str(entered), "WB_TEST_UP_RELEASE": str(release),
+    })
+    try:
+        deadline = time.monotonic() + 15
+        while not entered.exists():
+            assert starting.poll() is None, starting.communicate()
+            assert time.monotonic() < deadline, "startup did not reach the controlled provider operation"
+            time.sleep(0.01)
+        stopped = launcher.run(action="stop")
+        assert stopped.returncode != 0
+        assert "stage=stop_pending_start_restart_blocked" in stopped.stderr
+        assert "operation_in_progress" not in stopped.stderr
+        assert (launcher.config().parent / "stop.requested").is_dir()
+        release.touch()
+        stdout, stderr = starting.communicate(timeout=15)
+        assert starting.returncode != 0
+        assert "stage=start_interrupted_restart_blocked" in stderr
+        assert "WineBot ready:" not in stdout
+        assert not any(item["running"] for item in launcher.provider()["containers"].values())
+        assert any(call[:1] == ["stop"] for call in launcher.calls()), "late runtime must receive host termination"
+        prior_up = up_calls(launcher)
+        assert "stage=admission_blocked" in launcher.run().stderr
+        assert up_calls(launcher) == prior_up
+    finally:
+        release.touch()
+        if starting.poll() is None:
+            starting.kill()
+            starting.communicate(timeout=5)
+
+
+def test_stop_before_operation_reservation_prevents_late_admission(launcher):
+    entered, release = launcher.root / "op-entered", launcher.root / "op-release"
+    starting = launcher.run("--image", IMAGE, background=True, overrides={
+        "WB_TEST_OP_ENTERED": str(entered), "WB_TEST_OP_RELEASE": str(release),
+    })
+    try:
+        deadline = time.monotonic() + 15
+        while not entered.exists():
+            assert starting.poll() is None, starting.communicate()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert not any(item["labels"].get("io.winebot.control.kind") == "operation" for item in launcher.provider()["containers"].values())
+        stopped = launcher.run(action="stop")
+        assert stopped.returncode != 0
+        assert "stage=stop_pending_start_restart_blocked" in stopped.stderr
+        release.touch()
+        stdout, stderr = starting.communicate(timeout=15)
+        assert starting.returncode != 0 and "stage=admission_blocked" in stderr
+        assert "WineBot ready:" not in stdout
+        assert up_calls(launcher) == [], "a start predating STOP must not submit a late Compose admission"
+        assert "stage=admission_blocked" in launcher.run().stderr
+    finally:
+        release.touch()
+        if starting.poll() is None:
+            starting.kill()
+            starting.communicate(timeout=5)
+
+
+def test_lost_start_reservation_is_not_automatically_stolen(launcher):
+    entered, release = launcher.root / "crash-entered", launcher.root / "crash-release"
+    starting = launcher.run("--image", IMAGE, background=True, overrides={
+        "WB_TEST_UP_ENTERED": str(entered), "WB_TEST_UP_RELEASE": str(release),
+    })
+    try:
+        deadline = time.monotonic() + 15
+        while not entered.exists():
+            assert starting.poll() is None, starting.communicate()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        # Kill the owning launcher only; its provider effect is deliberately
+        # ambiguous. The daemon-side operation reservation must survive.
+        starting.kill()
+        release.touch()
+        starting.communicate(timeout=15)
+        prior_up = up_calls(launcher)
+        again = launcher.run()
+        assert again.returncode != 0
+        assert "stage=operation_reserved_or_unknown" in again.stderr
+        assert up_calls(launcher) == prior_up
+        assert any(item["labels"].get("io.winebot.control.kind") == "operation" for item in launcher.provider()["containers"].values())
+    finally:
+        release.touch()
+        if starting.poll() is None:
+            starting.kill()
+            starting.communicate(timeout=5)
+
+
+@pytest.fixture
+def readiness(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "winebot_runtime_ready_test", ROOT / "scripts/diagnostics/runtime-ready.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "Path", lambda _path: SimpleNamespace(read_text=lambda: "synthetic-token\n"))
+    return module
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ({"status": "ok", "invariants_ok": True}, 0),
+    ({"status": "degraded", "invariants_ok": True}, 1),
+    ({"status": "ok", "invariants_ok": False}, 1),
+    ({"status": "ok", "invariants_ok": "true"}, 1),
+    ({"status": "ok"}, 1),
+    (["not-a-health-object"], 1),
+])
+def test_readiness_checks_http_200_payload_not_only_reachability(readiness, monkeypatch, capsys, body, expected):
+    response = io.BytesIO(json.dumps(body).encode())
+    response.status = 200
+
+    def open_health(request, timeout):
+        assert request.full_url == "http://127.0.0.1:8000/health"
+        assert request.get_header("X-api-key") == "synthetic-token"
+        assert timeout == 7
+        return response
+
+    monkeypatch.setattr(readiness.urllib.request, "urlopen", open_health)
+    assert readiness.main() == expected
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_readiness_service_failure_is_closed_and_never_echoed(readiness, monkeypatch, capsys):
+    def unavailable(*_args, **_kwargs):
+        raise OSError("SYNTHETIC_PRIVATE_SERVICE_DETAIL")
+
+    monkeypatch.setattr(readiness.urllib.request, "urlopen", unavailable)
+    assert readiness.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""

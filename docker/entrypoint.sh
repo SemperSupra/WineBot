@@ -6,6 +6,9 @@ export WINEPREFIX="${WINEPREFIX:-/wineprefix}"
 export DISPLAY="${DISPLAY:-:99}"
 export SCREEN="${SCREEN:-1280x720x24}"
 export MODE="${MODE:-headless}"
+# Deployment selects instrumentation; guest-writable configuration cannot change it.
+export WINEBOT_RUNTIME_MODE="${WINEBOT_RUNTIME_MODE:-runtime}"
+readonly WINEBOT_RUNTIME_MODE
 export WINEBOT_INSTANCE_MODE="${WINEBOT_INSTANCE_MODE:-persistent}"
 export WINEBOT_SESSION_MODE="${WINEBOT_SESSION_MODE:-persistent}"
 if [ -z "${WINEBOT_INSTANCE_CONTROL_MODE:-}" ]; then
@@ -129,6 +132,8 @@ if [ -f "$WINEBOT_INSTANCE_CONFIG" ]; then
     chmod 600 "$WINEBOT_INSTANCE_CONFIG"
     set -a; source "$WINEBOT_INSTANCE_CONFIG"; set +a
 fi
+
+source /scripts/init/runtime-mode.sh
 
 if ! python3 /scripts/internal/validate-winebot-config.py >/tmp/winebot-config-validation.log 2>&1; then
     echo "ERROR: Configuration admission rejected." >&2

@@ -817,54 +817,135 @@
         grid-template-columns: 1fr;
       }
     }
+
+    /* Keep all viewer chrome outside remote pixels, with a bounded desktop. */
+    body { overflow: hidden; }
+    #dashboard { height: 100vh; height: 100dvh; min-height: 0; }
+    #app { overflow: hidden; }
+    #control-panel { flex: 0 0 350px; min-width: 0; padding: 20px; gap: 14px; }
+    .panel-header { align-items: center; gap: 16px; }
+    .runtime-summary { display: flex; flex-wrap: wrap; gap: 6px; }
+    #runtime-mode-note { margin: 8px 0 12px; line-height: 1.4; }
+    .panel-header h1 { font-size: 1.3rem; }
+    .mode-toggle { text-transform: none; letter-spacing: normal; font-size: 0.8rem; }
+    .mode-toggle input { accent-color: var(--accent); width: 18px; height: 18px; }
+    .session-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--panel); }
+    .vnc-overlay { position: static; padding: 0; border: 0; box-shadow: none; background: transparent; backdrop-filter: none; flex-wrap: wrap; }
+    .vnc-title { margin: 0; font-size: 1rem; }
+    #vnc-container { min-height: 0; height: auto; flex: 1 1 0; }
+    .vnc-toolbar { position: static; transform: none; opacity: 1; flex: 0 0 auto; flex-wrap: wrap; justify-content: center; background: var(--panel); border: 0; border-top: 1px solid var(--border); border-radius: 0; box-shadow: none; backdrop-filter: none; padding: 8px; }
+    .vnc-toolbar:hover { transform: none; }
+    .vnc-toolbar button { min-height: 40px; font-size: 0.85rem; }
+    .vnc-toolbar button[aria-pressed="true"] { border: 1px solid var(--accent); background: var(--panel-2); }
+    .desktop-note { margin: 0; padding: 8px 14px; font-size: 0.75rem; line-height: 1.5; color: var(--muted); background: var(--panel); }
+    .section-toggle { min-width: 40px; min-height: 40px; }
+    button, select, input[type="text"], input[type="password"] { min-height: 40px; }
+    input, textarea, select { font: inherit; }
+    input[type="checkbox"] { min-width: 18px; min-height: 18px; }
+    :focus-visible { outline: 3px solid var(--accent-2); outline-offset: 3px; }
+    .vnc-toolbar:focus-within { opacity: 1; }
+    .skip-link { position: fixed; top: -100px; left: 12px; z-index: 2400; padding: 12px; background: var(--panel); color: var(--text); }
+    .skip-link:focus { top: 12px; }
+    #agent-control-banner { position: static; z-index: auto; transform: none; border-radius: 0; box-shadow: none; text-align: center; font-size: 0.85rem; letter-spacing: normal; text-transform: none; color: var(--text); animation: none; }
+    #toast-container { max-width: calc(100vw - 24px); }
+    .toast { min-width: 0; width: min(450px, calc(100vw - 24px)); }
+    #log-console { flex: 0 0 auto; min-height: 0; max-height: 220px; }
+    #log-console.collapsed { max-height: none; }
+    .log-header { margin-bottom: 6px; }
+    .log-entries { height: clamp(80px, 12vh, 130px); }
+    .session-ended { position: static; padding: 12px; background: var(--panel); z-index: auto; }
+    .ended-card { width: 100%; border: 1px solid var(--warn); box-shadow: none; padding: 12px; }
+    .ended-card h2 { font-size: 1rem; }
+    #drawer-backdrop { position: fixed; inset: 0; z-index: 400; background: var(--shadow); border-radius: 0; }
+    body[data-viewer-presentation="cv"] * { animation: none !important; transition: none !important; }
+    body[data-viewer-presentation="cv"] #vnc-crosshair { display: none !important; }
+    body[data-viewer-presentation="cv"] #vnc-container canvas { image-rendering: pixelated; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+    }
+    @media (forced-colors: active) {
+      button, input, select, textarea, .badge, .panel-section { border: 1px solid ButtonText; }
+      :focus-visible { outline-color: Highlight; }
+    }
+    @media (max-width: 980px) {
+      #vnc-viewport { min-height: 0; }
+      #control-panel { top: 68px; width: min(88vw, 380px); max-width: none; padding-top: 20px; }
+      .session-heading { padding-right: 110px; min-height: 72px; }
+      #agent-control-banner { padding-right: 110px; text-align: left; }
+      .mobile-menu-btn { position: fixed; top: 12px; right: 12px; width: auto; height: 44px; border-radius: 8px; }
+      .mobile-menu-btn::before { content: none; }
+      .badge-grid { grid-template-columns: 1fr; }
+      .desktop-note { font-size: 0.72rem; }
+      .vnc-toolbar button { min-height: 44px; }
+      #log-console { padding: 8px 12px; }
+      .log-entries { height: 80px; }
+    }
   </style>
 </head>
 <body>
-  <div id="agent-control-banner" role="status" aria-live="polite"></div>
-  <div id="toast-container"></div>
-  <button class="mobile-menu-btn" style="display:none;" id="mobile-menu-toggle"></button>
+  <a class="skip-link" href="#control-panel" id="skip-controls">Skip to session controls</a>
+  <div id="toast-container" role="status" aria-live="polite" aria-relevant="additions text"></div>
+  <button class="mobile-menu-btn" style="display:none;" id="mobile-menu-toggle" type="button" aria-label="Open session controls" aria-controls="control-panel" aria-expanded="false">Controls</button>
+  <button id="drawer-backdrop" class="hidden" type="button" tabindex="-1" aria-label="Close session controls"></button>
   <div id="dashboard">
-    <div id="app">
-      <section id="vnc-viewport">
-        <div id="vnc-container">
+    <div id="agent-control-banner" role="status" aria-live="polite"></div>
+    <main id="app">
+      <section id="vnc-viewport" aria-label="Remote desktop">
+        <header class="session-heading">
+          <div class="vnc-overlay">
+            <h2 class="vnc-title">Live desktop</h2>
+            <div id="badge-vnc" class="badge" role="status">connecting...</div>
+          </div>
+          <div class="vnc-overlay vnc-overlay-right">
+            <div class="badge" id="badge-version">...</div>
+            <div class="badge warn hidden" id="badge-release-channel" title="This image reports candidate status.">Candidate</div>
+          </div>
+        </header>
+        <div id="vnc-container" tabindex="-1" aria-label="Remote desktop display" aria-describedby="desktop-accessibility-note">
           <canvas id="vnc-crosshair"></canvas>
         </div>
         
-        <!-- Floating Toolbar -->
-        <div class="vnc-toolbar" data-playwright-ignore>
-          <button id="toolbar-reconnect" title="Reconnect VNC">🔄</button>
-          <div class="separator"></div>
-          <button id="toolbar-openbox-menu" title="Open Openbox Menu">☰</button>
-          <button id="toolbar-scale" title="Toggle Scaling">⤧</button>
-          <button id="toolbar-viewonly" title="Toggle View Only">👁</button>
-          <div class="separator"></div>
-          <button id="toolbar-focus" title="Force Focus">🎯</button>
-          <button id="toolbar-inject" title="Inject Last Click" disabled>🖱</button>
-        </div>
+  <div id="session-ended" class="session-ended hidden" role="status" aria-labelledby="ended-title">
+    <div class="ended-card">
+      <h2 id="ended-title">WineBot disconnected</h2>
+      <p id="ended-reason">The WineBot API or live session is unreachable.</p>
+      <p id="ended-detail">This dashboard will keep polling to reconnect to the current WineBot session.</p>
+      <div class="ended-actions">
+        <button id="btn-resume" class="secondary">Continue polling</button>
+        <button id="btn-close-tab" class="danger">Close tab</button>
+      </div>
+    </div>
+  </div>
 
-        <div class="vnc-overlay" data-playwright-ignore>
-          <div class="vnc-title">Live Session</div>
-          <div id="badge-vnc" class="badge">connecting...</div>
+        <div class="vnc-toolbar" role="group" aria-label="Desktop viewer controls">
+          <button id="toolbar-reconnect" type="button" title="Reconnect desktop">Reconnect</button>
+          <button id="toolbar-openbox-menu" type="button" title="Open application menu">App menu</button>
+          <button id="toolbar-scale" type="button" title="Fit remote desktop to viewport" aria-pressed="false">Fit to view</button>
+          <button id="toolbar-viewonly" type="button" title="View without sending input" aria-pressed="false">View only</button>
+          <button id="toolbar-focus" type="button" title="Focus the active application">Focus app</button>
+          <button id="toolbar-inject" type="button" title="Repeat the last mouse click through the API" disabled>Replay click</button>
         </div>
-        <div class="vnc-overlay vnc-overlay-right" data-playwright-ignore>
-          <div class="vnc-title">WineBot</div>
-          <div class="badge" id="badge-version">...</div>
-        </div>
+        <p id="desktop-accessibility-note" class="desktop-note">The remote desktop is a pixel display. Accessible dashboard controls do not establish screen-reader access inside the Windows application.</p>
       </section>
 
-      <aside id="control-panel">
+      <aside id="control-panel" tabindex="-1" aria-label="Session controls">
       <div class="panel-header">
         <div>
             <h1>WineBot</h1>
-            <p>Automation Control Center</p>
+            <p>Session controls</p>
         </div>
         <label class="mode-toggle">
-            <input type="checkbox" id="dev-mode-checkbox" hidden />
-            <span id="dev-mode-label">Dev Mode</span>
+            <input type="checkbox" id="dev-mode-checkbox" />
+            <span id="dev-mode-label">Advanced tools</span>
         </label>
       </div>
 
       <div id="system-summary">
+          <div class="runtime-summary" role="status" aria-live="polite">
+            <span id="runtime-mode-badge" class="badge compact">Mode: checking</span>
+            <span id="runtime-provider-badge" class="badge compact">WinInspect: checking</span>
+          </div>
+          <p id="runtime-mode-note" class="hint">Checking available runtime capabilities.</p>
           <div class="summary-card" id="health-summary-card">
               <div class="summary-icon" id="health-summary-icon">●</div>
               <div class="summary-text">
@@ -874,7 +955,7 @@
           </div>
       </div>
 
-      <div class="panel-section dev-only" data-collapsible>
+      <div class="panel-section" data-collapsible>
         <div class="section-title">
           <span>Configuration</span>
           <button class="section-toggle" type="button" aria-expanded="true">▾</button>
@@ -914,6 +995,14 @@
         </div>
         <div class="panel-body">
           <div class="config-block">
+            <label for="viewer-presentation">Viewer presentation</label>
+            <select id="viewer-presentation" aria-describedby="viewer-presentation-note">
+              <option value="human">Human readable</option>
+              <option value="cv">Computer vision inspection</option>
+            </select>
+            <p id="viewer-presentation-note" class="hint">Human view fits the desktop. CV inspection uses unscaled pixels and suppresses visual motion. This changes only this browser viewer; Wine DPI, permissions and capture settings stay with the runtime profile.</p>
+          </div>
+          <div class="config-block">
             <label class="toggle">
               <input type="checkbox" id="vnc-scale" />
               <span>Scale to Fit</span>
@@ -928,7 +1017,7 @@
           </div>
           <div class="config-block dev-only">
             <label class="toggle">
-              <input type="checkbox" id="vnc-trace-input" />
+              <input type="checkbox" id="vnc-trace-input" disabled />
               <span>Trace Input (client)</span>
             </label>
             <div class="hint">Log client-side mouse/key events to help diagnose input issues.</div>
@@ -997,11 +1086,12 @@
 
           <div id="recording-panel" style="margin-top: 14px;">
             <div class="section-title">Recording</div>
-          <div class="button-row">
-            <button id="btn-record-start">Start</button>
-            <button id="btn-record-pause" class="warn">Pause</button>
-            <button id="btn-record-resume" class="secondary">Resume</button>
-            <button id="btn-record-stop" class="danger">Stop</button>
+            <p id="recording-availability" class="hint">Checking recording availability.</p>
+          <div class="button-row" aria-describedby="recording-availability">
+            <button id="btn-record-start" disabled>Start</button>
+            <button id="btn-record-pause" class="warn" disabled>Pause</button>
+            <button id="btn-record-resume" class="secondary" disabled>Resume</button>
+            <button id="btn-record-stop" class="danger" disabled>Stop</button>
           </div>
           </div>
         </div>
@@ -1030,13 +1120,13 @@
         </div>
         <div class="panel-body">
           <div class="api-row">
-            <select id="api-method">
+            <select id="api-method" aria-label="HTTP method">
               <option value="GET">GET</option>
               <option value="POST">POST</option>
               <option value="PUT">PUT</option>
               <option value="DELETE">DELETE</option>
             </select>
-            <input id="api-path" type="text" placeholder="/health" />
+            <input id="api-path" type="text" placeholder="/health" aria-label="API request path" />
           </div>
           <label for="api-body">JSON Body (optional)</label>
           <textarea id="api-body" rows="6" placeholder='{"key":"value"}'></textarea>
@@ -1067,29 +1157,17 @@
         </div>
       </div>
       </aside>
-    </div>
+    </main>
 
     <div id="log-console">
       <div class="log-header">
         <div>Activity Log</div>
         <div class="log-actions">
-          <button id="log-toggle" class="section-toggle" type="button" aria-expanded="true">▾</button>
+          <button id="log-toggle" class="section-toggle" type="button" aria-label="Toggle activity log" aria-controls="log-entries" aria-expanded="true">▾</button>
           <button id="log-clear" class="secondary">Clear</button>
         </div>
       </div>
       <div id="log-entries" class="log-entries"></div>
-    </div>
-  </div>
-
-  <div id="session-ended" class="session-ended hidden">
-    <div class="ended-card">
-      <h2>WineBot disconnected</h2>
-      <p id="ended-reason">The WineBot API or live session is unreachable.</p>
-      <p id="ended-detail">This dashboard will keep polling to reconnect to the current WineBot session.</p>
-      <div class="ended-actions">
-        <button id="btn-resume" class="secondary">Continue polling</button>
-        <button id="btn-close-tab" class="danger">Close tab</button>
-      </div>
     </div>
   </div>
 
@@ -1128,13 +1206,18 @@
     const inputDebugLog = document.getElementById("input-debug-log");
     const vncCrosshair = document.getElementById("vnc-crosshair");
     let crosshairCtx = null;
+    let viewerGeometryObserver = null;
+    let viewerGeometryFrame = null;
+    let lastViewerGeometry = "";
 
     // Toast logic
     function showToast(message, type = "info", duration = 4000) {
       const container = document.getElementById("toast-container");
       const toast = document.createElement("div");
       toast.className = `toast ${type}`;
-      toast.innerHTML = `<span>${message}</span>`;
+      const text = document.createElement("span");
+      text.textContent = message;
+      toast.appendChild(text);
       container.appendChild(toast);
       setTimeout(() => {
         toast.style.opacity = "0";
@@ -1147,17 +1230,51 @@
     const mobileMenuToggle = document.getElementById("mobile-menu-toggle");
     const controlPanel = document.getElementById("control-panel");
     
-    if (mobileMenuToggle && controlPanel) {
-        mobileMenuToggle.onclick = () => {
-            controlPanel.classList.toggle("open");
-        };
-        // Close on backdrop click (clicking the VNC area)
-        document.getElementById("vnc-viewport").onclick = () => {
-            if (controlPanel.classList.contains("open")) {
-                controlPanel.classList.remove("open");
-            }
-        };
+    const narrowViewport = window.matchMedia("(max-width: 980px)");
+    const drawerBackdrop = document.getElementById("drawer-backdrop");
+    function setDrawerOpen(open, returnFocus = false) {
+      const active = narrowViewport.matches && open;
+      controlPanel.classList.toggle("open", active);
+      controlPanel.inert = narrowViewport.matches && !active;
+      controlPanel.setAttribute("aria-hidden", controlPanel.inert ? "true" : "false");
+      mobileMenuToggle.setAttribute("aria-expanded", String(active));
+      mobileMenuToggle.setAttribute("aria-label", active ? "Close session controls" : "Open session controls");
+      mobileMenuToggle.textContent = active ? "Close" : "Controls";
+      drawerBackdrop.classList.toggle("hidden", !active);
+      document.getElementById("vnc-viewport").inert = active;
+      document.getElementById("log-console").inert = active;
+      if (active) controlPanel.focus();
+      else if (returnFocus) mobileMenuToggle.focus();
     }
+    mobileMenuToggle.addEventListener("click", () => setDrawerOpen(!controlPanel.classList.contains("open"), true));
+    drawerBackdrop.addEventListener("click", () => setDrawerOpen(false, true));
+    narrowViewport.addEventListener("change", () => {
+      const wasInPanel = controlPanel.contains(document.activeElement);
+      setDrawerOpen(false, narrowViewport.matches && wasInPanel);
+    });
+    document.getElementById("skip-controls").addEventListener("click", (event) => {
+      event.preventDefault();
+      if (narrowViewport.matches) setDrawerOpen(true);
+      else controlPanel.focus();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!narrowViewport.matches || !controlPanel.classList.contains("open")) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setDrawerOpen(false, true);
+      } else if (event.key === "Tab") {
+        const controls = [mobileMenuToggle, ...controlPanel.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]')]
+          .filter((el) => el.getClientRects().length > 0);
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (event.shiftKey && (document.activeElement === first || document.activeElement === controlPanel)) {
+          event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault(); first.focus();
+        }
+      }
+    });
+    setDrawerOpen(false);
 
     const DEV_MODE_KEY = "winebot_dev_mode";
     const devModeCheckbox = document.getElementById("dev-mode-checkbox");
@@ -1166,11 +1283,11 @@
     function setDevMode(enabled) {
       if (enabled) {
         document.body.classList.add("dev-mode");
-        devModeLabel.textContent = "Dev Mode: ON";
+        devModeLabel.textContent = "Advanced tools: on";
         devModeLabel.style.color = "var(--accent)";
       } else {
         document.body.classList.remove("dev-mode");
-        devModeLabel.textContent = "Dev Mode: OFF";
+        devModeLabel.textContent = "Advanced tools";
         devModeLabel.style.color = "var(--muted)";
       }
       localStorage.setItem(DEV_MODE_KEY, enabled ? "1" : "0");
@@ -1194,7 +1311,7 @@
 
     function updateCrosshair(x, y, visible) {
         if (!vncCrosshair || !crosshairCtx) return;
-        if (!visible) {
+        if (!visible || document.body.dataset.viewerPresentation === "cv") {
             vncCrosshair.style.display = "none";
             return;
         }
@@ -1303,6 +1420,11 @@
     const recordResumeBtn = document.getElementById("btn-record-resume");
     const recordStopBtn = document.getElementById("btn-record-stop");
     const recordingPanel = document.getElementById("recording-panel");
+    const recordingAvailability = document.getElementById("recording-availability");
+    let runtimeMode = null;
+    let displayedVersion = null;
+    let runtimeSourceRevision = null;
+    let runtimeReleaseChannel = "unknown";
     const artifactsList = document.getElementById("artifacts-list");
     const apiMethodSelect = document.getElementById("api-method");
     const apiPathInput = document.getElementById("api-path");
@@ -1569,6 +1691,11 @@
 
 
     function resetVncCanvas() {
+      viewerGeometryObserver?.disconnect();
+      viewerGeometryObserver = null;
+      if (viewerGeometryFrame !== null) cancelAnimationFrame(viewerGeometryFrame);
+      viewerGeometryFrame = null;
+      lastViewerGeometry = "";
       const canvases = vncContainer.querySelectorAll("canvas:not(#vnc-crosshair)");
       canvases.forEach((canvas) => canvas.remove());
       vncTraceCanvas = null;
@@ -1782,6 +1909,10 @@
       return fetch(path, { ...options, headers });
     }
 
+    function artifactUrl(sessionId, path) {
+      return `/sessions/${encodeURIComponent(sessionId)}/artifacts/${String(path).split("/").map(encodeURIComponent).join("/")}`;
+    }
+
     async function updateArtifacts(activeSessionId) {
       if (!artifactsList) return;
       const thumbContainer = document.getElementById("artifacts-thumbs");
@@ -1824,11 +1955,22 @@
             if (screenshots.length === 0) {
                 thumbContainer.innerHTML = "";
             } else {
-                thumbContainer.innerHTML = screenshots.map(f => `
-                    <div class="artifact-thumb" title="${f.path}" onclick="window.open('/sessions/${primarySession.session_id}/artifacts/${f.path}', '_blank')">
-                        <img src="/sessions/${primarySession.session_id}/artifacts/${f.path}" loading="lazy" />
-                    </div>
-                `).join("");
+                thumbContainer.replaceChildren();
+                screenshots.forEach((file) => {
+                  const link = document.createElement("a");
+                  link.className = "artifact-thumb";
+                  link.href = artifactUrl(primarySession.session_id, file.path);
+                  link.target = "_blank";
+                  link.rel = "noopener";
+                  link.title = file.path;
+                  link.setAttribute("aria-label", `Open screenshot ${file.path}`);
+                  const img = document.createElement("img");
+                  img.src = link.href;
+                  img.alt = `Screenshot ${file.path}`;
+                  img.loading = "lazy";
+                  link.appendChild(img);
+                  thumbContainer.appendChild(link);
+                });
             }
         }
 
@@ -1856,9 +1998,10 @@
           div.style.marginBottom = "4px";
 
           const link = document.createElement("a");
-          link.href = `/sessions/${primarySession.session_id}/artifacts/${f.path}`;
+          link.href = artifactUrl(primarySession.session_id, f.path);
           link.textContent = f.path;
           link.target = "_blank";
+          link.rel = "noopener";
           link.style.color = "var(--accent-2)";
           link.style.textDecoration = "none";
           link.style.fontSize = "0.75rem";
@@ -1909,7 +2052,7 @@
             icon.textContent = "●";
             icon.style.color = "var(--ok)";
             title.textContent = "System Operational";
-            detail.textContent = `All services running. Session: ${lifecycleData?.session_id || "Active"}`;
+            detail.textContent = `Core runtime services running. Session: ${lifecycleData?.session_id || "Active"}`;
         }
     }
 
@@ -1927,6 +2070,48 @@
       agentControlBanner.style.display = "block";
     }
 
+    function updateBuildLabel() {
+      const badge = document.getElementById("badge-version");
+      const source = runtimeSourceRevision ? ` · ${runtimeSourceRevision.slice(0, 8)}` : "";
+      badge.textContent = `Build ${displayedVersion || "unknown"}${source}`;
+      badge.title = runtimeSourceRevision
+        ? `Runtime-reported source ${runtimeSourceRevision}; release channel: ${runtimeReleaseChannel}.`
+        : `Runtime-reported release channel: ${runtimeReleaseChannel}.`;
+      document.getElementById("badge-release-channel").classList.toggle("hidden", runtimeReleaseChannel !== "candidate");
+    }
+
+    function updateRuntimeSummary(data) {
+      runtimeSourceRevision = /^[a-fA-F0-9]{40}$/.test(data?.source_revision || "") ? data.source_revision : null;
+      runtimeReleaseChannel = ["candidate", "release", "development", "unknown"].includes(data?.release_channel) ? data.release_channel : "unknown";
+      updateBuildLabel();
+      runtimeMode = data?.contract === "winebot.runtime/1" && ["runtime", "instrumented"].includes(data.mode) ? data.mode : null;
+      const modeBadge = document.getElementById("runtime-mode-badge");
+      const providerBadge = document.getElementById("runtime-provider-badge");
+      const note = document.getElementById("runtime-mode-note");
+      if (!runtimeMode) {
+        setBadge(modeBadge, "Mode: unavailable", "warn");
+        setBadge(providerBadge, "WinInspect: unknown", "warn");
+        note.textContent = "Runtime capabilities are unavailable.";
+      } else if (runtimeMode === "runtime") {
+        setBadge(modeBadge, "Mode: Runtime");
+        setBadge(providerBadge, "WinInspect: off");
+        note.textContent = "Extra recording and tracing are off in Runtime mode.";
+      } else {
+        setBadge(modeBadge, "Mode: Instrumented");
+        const labels = {
+          "disabled": "off", "not-installed": "not installed", "stopped": "stopped",
+          "wire-compatible": "compatible protocol", "incompatible": "incompatible",
+          "unavailable": "unavailable"
+        };
+        const state = data.wininspect?.state;
+        setBadge(providerBadge, `WinInspect: ${labels[state] || "unknown"}`, state === "incompatible" ? "error" : "warn");
+        note.textContent = state === "wire-compatible"
+          ? "Protocol matched; WinInspect event delivery is not yet verified."
+          : "Instrumentation is selected. WinInspect is not ready for observation.";
+      }
+      vncTraceToggle.disabled = runtimeMode !== "instrumented" && !vncTraceToggle.checked;
+    }
+
     async function updateDashboard() {
       if (!versionLoaded) updateVersion();
       try {
@@ -1938,10 +2123,11 @@
           apiFetch("/health/storage"),
           apiFetch("/lifecycle/status"),
           apiFetch("/lifecycle/events?limit=6"),
-          apiFetch("/input/trace/client/status")
+          apiFetch("/input/trace/client/status"),
+          apiFetch("/health/runtime")
         ]);
 
-        const [healthRes, x11Res, windowsRes, recordingRes, storageRes, lifecycleRes, eventsRes, clientTraceRes] =
+        const [healthRes, x11Res, windowsRes, recordingRes, storageRes, lifecycleRes, eventsRes, clientTraceRes, runtimeRes] =
           results.map((result) => (result.status === "fulfilled" ? result.value : null));
 
         const healthData = healthRes ? await safeJson(healthRes) : null;
@@ -1949,6 +2135,7 @@
         const x11Data = x11Res ? await safeJson(x11Res) : null;
 
         refreshHealthSummary(healthData, lifecycleData, x11Data);
+        updateRuntimeSummary(runtimeRes?.ok ? await safeJson(runtimeRes) : null);
         
         // Fetch control state if session is active
         let controlState = null;
@@ -2045,8 +2232,13 @@
           const running = data.recorder_running === true;
           const state = data.state || (running ? "recording" : "idle");
           setBadge(badgeRecording, `/health/recording: ${state}`, running ? "ok" : "warn");
-          const enabled = data.enabled !== false;
-          recordingPanel.style.display = enabled ? "" : "none";
+          const enabled = data.enabled === true && runtimeMode === "instrumented";
+          recordingPanel.style.display = "";
+          recordingAvailability.textContent = runtimeMode === "runtime"
+            ? "Recording requires Instrumented mode."
+            : runtimeMode !== "instrumented" ? "Runtime capabilities are unavailable."
+            : data.enabled !== true ? "Recording is disabled in this runtime configuration."
+            : "Recording is available for this session.";
           if (statusSnapshot.recordingEnabled !== enabled) {
             logMessage("info", `Recording ${enabled ? "enabled" : "disabled"}.`);
           }
@@ -2055,31 +2247,26 @@
             logMessage("info", `Recording state: ${state}.`);
           }
           statusSnapshot.recordingState = state;
-          if (!enabled) {
-            recordStartBtn.disabled = true;
-            recordPauseBtn.disabled = true;
-            recordResumeBtn.disabled = true;
-            recordStopBtn.disabled = true;
-            // Recording disabled; keep updating the rest of the dashboard.
-          }
-          recordStartBtn.disabled = running;
+          recordStartBtn.disabled = !enabled || running;
+          // Keep stop available for recovery if a recorder is already running.
           recordStopBtn.disabled = !running;
-          if (state === "paused") {
-            recordPauseBtn.disabled = true;
-            recordResumeBtn.disabled = false;
-          } else {
-            recordPauseBtn.disabled = !running;
-            recordResumeBtn.disabled = true;
-          }
+          recordPauseBtn.disabled = !enabled || !running || state === "paused";
+          recordResumeBtn.disabled = !enabled || state !== "paused";
         } else if (recordingRes) {
           const label = recordingRes.status === 403 ? "auth required" : recordingRes.status;
           setBadge(badgeRecording, `/health/recording: ${label}`, recordingRes.status === 403 ? "warn" : "error");
-          recordStartBtn.disabled = false;
+          recordStartBtn.disabled = true;
           recordPauseBtn.disabled = true;
           recordResumeBtn.disabled = true;
           recordStopBtn.disabled = true;
+          recordingAvailability.textContent = "Recording status is unavailable.";
         } else {
           setBadge(badgeRecording, `/health/recording: error`, "error");
+          recordStartBtn.disabled = true;
+          recordPauseBtn.disabled = true;
+          recordResumeBtn.disabled = true;
+          recordStopBtn.disabled = true;
+          recordingAvailability.textContent = "Recording status is unavailable.";
         }
 
         if (clientTraceRes && clientTraceRes.ok && clientTraceData) {
@@ -2088,6 +2275,7 @@
             vncTraceEnabled = enabled;
             vncTraceToggle.checked = enabled;
           }
+          vncTraceToggle.disabled = runtimeMode !== "instrumented" && !enabled;
         }
 
         if (storageRes && storageRes.ok && storageData) {
@@ -2466,6 +2654,63 @@
       });
     }
 
+    function reportViewerGeometry() {
+      const canvas = vncContainer.querySelector("canvas:not(#vnc-crosshair)");
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      const presentation = document.body.dataset.viewerPresentation === "cv" ? "CV inspection" : "Human view";
+      const geometry = `${presentation}: source ${canvas.width}x${canvas.height}, browser ${Math.round(rect.width)}x${Math.round(rect.height)}, source pixels per CSS pixel ${scaleX.toFixed(2)}x${scaleY.toFixed(2)}`;
+      if (geometry === lastViewerGeometry) return;
+      lastViewerGeometry = geometry;
+      logMessage("info", `Viewer geometry — ${geometry}.`);
+      if (presentation === "CV inspection" && (Math.abs(scaleX - 1) > 0.02 || Math.abs(scaleY - 1) > 0.02)) {
+        logMessage("warn", "CV viewer geometry is not 1:1. Check the displayed source and browser dimensions before comparing pixels.");
+      }
+    }
+
+    function scheduleViewerGeometry() {
+      if (viewerGeometryFrame !== null) cancelAnimationFrame(viewerGeometryFrame);
+      // Let noVNC and browser layout settle before describing the current geometry.
+      viewerGeometryFrame = requestAnimationFrame(() => {
+        viewerGeometryFrame = requestAnimationFrame(() => {
+          viewerGeometryFrame = null;
+          reportViewerGeometry();
+        });
+      });
+    }
+
+    function syncViewerControls() {
+      document.getElementById("toolbar-scale").setAttribute("aria-pressed", String(vncScaleToggle.checked));
+      document.getElementById("toolbar-viewonly").setAttribute("aria-pressed", String(vncViewOnlyToggle.checked));
+      // noVNC clipViewport=false provides scrolling for an unscaled oversized desktop.
+      if (rfbInstance) rfbInstance.clipViewport = false;
+      scheduleViewerGeometry();
+    }
+
+    function initViewerPresentation() {
+      const select = document.getElementById("viewer-presentation");
+      const key = "winebot_viewer_presentation";
+      const apply = (value) => {
+        const presentation = value === "cv" ? "cv" : "human";
+        select.value = presentation;
+        document.body.dataset.viewerPresentation = presentation;
+        localStorage.setItem(key, presentation);
+        vncScaleToggle.checked = presentation === "human";
+        vncScaleToggle.disabled = presentation === "cv";
+        document.getElementById("toolbar-scale").disabled = presentation === "cv";
+        vncScaleToggle.dispatchEvent(new Event("change"));
+        if (presentation === "cv") updateCrosshair(0, 0, false);
+        syncViewerControls();
+      };
+      select.addEventListener("change", () => apply(select.value));
+      vncScaleToggle.addEventListener("change", syncViewerControls);
+      vncViewOnlyToggle.addEventListener("change", syncViewerControls);
+      apply(localStorage.getItem(key));
+    }
+
     function initActions() {
       screenshotBtn.addEventListener("click", () => takeScreenshot({ download: false }));
       screenshotDownloadBtn.addEventListener("click", () => takeScreenshot({ download: true }));
@@ -2518,8 +2763,8 @@
 
     function initCollapsibles() {
       const sections = document.querySelectorAll(".panel-section[data-collapsible]");
-      const forcedCollapsed = new Set(["configuration", "api console", "vnc settings"]);
-      sections.forEach((section) => {
+      const defaultCollapsed = new Set(["configuration", "api console", "vnc settings"]);
+      sections.forEach((section, index) => {
         const toggle = section.querySelector(".section-toggle");
         const title = section.querySelector(".section-title span");
         if (!toggle || !title) {
@@ -2528,19 +2773,19 @@
         const titleText = title.textContent.trim().toLowerCase();
         const key = `winebot_panel_${titleText.replace(/\s+/g, "_")}`;
         const saved = localStorage.getItem(key);
-        const shouldForceCollapse = forcedCollapsed.has(titleText);
-        if (shouldForceCollapse || saved === "collapsed") {
+        const body = section.querySelector(".panel-body");
+        body.id = `panel-body-${index}`;
+        toggle.setAttribute("aria-label", `Toggle ${title.textContent.trim()}`);
+        toggle.setAttribute("aria-controls", body.id);
+        const shouldCollapse = saved ? saved === "collapsed" : defaultCollapsed.has(titleText);
+        if (shouldCollapse) {
           section.classList.add("collapsed");
           toggle.setAttribute("aria-expanded", "false");
         }
         toggle.addEventListener("click", () => {
           const collapsed = section.classList.toggle("collapsed");
           toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
-          if (shouldForceCollapse) {
-            localStorage.setItem(key, "collapsed");
-          } else {
-            localStorage.setItem(key, collapsed ? "collapsed" : "expanded");
-          }
+          localStorage.setItem(key, collapsed ? "collapsed" : "expanded");
         });
       });
     }
@@ -2624,7 +2869,7 @@
         rfbInstance.viewOnly = vncViewOnlyToggle.checked;
         rfbInstance.scaleViewport = vncScaleToggle.checked;
         rfbInstance.resizeSession = false;
-        rfbInstance.clipViewport = !vncScaleToggle.checked;
+        rfbInstance.clipViewport = false;
         rfbInstance.addEventListener("connect", () => {
           clearTimeout(connectionTimeout);
           setBadge(badgeVnc, "connected", "ok");
@@ -2713,13 +2958,9 @@
               });
             }, { passive: true });
             
-            const rect = canvas.getBoundingClientRect();
-            const scaleX = rect.width ? (canvas.width / rect.width) : 0;
-            const scaleY = rect.height ? (canvas.height / rect.height) : 0;
-            logMessage("info", `VNC canvas ${canvas.width}x${canvas.height}, client ${Math.round(rect.width)}x${Math.round(rect.height)} (scale ${scaleX.toFixed(2)}x${scaleY.toFixed(2)})`);
-            if (scaleX && scaleY && (Math.abs(scaleX - 1) > 0.02 || Math.abs(scaleY - 1) > 0.02)) {
-              logMessage("warn", "VNC canvas is scaled in the browser. Mouse clicks can be offset; consider 100% zoom or 1:1 mode.");
-            }
+            viewerGeometryObserver = new ResizeObserver(scheduleViewerGeometry);
+            viewerGeometryObserver.observe(canvas);
+            scheduleViewerGeometry();
           }
           logMessage("info", "Live session connected.");
           if (sessionEndedReason === "vnc") {
@@ -2769,13 +3010,13 @@
     let versionLoaded = false;
     async function updateVersion() {
       if (versionLoaded) return;
-      const badgeVersion = document.getElementById("badge-version");
       try {
         const res = await apiFetch("/version");
         if (res && res.ok) {
           const data = await res.json();
           if (data && data.version) {
-            badgeVersion.textContent = `Release ${data.version}`;
+            displayedVersion = String(data.version);
+            updateBuildLabel();
             versionLoaded = true;
           }
         }
@@ -2786,6 +3027,7 @@
 
     initTokenControls();
     initVncControls();
+    initViewerPresentation();
     initActions();
     initApiConsole();
     initLogControls();
@@ -2803,3 +3045,4 @@
   </script>
 </body>
 </html>
+

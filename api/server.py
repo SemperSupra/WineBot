@@ -17,6 +17,7 @@ try:
 except ImportError:
     pass
 
+from api.core import runtime_modes
 from api.core.broker import broker
 from api.core.config_guard import validate_current_environment
 from api.core.discovery import discovery_manager
@@ -29,7 +30,7 @@ from api.core.versioning import (
     ARTIFACT_SCHEMA_VERSION,
     EVENT_SCHEMA_VERSION,
 )
-from api.routers import automation, control, health, input, lifecycle, recording
+from api.routers import automation, control, health, input, lifecycle, observation, recording
 from api.utils.config import config
 from api.utils.files import (
     append_lifecycle_event,
@@ -88,7 +89,7 @@ async def resource_monitor_task():
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    validation_errors = validate_current_environment()
+    validation_errors = validate_current_environment() + runtime_modes.validation_errors()
     if validation_errors:
         joined = "; ".join(validation_errors)
         raise RuntimeError(f"Configuration admission rejected: {joined}")
@@ -150,6 +151,16 @@ app = FastAPI(
     title="WineBot API",
     description="Internal API for controlling WineBot",
     lifespan=lifespan,
+    # Preserve the existing local evidence boundary after the framework upgrade.
+    # Ambient OpenTelemetry providers must not receive URLs, credentials, bodies
+    # or exception details from WineBot without a separately admitted exporter.
+    telemetry={
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+        "auto_configure": False,
+    },
 )
 
 
@@ -248,10 +259,19 @@ async def verify_token_logic(request: Request, api_key: str = Security(api_key_h
         return api_key
 
     expected_token = (os.getenv("API_TOKEN") or config.API_TOKEN or "").strip()
-    if expected_token:
-        provided_token = (api_key or "").strip()
-        if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+    readonly_token = (os.getenv("API_READONLY_TOKEN") or "").strip()
+    provided_token = (api_key or "").strip()
+    if expected_token or readonly_token:
+        # A read-only credential never becomes a writer when API_TOKEN is absent.
+        # If the same credential is mistakenly configured for both roles, the
+        # less privileged role wins rather than silently widening its authority.
+        if readonly_token and hmac.compare_digest(provided_token.encode("utf-8"), readonly_token.encode("utf-8")):
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                raise HTTPException(status_code=403, detail="Read-only API token cannot mutate")
+        elif not expected_token or not provided_token or not hmac.compare_digest(provided_token.encode("utf-8"), expected_token.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Invalid or missing API Token")
+    if runtime_modes.requires_instrumentation(path, request.method) and not runtime_modes.instrumented():
+        raise HTTPException(status_code=409, detail="Instrumentation requires WINEBOT_RUNTIME_MODE=instrumented")
     return api_key
 
 
@@ -265,6 +285,7 @@ app.include_router(recording.router)
 app.include_router(control.router)
 app.include_router(control.instance_router)
 app.include_router(automation.router)
+app.include_router(observation.router)
 
 
 @app.get("/version")

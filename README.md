@@ -1,5 +1,10 @@
 # WineBot
 
+## Wine 11 disposable candidates
+
+For the slim prebuilt runtime and instrumented images, source-bound qualification, and deployment on Linux container hosts/VMs/WSL2, start with [Disposable runtime](docs/disposable-runtime.md). These candidates use explicit digests and separate persistent state; their capability report distinguishes unavailable WinInspect/provider and hardware integration from verified runtime behavior. Existing stable releases remain separate.
+
+
 > **For AI Agents & Automation:** See [AGENTS.md](AGENTS.md) for the API and programmatic control guide.
 
 WineBot is a containerized harness for running Windows GUI applications under Wine in headless or interactive modes. It provides a stable virtual desktop for automation and optional VNC/noVNC access for debugging.

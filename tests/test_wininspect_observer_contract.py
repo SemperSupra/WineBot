@@ -10,6 +10,11 @@ import pytest
 from api.core import wininspect as wi
 
 
+@pytest.fixture(autouse=True)
+def instrumented_mode(monkeypatch):
+    monkeypatch.setenv("WINEBOT_RUNTIME_MODE", "instrumented")
+
+
 def _result(value):
     return {"result": value, "metrics": None, "hello": {"name": "NEVER_RETURN_IDENTITY"}}
 
