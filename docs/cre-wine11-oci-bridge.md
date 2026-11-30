@@ -110,3 +110,20 @@ content and broker state, not independent absence of keyboard delivery.
 This is a bounded same-session effect witness; it does not prove every
 in-memory GUI state remained unchanged, all events were captured, the control
 broker survives crashes, or arbitrary actors are isolated.
+
+## R084 follow-on: selectable application vantage
+
+The fixture now starts two actual Wine Notepad windows with separate synthetic
+files. The restricted observer discovers both through the existing X11
+`/windows` inventory and requires disjoint nonempty numeric X11 identifiers.
+The brokered writer selects the second title, checks both identities remain
+observable, and edits/saves only that window. The network-none verifier checks
+the second file changed and the original did not; both are checked again after
+STOP. In instrumented mode the independent AHK hook must record fresh
+keydown/up for the selected sibling and none for the original during the
+bounded operation. Runtime does not claim independent Windows key sensing.
+This correlates two application-level observation sources and independently
+checked effects. X11 identifiers are not Windows HWNDs; title matching is not
+a proof of arbitrary unique native targeting or capture of every event.
+No private CRE runtime, new provider, system-call, debugger, VM or hardware
+vantage is added. No identifiers, event payloads or fixture files are uploaded.

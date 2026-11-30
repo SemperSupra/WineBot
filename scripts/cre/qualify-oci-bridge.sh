@@ -90,27 +90,31 @@ network="${project}_session"
 [[ $(docker network inspect --format '{{.Internal}}' "$network") == true ]] || fail target_network_not_internal
 
 # A real Windows GUI application, not a mocked API.  Do not emit raw app logs.
-if ! timeout -k 5s 50s docker exec -i "$cid" python3 - >"$work/fixture.log" 2>&1 <<'PY'
+if ! timeout -k 5s 80s docker exec -i "$cid" python3 - >"$work/fixture.log" 2>&1 <<'PY'
 import os
 import subprocess
 import time
 from pathlib import Path
 
-path = Path('/userdata/cre-wine11-fixture.txt')
-path.write_text('seed\n', encoding='utf-8')
-with open(os.devnull, 'wb') as quiet:
-    subprocess.Popen(['wine', 'notepad.exe', r'Z:\userdata\cre-wine11-fixture.txt'],
-                     stdout=quiet, stderr=quiet)
-deadline = time.monotonic() + 30
-while time.monotonic() < deadline:
-    result = subprocess.run(
-        ['xdotool', 'search', '--onlyvisible', '--name', 'cre-wine11-fixture'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-    if result.returncode == 0:
-        break
-    time.sleep(0.2)
-else:
-    raise AssertionError('notepad_missing')
+for filename, seed in (
+    ('cre-wine11-fixture.txt', 'seed\n'),
+    ('cre-wine11-sibling.txt', 'sibling seed\n'),
+):
+    path = Path('/userdata') / filename
+    path.write_text(seed, encoding='utf-8')
+    with open(os.devnull, 'wb') as quiet:
+        subprocess.Popen(['wine', 'notepad.exe', 'Z:\\userdata\\' + filename],
+                         stdout=quiet, stderr=quiet)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            ['xdotool', 'search', '--onlyvisible', '--name', filename],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+        if result.returncode == 0:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError('notepad_missing')
 print('CRE_FIXTURE_READY')
 PY
 then
@@ -148,19 +152,23 @@ run_sidecar() {
 # Independent read-only byte check in a THIRD container, outside WineBot and
 # CRE, without API credentials, Docker socket, guest process namespace or net.
 verify_saved() {
-    local expected=$1 stage=$2
+    local expected=$1 stage=$2 filename=${3:-cre-wine11-fixture.txt}
+    case "$filename" in
+        cre-wine11-fixture.txt|cre-wine11-sibling.txt) ;;
+        *) fail invalid_verifier_fixture ;;
+    esac
     if ! timeout -k 5s 35s docker run --rm --name "$verify_name" --label "$workcell_label" --network none --user 1000:1000 \
         --read-only --cap-drop ALL --security-opt no-new-privileges:true \
         --pids-limit 16 --memory 96m --memory-swap 96m --cpus 0.25 \
         --mount "type=volume,src=$WINEBOT_USERDATA_VOLUME,dst=/verify,readonly" \
-        --env "CRE_EXPECTED_TEXT=$expected" \
+        --env "CRE_EXPECTED_TEXT=$expected" --env "CRE_VERIFY_FILENAME=$filename" \
         --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" -B -c '
 import os
 import time
 from pathlib import Path
 deadline = time.monotonic() + 8
 while True:
-    raw = Path("/verify/cre-wine11-fixture.txt").read_bytes()
+    raw = (Path("/verify") / os.environ["CRE_VERIFY_FILENAME"]).read_bytes()
     text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig")
     if text == os.environ["CRE_EXPECTED_TEXT"]:
         break
@@ -174,6 +182,7 @@ print("CRE_INDEPENDENT_BYTES_PASS")
     printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=pass\n' "$mode" "$stage"
 }
 
+run_sidecar inventory observer
 run_sidecar actuate operator
 run_sidecar observe observer
 verify_saved 'CRE WineBot source-exact actuator witness' initial_bytes
@@ -183,8 +192,13 @@ if [[ $mode == instrumented ]]; then
     run_sidecar sensor-on operator
 fi
 verify_saved 'CRE WineBot source-exact actuator witness' pre_stop_bytes
+verify_saved $'sibling seed\n' sibling_seed cre-wine11-sibling.txt
+run_sidecar target-pair operator
+verify_saved 'CRE second window selected' sibling_selected cre-wine11-sibling.txt
+verify_saved 'CRE WineBot source-exact actuator witness' original_unchanged
 run_sidecar stop operator
 verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes
+verify_saved 'CRE second window selected' sibling_after_stop cre-wine11-sibling.txt
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
 # Do not declare qualification while cleanup is merely a best-effort EXIT
 # trap. Require positive successful provider inventories and exact absence.

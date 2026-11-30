@@ -20,6 +20,8 @@ TOKEN = os.environ.get("CRE_FIXTURE_TOKEN", "")
 TEXT = "CRE WineBot source-exact actuator witness"
 OFF_TEXT = "CRE sensor disabled witness"
 WINDOW = "cre-wine11-fixture.txt"
+SECOND_WINDOW = "cre-wine11-sibling.txt"
+SECOND_TEXT = "CRE second window selected"
 HOST = "http://winebot:8000"
 
 
@@ -105,10 +107,10 @@ def run_actuator():
     send_text(TEXT)
 
 
-def send_text(text):
+def send_text(text, window=WINDOW):
     for key in ("ctrl+a", text, "ctrl+s"):
         code, result = rpc("/input/key", body={
-            "keys": key, "window_title": WINDOW, "backend": "ahk",
+            "keys": key, "window_title": window, "backend": "ahk",
         })
         assert code == 200 and result["backend"] == "ahk"
         time.sleep(0.2)
@@ -136,14 +138,14 @@ def read_sensor():
         time.sleep(0.2)
 
 
-def fresh_window_events(since_ms):
+def fresh_window_events(since_ms, window=WINDOW):
     code, response = rpc(f"/input/events?source=windows&limit=200&since_epoch_ms={since_ms}")
     assert code == 200 and isinstance(response["events"], list)
     return {
         item["event"]
         for item in response["events"]
         if item.get("tool") == "ahk_hook"
-        and WINDOW in item.get("window_title", "")
+        and window in item.get("window_title", "")
         and item.get("event") in {"keydown", "keyup"}
         and type(item.get("timestamp_epoch_ms")) is int
         and item["timestamp_epoch_ms"] >= since_ms
@@ -183,6 +185,47 @@ def sensor_on():
     while not {"keydown", "keyup"} <= fresh_window_events(since):
         assert time.monotonic() < deadline, "restored_sensor_missing_fresh_key_pair"
         time.sleep(0.2)
+
+
+def inventory_pair():
+    # X11 inventory is a distinct producer from the Windows AHK hook.
+    code, response = rpc("/windows")
+    assert code == 200 and isinstance(response["windows"], list)
+    assert response["count"] == len(response["windows"])
+    result = {}
+    for title in (WINDOW, SECOND_WINDOW):
+        ids = {
+            item["id"]
+            for item in response["windows"]
+            if title in item.get("title", "")
+            and isinstance(item.get("id"), str)
+            and item["id"].isdigit()
+        }
+        assert ids, "fixture_x11_window_missing"
+        result[title] = ids
+    assert result[WINDOW].isdisjoint(result[SECOND_WINDOW]), "ambiguous_window_identity"
+    return result
+
+
+def target_pair():
+    before = inventory_pair()
+    if MODE == "instrumented":
+        assert wait_trace(True)["backend"] == "ahk"
+    time.sleep(0.5)
+    since = time.time_ns() // 1_000_000
+    send_text(SECOND_TEXT, window=SECOND_WINDOW)
+    after = inventory_pair()
+    for title in (WINDOW, SECOND_WINDOW):
+        assert before[title] & after[title], "fixture_window_identity_changed"
+    if MODE == "instrumented":
+        deadline = time.monotonic() + 8
+        while True:
+            assert not fresh_window_events(since, WINDOW), "sibling_edit_reached_original"
+            if {"keydown", "keyup"} <= fresh_window_events(since, SECOND_WINDOW):
+                break
+            assert time.monotonic() < deadline, "sibling_hook_missing_fresh_key_pair"
+            time.sleep(0.2)
+        assert wait_trace(True)["backend"] == "ahk"
 
 
 def stop_and_deny():
@@ -225,7 +268,7 @@ def stop_and_deny():
 
 
 assert MODE in ("runtime", "instrumented")
-assert PHASE in ("actuate", "observe", "sensor-off", "sensor-on", "stop")
+assert PHASE in ("actuate", "observe", "inventory", "sensor-off", "sensor-on", "target-pair", "stop")
 assert len(SOURCE) == 40 and all(c in "0123456789abcdef" for c in SOURCE)
 assert SESSION and len(SESSION) < 96 and all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in SESSION)
 assert TOKEN and len(TOKEN) < 512
@@ -235,6 +278,10 @@ if PHASE == "actuate":
     run_actuator()
 elif PHASE == "observe":
     read_sensor()
+elif PHASE == "inventory":
+    inventory_pair()
+elif PHASE == "target-pair":
+    target_pair()
 elif PHASE == "sensor-off":
     sensor_off()
 elif PHASE == "sensor-on":
