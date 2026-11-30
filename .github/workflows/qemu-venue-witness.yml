@@ -1,0 +1,40 @@
+name: QEMU TCG Synthetic Venue Witness
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qemu-venue-witness.yml'
+      - 'scripts/rdte/qemu_venue_witness.py'
+
+permissions: {}
+
+jobs:
+  witness:
+    if: >-
+      github.repository == 'SemperSupra/WineBot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact public source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install distribution QEMU and binutils
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 binutils
+          dpkg-query -W qemu-system-x86 binutils
+      - name: Execute isolated synthetic TCG guest and QMP witness
+        shell: bash
+        env:
+          EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          timeout --kill-after=10s 100s python3 scripts/rdte/qemu_venue_witness.py
