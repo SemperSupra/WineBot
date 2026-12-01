@@ -161,3 +161,18 @@ handle, stale-window race or in-flight cancellation behavior.
 ### Unresolved-target failure containment
 
 The exact predecessor `61783783c388b4e6720a67f2fada80022c1611a5` failed the AHK missing-window refusal in both Wine 11 modes (public Actions run [46414370762](https://github.com/SemperSupra/WineBot/actions/runs/46414370762)). Instrumented AHK hook absence and independent sibling saved-content preservation also failed; xdotool refusal passed. This is a production actuator targeting defect, not permission to repair the actuator in this workcell. The negative assertions remain mandatory. The runner now attempts both independent readbacks, STOP and the same confirmed Docker retirement even after a missing-target failure. A successful STOP or retirement never turns an actuator/effect failure into qualification. Post-STOP content checks retain the original expected content; a pre-existing mismatch can therefore still fail them. This is failure-path evidence, not a production fix or arbitrary vantage integration. No raw evidence, registry push or bridge artifact upload.
+
+### Distinguish new saved effects after STOP from prior corruption
+
+The independent network-none verifier snapshots each synthetic file immediately
+before STOP and again after the denied sequence. Each read is bounded to 1 MiB;
+missing, oversized or malformed receipts fail closed. Only fixed pass/fail
+markers are emitted; digests remain in disposable runner scratch and are never
+printed or uploaded. Matching before/after byte digests establish no newly
+observed saved-byte change for that file even if the earlier wrong-target
+operation already corrupted its contents. This does not clear the original
+expected-text or missing-target failure. Both valid snapshots, both equalities,
+STOP, existing expected-text checks and confirmed retirement are mandatory for
+qualification. Two observed snapshots do not establish the absence of transient
+writes or unsaved/in-memory effects. This is a staged qualification change, not
+a production actuator repair, new runtime result or arbitrary CRE vantage.

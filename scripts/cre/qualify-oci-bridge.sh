@@ -199,6 +199,53 @@ print("CRE_INDEPENDENT_BYTES_PASS")
     printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=pass\n' "$mode" "$stage"
 }
 
+# Distinguish an already-corrupted baseline from a new saved effect after STOP.
+# Digests stay in runner scratch; only fixed receipt markers leave this function.
+snapshot_saved() {
+    local phase=$1 slot=$2 filename receipt stage
+    case "$phase" in before|after) ;; *) return 1 ;; esac
+    case "$slot" in
+        original) filename=cre-wine11-fixture.txt ;;
+        sibling) filename=cre-wine11-sibling.txt ;;
+        *) return 1 ;;
+    esac
+    receipt="$work/stop-$phase-$slot.digest"
+    stage="stop_snapshot_$phase"_"$slot"
+    if ! timeout -k 5s 35s docker run --rm --name "$verify_name" --label "$workcell_label" --network none --user 1000:1000 \
+        --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+        --pids-limit 16 --memory 96m --memory-swap 96m --cpus 0.25 \
+        --mount "type=volume,src=$WINEBOT_USERDATA_VOLUME,dst=/verify,readonly" \
+        --env "CRE_VERIFY_FILENAME=$filename" \
+        --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" -B -c '
+import hashlib
+import os
+from pathlib import Path
+with (Path("/verify") / os.environ["CRE_VERIFY_FILENAME"]).open("rb") as source:
+    raw = source.read(1048577)
+assert len(raw) <= 1048576
+print(hashlib.sha256(raw).hexdigest())
+' >"$receipt" 2>"$work/stop-snapshot.log" ||
+        [[ $(wc -c <"$receipt") != 65 ]] ||
+        ! LC_ALL=C grep -Eq '^[0-9a-f]{64}$' "$receipt"; then
+        rm -f -- "$receipt"
+        printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=fail\n' "$mode" "$stage" >&2
+        return 1
+    fi
+    printf 'WINEBOT_CRE_BRIDGE mode=%s stage=%s result=pass\n' "$mode" "$stage"
+}
+
+compare_stop_snapshot() {
+    local slot=$1 before after
+    case "$slot" in original|sibling) ;; *) return 1 ;; esac
+    before="$work/stop-before-$slot.digest"
+    after="$work/stop-after-$slot.digest"
+    if [[ ! -s $before || ! -s $after ]] || ! cmp -s -- "$before" "$after"; then
+        printf 'WINEBOT_CRE_BRIDGE mode=%s stage=stop_%s_no_new_saved_effect result=fail\n' "$mode" "$slot" >&2
+        return 1
+    fi
+    printf 'WINEBOT_CRE_BRIDGE mode=%s stage=stop_%s_no_new_saved_effect result=pass\n' "$mode" "$slot"
+}
+
 run_sidecar inventory observer
 run_sidecar actuate operator
 run_sidecar observe observer
@@ -226,8 +273,15 @@ missing_target_ok=1
 run_sidecar missing-target operator || missing_target_ok=0
 verify_saved 'CRE WineBot source-exact actuator witness' missing_target_original_unchanged || missing_target_ok=0
 verify_saved 'CRE second window selected' missing_target_sibling_unchanged cre-wine11-sibling.txt || missing_target_ok=0
+stop_snapshot_ok=1
+snapshot_saved before original || stop_snapshot_ok=0
+snapshot_saved before sibling || stop_snapshot_ok=0
 stop_ok=1
 run_sidecar stop operator || stop_ok=0
+snapshot_saved after original || stop_snapshot_ok=0
+snapshot_saved after sibling || stop_snapshot_ok=0
+compare_stop_snapshot original || stop_snapshot_ok=0
+compare_stop_snapshot sibling || stop_snapshot_ok=0
 verify_saved 'CRE WineBot source-exact actuator witness' independent_bytes || stop_ok=0
 verify_saved 'CRE second window selected' sibling_after_stop cre-wine11-sibling.txt || stop_ok=0
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' "$cid") == 'false 0 true' ]] || fail target_died
@@ -268,5 +322,6 @@ printf 'WINEBOT_CRE_BRIDGE mode=%s stage=retirement_confirmed_absent result=pass
 # A cleanup success cannot promote a failed actuator or effect assertion.
 ((missing_target_ok)) || fail missing_target_refusal_or_observation
 ((stop_ok)) || fail stop_or_post_stop_effect
+((stop_snapshot_ok)) || fail stop_snapshot_or_new_saved_effect
 printf 'WINEBOT_CRE_BRIDGE mode=%s stage=qualified source=%s boundary=public-oci-interface-only result=pass\n' \
     "$mode" "$source_sha"
