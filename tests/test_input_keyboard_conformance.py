@@ -337,3 +337,76 @@ def test_xdotool_delivery_mode_not_silently_changed(window_id, expected):
         )
     assert result["ok"] is True
     command.assert_awaited_once_with(expected, timeout=2)
+
+
+@pytest.mark.parametrize("title,window_id,error", [
+    ("", None, "ahk_target_invalid"),
+    (" \t", None, "ahk_target_invalid"),
+    ("bad\nline", None, "ahk_target_invalid"),
+    ("x" * 1025, None, "ahk_target_invalid"),
+    (None, "12345", "ahk_native_title_required"),
+    (None, "0x1234", "ahk_native_title_required"),
+])
+def test_ahk_rejects_invalid_or_untyped_target_without_dispatch(
+    title, window_id, error, tmp_path
+):
+    import asyncio
+
+    from api.routers.input import _send_keys
+
+    with patch("api.routers.input.safe_command") as command:
+        result = asyncio.run(
+            _send_keys("z", window_id, title, "ahk", str(tmp_path), 2)
+        )
+    assert result == {"ok": False, "backend": "ahk", "error": error, "stderr": ""}
+    command.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+def test_ahk_target_guard_precedes_send_and_propagates_refusal(tmp_path):
+    import asyncio
+
+    from api.routers.input import _send_keys
+
+    with patch("api.routers.input.to_wine_path", side_effect=lambda path: path), patch(
+        "api.routers.input.safe_command",
+        return_value={"ok": False, "exit_code": 42, "stderr": "untrusted diagnostic"},
+    ) as command:
+        result = asyncio.run(
+            _send_keys("z", "12345", 'A,% ahk_id "x"', "ahk", str(tmp_path), 4)
+        )
+    assert result == {
+        "ok": False,
+        "backend": "ahk",
+        "error": "ahk_target_unresolved_or_inactive",
+        "stderr": "",
+    }
+    script, = (tmp_path / "scripts").glob("*.ahk")
+    source = script.read_text(encoding="utf-8")
+    assert 'A,% ahk_id "x"' not in source
+    assert "requested := Chr(65) . Chr(44) . Chr(37)" in source
+    assert "WinGet, matches, List" in source
+    assert "if (target)\n            ExitApp, 42" in source
+    assert "if (!target)\n    ExitApp, 42" in source
+    assert "WinWaitActive, ahk_id %target%,, 2\nif (ErrorLevel)\n    ExitApp, 42" in source
+    assert "currentPID != targetPID" in source
+    assert source.index('if (!WinActive("ahk_id " . target))') < source.index("Send, z")
+    assert source.count("Send, z") == 1
+    command.assert_called_once_with(["ahk", str(script)], timeout=4)
+
+
+def test_ahk_intentional_untargeted_input_remains_distinct(tmp_path):
+    import asyncio
+
+    from api.routers.input import _send_keys
+
+    with patch("api.routers.input.to_wine_path", side_effect=lambda path: path), patch(
+        "api.routers.input.safe_command", return_value={"ok": True},
+    ):
+        result = asyncio.run(
+            _send_keys("z", None, None, "ahk", str(tmp_path), 2)
+        )
+    assert result["ok"] is True
+    script, = (tmp_path / "scripts").glob("*.ahk")
+    source = script.read_text(encoding="utf-8")
+    assert "WinActivate" not in source and "Send, z" in source
