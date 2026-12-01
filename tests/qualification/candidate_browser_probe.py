@@ -190,6 +190,24 @@ def main():
                             or after["background"] != before["background"]
                         )
                         assert outline or shadow or changed_surface, "keyboard_focus_style_unchanged"
+                        # Visibility and focus-visible do not exclude an overlay or
+                        # clipped scroll container. Probe the actual rendered
+                        # control at five interior points without sending clicks.
+                        assert target.evaluate("""element => {
+                            const r = element.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0 ||
+                                r.left < 0 || r.top < 0 ||
+                                r.right > document.documentElement.clientWidth ||
+                                r.bottom > document.documentElement.clientHeight) {
+                                return false;
+                            }
+                            return [[.5, .5], [.25, .25], [.75, .25],
+                                    [.25, .75], [.75, .75]].every(([x, y]) => {
+                                const hit = document.elementFromPoint(
+                                    r.left + r.width * x, r.top + r.height * y);
+                                return hit === element || (hit && element.contains(hit));
+                            });
+                        }"""), "keyboard_focus_control_occluded"
                         return
                 raise AssertionError("keyboard_focus_unreachable")
 
