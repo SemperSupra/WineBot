@@ -183,6 +183,9 @@ for mode in runtime instrumented; do
         fail "${mode}_browser"
     fi
     grep -Eq "^WINE11_CANDIDATE_BROWSER mode=$mode result=pass$" "$work/browser.log" || fail browser_result_missing
+    # Project only the fixed, mode-bound keyboard success marker; never emit the raw browser log.
+    [[ "$(grep -Ec "^WINE11_CANDIDATE_KEYBOARD mode=$mode result=pass$" "$work/browser.log")" == 1 ]] || fail keyboard_result_missing
+    printf 'WINE11_CANDIDATE_KEYBOARD mode=%s result=pass\n' "$mode"
     printf 'WINE11_CANDIDATE_BROWSER mode=%s result=pass\n' "$mode"
     emit_screenshot "artifacts/candidate-images/$mode-dashboard.png" "$mode-dashboard.png"
     # Exercise abrupt disposable runtime loss with the exact same persistent
