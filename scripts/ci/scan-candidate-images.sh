@@ -29,6 +29,84 @@ for mode in runtime instrumented; do
         --user "$(id -u):$(id -g)" -v "$work:/scan:ro" \
         --entrypoint python3 "$image_id" - /scan/scan.json "$image_id" \
         < scripts/ci/project-candidate-cves.py
+    # Independent installed Python witness from the exact image that was
+    # actually exercised. Do not equate runner wheel resolution with the
+    # Debian runtime or treat an aggregate scanner package count as coverage.
+    docker run --rm -i --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user 1000:1000 \
+        -v "$work/scan.json:/scan.json:ro" \
+        -v "$PWD/requirements/requirements-rel.txt:/pins.txt:ro" \
+        --entrypoint python3 "$image_id" -I - "$mode" "$image_id" <<'PY'
+import importlib.metadata as md
+import json
+import re
+import sys
+from pathlib import Path
+
+mode, image_id = sys.argv[1:]
+def fail(stage):
+    sys.exit(f"WINE11_INSTALLED_PYTHON mode={mode} stage={stage} result=fail")
+
+def canonical(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+try:
+    pins = {}
+    for raw in Path("/pins.txt").read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)", line)
+        if not match or canonical(match[1]) in pins:
+            fail("manifest_contract")
+        pins[canonical(match[1])] = match[2]
+    installed = {}
+    for dist in md.distributions():
+        if (dist.read_text("INSTALLER") or "").strip() != "pip":
+            continue
+        name, version = canonical(dist.metadata["Name"]), dist.version
+        if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"[A-Za-z0-9_.+!-]+", version):
+            fail("installed_record")
+        if name in installed:
+            fail("duplicate_pip_distribution")
+        installed[name] = version
+    if not pins or len(installed) <= len(pins):
+        fail("inventory_empty")
+    for name, version in pins.items():
+        if installed.get(name) != version or md.version(name) != version:
+            fail("direct_pin_mismatch")
+    report = json.loads(Path("/scan.json").read_text())
+    if report["Metadata"]["ImageID"] != image_id:
+        fail("scan_identity")
+    observed = set()
+    for result in report["Results"]:
+        if result.get("Type") not in {"python-pkg", "pip"}:
+            continue
+        for pkg in result.get("Packages") or []:
+            name, version = canonical(pkg["Name"]), pkg["Version"]
+            if not name or not isinstance(version, str) or not version:
+                fail("scanner_record")
+            observed.add((name, version))
+    expected = set(installed.items())
+    matched = len(expected & observed)
+    print(f"WINE11_INSTALLED_PYTHON mode={mode} interpreter={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+          f" direct={len(pins)} pip_installed={len(expected)} matched={matched}")
+    if matched != len(expected):
+        fail("scanner_coverage")
+    print(f"WINE11_INSTALLED_PYTHON mode={mode} stage=qualified result=pass")
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    fail("report_validation")
+PY
+    # Check metadata-level dependency consistency in the actual runtime,
+    # including dependencies provided by the distro. Raw output stays private.
+    if ! docker run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user 1000:1000 \
+        --entrypoint python3 "$image_id" -I -m pip --disable-pip-version-check check \
+        >"$work/pip-check.log" 2>&1; then
+        printf 'WINE11_INSTALLED_PYTHON mode=%s stage=pip_check result=fail\n' "$mode" >&2
+        exit 1
+    fi
+    printf 'WINE11_INSTALLED_PYTHON mode=%s stage=pip_check result=pass\n' "$mode"
     docker run --rm --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
         --tmpfs /tmp:rw,nosuid,nodev,size=64m \
