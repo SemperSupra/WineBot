@@ -107,6 +107,81 @@ PY
         exit 1
     fi
     printf 'WINE11_INSTALLED_PYTHON mode=%s stage=pip_check result=pass\n' "$mode"
+    # Independent visibility of vulnerabilities excluded by --ignore-unfixed.
+    # Reuse the exact saved image and freshly populated DB/cache, but prohibit
+    # network and DB updates on this second pass. Do not change the existing
+    # fixed-vulnerability policy; excluded findings require separate review.
+    all_status=0
+    docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+        -v "$work/image.tar:/image.tar:ro" -v "$work:/out" \
+        -v "$PWD/.cache/candidate-trivy:/cache" \
+        "$scanner" image --cache-dir /cache --quiet --scanners vuln \
+        --skip-db-update --skip-java-db-update --offline-scan \
+        --input /image.tar --list-all-pkgs --format json --output /out/all-status.json \
+        --exit-code 1 --severity CRITICAL,HIGH \
+        >"$work/all-status.log" 2>&1 || all_status=$?
+    docker run --rm -i --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+        -v "$work:/scan:ro" --entrypoint python3 "$image_id" -I - \
+        "$mode" "$image_id" "$scan_status" "$all_status" <<'PY'
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+mode, image_id, fixed_status, all_status = sys.argv[1:]
+
+def fail(stage):
+    sys.exit(f"WINE11_IMAGE_ALL_STATUS mode={mode} stage={stage} result=fail")
+
+def required(record, key):
+    value = record[key]
+    if not isinstance(value, str) or not value:
+        fail("record_contract")
+    return value
+
+def read_report(path, status):
+    report = json.loads(Path(path).read_text())
+    if report["Metadata"]["ImageID"] != image_id:
+        fail("image_identity")
+    results = report["Results"]
+    if not isinstance(results, list) or not results:
+        fail("empty_results")
+    packages, findings = Counter(), Counter()
+    for result in results:
+        scope = tuple(required(result, field) for field in ("Target", "Class", "Type"))
+        for pkg in result.get("Packages") or []:
+            packages[scope + (required(pkg, "Name"), required(pkg, "Version"),
+                              pkg.get("ID", ""))] += 1
+        for vuln in result.get("Vulnerabilities") or []:
+            severity = required(vuln, "Severity")
+            if severity not in {"HIGH", "CRITICAL"}:
+                fail("severity_contract")
+            findings[scope + tuple(required(vuln, field) for field in
+                                    ("VulnerabilityID", "PkgName", "InstalledVersion"))
+                     + (severity, vuln.get("PkgID", ""))] += 1
+    if not packages or status not in {"0", "1"} or (status == "1") != bool(findings):
+        fail("exit_or_inventory_contract")
+    return packages, findings
+
+try:
+    fixed_packages, fixed_findings = read_report("/scan/scan.json", fixed_status)
+    all_packages, all_findings = read_report("/scan/all-status.json", all_status)
+    if fixed_packages != all_packages:
+        fail("inventory_mismatch")
+    if fixed_findings - all_findings:
+        fail("filtered_not_subset")
+    excluded = sum((all_findings - fixed_findings).values())
+    print(f"WINE11_IMAGE_ALL_STATUS mode={mode} packages={sum(all_packages.values())}"
+          f" filtered_high_critical={sum(fixed_findings.values())}"
+          f" all_high_critical={sum(all_findings.values())} excluded={excluded}")
+    print(f"WINE11_IMAGE_ALL_STATUS mode={mode} stage=visibility result=pass"
+          f" disposition={'review_required' if excluded else 'no_excluded_findings'}")
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    fail("report_validation")
+PY
+    rm -f "$work/all-status.json" "$work/all-status.log"
     docker run --rm --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
         --tmpfs /tmp:rw,nosuid,nodev,size=64m \
