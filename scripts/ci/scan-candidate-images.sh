@@ -127,8 +127,9 @@ PY
         "$mode" "$image_id" "$scan_status" "$all_status" <<'PY'
 import json
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
+import subprocess
 
 mode, image_id, fixed_status, all_status = sys.argv[1:]
 
@@ -141,6 +142,31 @@ def required(record, key):
         fail("record_contract")
     return value
 
+# Independent dpkg metadata is read from the exact image executing this
+# verifier, not from scanner-provided source package annotations. No names
+# or advisory IDs leave this temporary, network-disabled process.
+def installed_sources():
+    fmt = r"${db:Status-Status}\t${Package}\t${Version}\t${source:Package}\t${source:Version}\n"
+    try:
+        result = subprocess.run(["dpkg-query", "-W", "-f=" + fmt],
+                                capture_output=True, text=True, check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        fail("dpkg_inventory")
+    sources = defaultdict(set)
+    for line in result.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 5:
+            fail("dpkg_record_contract")
+        status, package, version, source, source_version = fields
+        if status != "installed":
+            continue
+        if not all((package, version, source, source_version)):
+            fail("dpkg_record_contract")
+        sources[(package, version)].add((source, source_version))
+    if not sources:
+        fail("dpkg_inventory_empty")
+    return sources
+
 def read_report(path, status):
     report = json.loads(Path(path).read_text())
     if report["Metadata"]["ImageID"] != image_id:
@@ -148,7 +174,7 @@ def read_report(path, status):
     results = report["Results"]
     if not isinstance(results, list) or not results:
         fail("empty_results")
-    packages, findings, triage = Counter(), Counter(), Counter()
+    packages, findings, triage, attribution = Counter(), Counter(), Counter(), Counter()
     for result in results:
         scope = tuple(required(result, field) for field in ("Target", "Class", "Type"))
         for pkg in result.get("Packages") or []:
@@ -172,16 +198,25 @@ def read_report(path, status):
                                       "will_not_fix", "fix_deferred", "end_of_life", "unknown"}:
                 status_bucket = "other"
             triage[(ecosystem, severity, "listed" if fixed.strip() else "not_listed", status_bucket)] += 1
+            if ecosystem == "os":
+                package = required(vuln, "PkgName").split(":", 1)[0]
+                version = required(vuln, "InstalledVersion")
+                matches = sources.get((package, version), set())
+                if len(matches) != 1:
+                    fail("dpkg_source_attribution")
+                source, source_version = next(iter(matches))
+                attribution[(severity, source, source_version)] += 1
             findings[scope + tuple(required(vuln, field) for field in
                                     ("VulnerabilityID", "PkgName", "InstalledVersion"))
                      + (severity, vuln.get("PkgID", ""))] += 1
     if not packages or status not in {"0", "1"} or (status == "1") != bool(findings):
         fail("exit_or_inventory_contract")
-    return packages, findings, triage
+    return packages, findings, triage, attribution
 
 try:
-    fixed_packages, fixed_findings, fixed_triage = read_report("/scan/scan.json", fixed_status)
-    all_packages, all_findings, all_triage = read_report("/scan/all-status.json", all_status)
+    sources = installed_sources()
+    fixed_packages, fixed_findings, fixed_triage, fixed_attribution = read_report("/scan/scan.json", fixed_status)
+    all_packages, all_findings, all_triage, all_attribution = read_report("/scan/all-status.json", all_status)
     if fixed_packages != all_packages:
         fail("inventory_mismatch")
     if fixed_findings - all_findings:
@@ -192,6 +227,23 @@ try:
     excluded_triage = all_triage - fixed_triage
     if sum(excluded_triage.values()) != excluded:
         fail("triage_count_mismatch")
+    if fixed_attribution - all_attribution:
+        fail("source_attribution_not_subset")
+    excluded_attribution = all_attribution - fixed_attribution
+    for severity in ("CRITICAL", "HIGH"):
+        expected = sum(count for (ecosystem, sev, _, _), count in excluded_triage.items()
+                       if ecosystem == "os" and sev == severity)
+        by_source = Counter()
+        for (sev, source, _version), count in excluded_attribution.items():
+            if sev == severity:
+                by_source[source] += count
+        if sum(by_source.values()) != expected:
+            fail("source_attribution_count")
+        counts = sorted(by_source.values(), reverse=True)
+        print(f"WINE11_OS_SOURCE_ATTRIBUTION mode={mode} severity={severity}"
+              f" findings={expected} source_families={len(counts)}"
+              f" largest_family={sum(counts[:1])} largest_five={sum(counts[:5])}")
+    print(f"WINE11_OS_SOURCE_ATTRIBUTION mode={mode} stage=qualified result=pass")
     for (ecosystem, severity, fix, status_bucket), count in sorted(excluded_triage.items()):
         print(f"WINE11_IMAGE_EXCLUDED_TRIAGE mode={mode} ecosystem={ecosystem}"
               f" severity={severity} fixed_version={fix} status={status_bucket} count={count}")
