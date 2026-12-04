@@ -148,7 +148,7 @@ def read_report(path, status):
     results = report["Results"]
     if not isinstance(results, list) or not results:
         fail("empty_results")
-    packages, findings = Counter(), Counter()
+    packages, findings, triage = Counter(), Counter(), Counter()
     for result in results:
         scope = tuple(required(result, field) for field in ("Target", "Class", "Type"))
         for pkg in result.get("Packages") or []:
@@ -158,21 +158,44 @@ def read_report(path, status):
             severity = required(vuln, "Severity")
             if severity not in {"HIGH", "CRITICAL"}:
                 fail("severity_contract")
+            # Keep raw package names and advisory identifiers out of public logs.
+            # Classification is descriptive only; unknowns remain review-required.
+            ecosystem = ("os" if scope[1] == "os-pkgs" else
+                         "python" if scope[2] in {"python-pkg", "pip"} else
+                         "other")
+            fixed = vuln.get("FixedVersion") or ""
+            status_value = vuln.get("Status") or "unknown"
+            if not isinstance(fixed, str) or not isinstance(status_value, str):
+                fail("triage_record_contract")
+            status_bucket = status_value.lower()
+            if status_bucket not in {"affected", "fixed", "not_affected", "under_investigation",
+                                      "will_not_fix", "fix_deferred", "end_of_life", "unknown"}:
+                status_bucket = "other"
+            triage[(ecosystem, severity, "listed" if fixed.strip() else "not_listed", status_bucket)] += 1
             findings[scope + tuple(required(vuln, field) for field in
                                     ("VulnerabilityID", "PkgName", "InstalledVersion"))
                      + (severity, vuln.get("PkgID", ""))] += 1
     if not packages or status not in {"0", "1"} or (status == "1") != bool(findings):
         fail("exit_or_inventory_contract")
-    return packages, findings
+    return packages, findings, triage
 
 try:
-    fixed_packages, fixed_findings = read_report("/scan/scan.json", fixed_status)
-    all_packages, all_findings = read_report("/scan/all-status.json", all_status)
+    fixed_packages, fixed_findings, fixed_triage = read_report("/scan/scan.json", fixed_status)
+    all_packages, all_findings, all_triage = read_report("/scan/all-status.json", all_status)
     if fixed_packages != all_packages:
         fail("inventory_mismatch")
     if fixed_findings - all_findings:
         fail("filtered_not_subset")
     excluded = sum((all_findings - fixed_findings).values())
+    if fixed_triage - all_triage:
+        fail("triage_not_subset")
+    excluded_triage = all_triage - fixed_triage
+    if sum(excluded_triage.values()) != excluded:
+        fail("triage_count_mismatch")
+    for (ecosystem, severity, fix, status_bucket), count in sorted(excluded_triage.items()):
+        print(f"WINE11_IMAGE_EXCLUDED_TRIAGE mode={mode} ecosystem={ecosystem}"
+              f" severity={severity} fixed_version={fix} status={status_bucket} count={count}")
+    print(f"WINE11_IMAGE_EXCLUDED_TRIAGE mode={mode} stage=qualified count={excluded} result=pass")
     print(f"WINE11_IMAGE_ALL_STATUS mode={mode} packages={sum(all_packages.values())}"
           f" filtered_high_critical={sum(fixed_findings.values())}"
           f" all_high_critical={sum(all_findings.values())} excluded={excluded}")
