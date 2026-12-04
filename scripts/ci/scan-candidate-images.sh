@@ -338,6 +338,152 @@ try:
 except (OSError, ValueError, KeyError, TypeError, AttributeError):
     fail("report_validation")
 PY
+    # R103: one-factor actual offline removal experiment on a disposable
+    # derivative of the exact tested instrumented object. Do not retag either
+    # candidate, alter its receipt, or publish the experimental image.
+    if [ "$mode" = instrumented ] && [ "$scan_status" = 0 ]; then
+        (
+            set -euo pipefail
+            tag="winebot:rdte-ffmpeg-omission-$GITHUB_RUN_ID"
+            context="$(mktemp -d)"
+            cleanup_variant() {
+                docker image rm "$tag" >/dev/null 2>&1 || true
+                rm -rf "$context"
+                rm -f "$work/variant.tar" "$work/variant.json" "$work/variant.log" \
+                    "$work/baseline-dpkg.tsv" "$work/variant-dpkg.tsv"
+            }
+            trap cleanup_variant EXIT
+            fail_variant() {
+                printf 'WINE11_REMOVAL_ACTUAL stage=%s result=fail\n' "$1" >&2
+                exit 1
+            }
+            [ "$(docker image inspect --format '{{.Id}}' winebot:candidate-instrumented)" = "$image_id" ] || fail_variant base_identity
+            if docker image inspect "$tag" >/dev/null 2>&1; then
+                fail_variant unexpected_existing_tag
+            fi
+            cat >"$context/Dockerfile" <<'DOCKERFILE'
+FROM winebot:candidate-instrumented
+USER root
+RUN apt-get -y --no-download --autoremove remove ffmpeg
+LABEL io.winebot.release_channel="rdte-only"
+ENV WINEBOT_RELEASE_CHANNEL=rdte-only
+USER 1000:1000
+DOCKERFILE
+            if ! docker build --pull=false --network none -t "$tag" "$context" >"$work/variant.log" 2>&1; then
+                fail_variant offline_build
+            fi
+            variant_id="$(docker image inspect --format '{{.Id}}' "$tag")"
+            [ "$variant_id" != "$image_id" ] || fail_variant derivative_identity
+            [ "$(docker image inspect --format '{{.Id}}' winebot:candidate-instrumented)" = "$image_id" ] || fail_variant base_changed
+            [ "$(docker image inspect --format '{{index .Config.Labels "io.winebot.release_channel"}}' "$variant_id")" = rdte-only ] || fail_variant quarantine_label
+            for which in baseline variant; do
+                selected="$image_id"
+                if [ "$which" = variant ]; then selected="$variant_id"; fi
+                docker run --rm --network none --read-only --cap-drop ALL \
+                    --security-opt no-new-privileges --user 1000:1000 \
+                    --entrypoint dpkg-query "$selected" -W \
+                    '-f=${db:Status-Status}\t${Package}\t${Version}\t${Architecture}\n' \
+                    >"$work/$which-dpkg.tsv" || fail_variant inventory
+            done
+            # Explicitly limited capability witness: no recording is claimed.
+            # Neither debugger invocation nor service-level replay is implied.
+            if ! docker run --rm --network none --read-only --cap-drop ALL \
+                --security-opt no-new-privileges --user 1000:1000 \
+                --entrypoint bash "$variant_id" -ec \
+                'if command -v ffmpeg; then exit 1; fi; wine --version; gdb --version; strace -V; python3 -I -m pip --disable-pip-version-check check; python3 -I -c "import fastapi"' \
+                >"$work/variant.log" 2>&1; then
+                fail_variant retained_tool_smoke
+            fi
+            printf 'WINE11_REMOVAL_ACTUAL stage=retained_tool_smoke result=pass recording=not_qualified\n'
+            docker image save "$variant_id" --output "$work/variant.tar" || fail_variant archive
+            variant_status=0
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+                --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+                -v "$work/variant.tar:/image.tar:ro" -v "$work:/out" \
+                -v "$PWD/.cache/candidate-trivy:/cache" \
+                "$scanner" image --cache-dir /cache --quiet --scanners vuln \
+                --skip-db-update --skip-java-db-update --offline-scan \
+                --input /image.tar --list-all-pkgs --format json --output /out/variant.json \
+                --exit-code 1 --severity CRITICAL,HIGH \
+                >"$work/variant.log" 2>&1 || variant_status=$?
+            docker run --rm -i --network none --read-only --cap-drop ALL \
+                --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+                -v "$work:/scan:ro" --entrypoint python3 "$image_id" -I - \
+                "$image_id" "$variant_id" "$all_status" "$variant_status" <<'PY'
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+
+base_id, variant_id, base_status, variant_status = sys.argv[1:]
+def fail(stage):
+    sys.exit(f"WINE11_REMOVAL_ACTUAL stage={stage} result=fail")
+
+def installed(which):
+    records = set()
+    for line in Path(f"/scan/{which}-dpkg.tsv").read_text().splitlines():
+        status, name, version, arch = line.split("\t")
+        if status != "installed":
+            continue
+        key = (name, version, arch)
+        if not all(key) or key in records:
+            fail("inventory_contract")
+        records.add(key)
+    if not records:
+        fail("inventory_empty")
+    return records
+
+def findings(filename, identity, status):
+    report = json.loads(Path(filename).read_text())
+    if report["Metadata"]["ImageID"] != identity:
+        fail("scan_identity")
+    results = report["Results"]
+    if not results or not any(r.get("Packages") for r in results):
+        fail("scan_inventory")
+    counts = Counter()
+    for result in results:
+        for record in result.get("Vulnerabilities") or []:
+            key = (result["Class"], result["Type"], record["VulnerabilityID"],
+                   record["PkgName"], record["InstalledVersion"], record["Severity"])
+            if not all(isinstance(v, str) and v for v in key) or key[-1] not in {"HIGH", "CRITICAL"}:
+                fail("finding_contract")
+            counts[key] += 1
+    if status not in {"0", "1"} or (status == "1") != bool(counts):
+        fail("scan_status")
+    return counts
+
+try:
+    before, after = installed("baseline"), installed("variant")
+    removed = before - after
+    protected = {"wine", "wine64", "wine32", "python3", "openbox", "x11vnc",
+                 "novnc", "websockify", "tint2", "xvfb", "bash", "coreutils",
+                 "libc6", "dpkg", "apt", "gdb", "strace"}
+    names = {p[0] for p in after}
+    if after - before or "ffmpeg" in names or not any(p[0] == "ffmpeg" for p in removed):
+        fail("package_delta")
+    if {p[0] for p in removed} & protected or not {"gdb", "strace"} <= names:
+        fail("protected_roots")
+    old = findings("/scan/all-status.json", base_id, base_status)
+    new = findings("/scan/variant.json", variant_id, variant_status)
+    if new - old:
+        fail("new_finding_records")
+    removed_counts = Counter()
+    for key, count in (old - new).items():
+        removed_counts[key[-1]] += count
+        package = key[3].split(":", 1)[0]
+        if key[0] != "os-pkgs" or not any(p[:2] == (package, key[4]) for p in removed) or any(p[:2] == (package, key[4]) for p in after):
+            fail("unexplained_finding_delta")
+    if not removed_counts["HIGH"]:
+        fail("no_measured_benefit")
+    print(f"WINE11_REMOVAL_ACTUAL factor=ffmpeg autoremove=1 removed_instances={len(removed)}"
+          f" removed_high={removed_counts['HIGH']} removed_critical={removed_counts['CRITICAL']}"
+          f" remaining_findings={sum(new.values())} new_findings=0")
+    print("WINE11_REMOVAL_ACTUAL stage=qualified result=pass disposition=rdte_only")
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    fail("report_contract")
+PY
+        )
+    fi
     rm -f "$work/all-status.json" "$work/all-status.log"
     docker run --rm --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
