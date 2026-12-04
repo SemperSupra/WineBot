@@ -167,6 +167,86 @@ def installed_sources():
         fail("dpkg_inventory_empty")
     return sources
 
+# Bounded removal DOE: simulate on the exact immutable instrumented image.
+# No package changes, no network, no raw apt output, no promotion. Count
+# scanner records only when every installed architecture of name/version
+# would be removed. This is a conservative screening estimate, not a rescan.
+def removal_screen(excluded_findings):
+    import re
+    def run(args):
+        try:
+            return subprocess.run(args, capture_output=True, text=True,
+                                  check=True, timeout=60,
+                                  env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}).stdout
+        except (OSError, subprocess.SubprocessError):
+            fail("removal_screen_command")
+    native = run(["dpkg", "--print-architecture"]).strip()
+    fmt = r"${db:Status-Status}\t${Package}\t${Version}\t${Architecture}\n"
+    inventory = defaultdict(set)
+    for line in run(["dpkg-query", "-W", "-f=" + fmt]).splitlines():
+        fields = line.split("\t")
+        if len(fields) != 4:
+            fail("removal_inventory_contract")
+        status, name, version, arch = fields
+        if status == "installed":
+            if not all((name, version, arch)):
+                fail("removal_inventory_contract")
+            inventory[(name, version)].add(arch)
+    if not inventory or not native:
+        fail("removal_inventory_empty")
+    factors = {
+        "ffmpeg": ["ffmpeg"],
+        "gdb": ["gdb"],
+        "strace": ["strace"],
+        "all_diagnostics": ["ffmpeg", "gdb", "strace"],
+    }
+    protected = {"winehq-stable", "wine-stable", "wine-stable-amd64",
+                 "wine-stable-i386", "python3", "python3-pip", "openbox",
+                 "x11vnc", "novnc", "websockify", "tint2", "xvfb", "bash",
+                 "coreutils", "libc6", "dpkg", "apt"}
+    for label, roots in factors.items():
+        for auto in (False, True):
+            args = ["apt-get", "--simulate", "-o", "Debug::NoLocking=true"]
+            if auto:
+                args.append("--autoremove")
+            output = run(args + ["remove", "--", *roots])
+            removed = defaultdict(set)
+            for line in output.splitlines():
+                if line.startswith(("Inst ", "Conf ", "Purg ")):
+                    fail("removal_screen_nonremoval")
+                if not line.startswith("Remv "):
+                    continue
+                match = re.match(r"^Remv (\S+) \[([^\]]+)\]", line)
+                if not match:
+                    fail("removal_screen_record")
+                name, sep, arch = match[1].partition(":")
+                key = (name, match[2])
+                arches = inventory.get(key, set())
+                if not sep:
+                    # apt may omit the native/all architecture.
+                    choices = arches & {native, "all"}
+                    if len(choices) != 1:
+                        fail("removal_screen_architecture")
+                    arch = next(iter(choices))
+                if arch not in arches or arch in removed[key]:
+                    fail("removal_screen_identity")
+                removed[key].add(arch)
+            if not all(any(name == root for name, _ in removed) for root in roots):
+                fail("removal_screen_missing_root")
+            fully_removed = {key for key, arches in removed.items() if arches == inventory[key]}
+            projected = Counter()
+            for key, count in excluded_findings.items():
+                if key[1] == "os-pkgs" and (key[4].split(":", 1)[0], key[5]) in fully_removed:
+                    projected[key[6]] += count
+            protected_count = len({name for name, _ in removed} & protected)
+            print(f"WINE11_REMOVAL_SCREEN mode={mode} factor={label} autoremove={int(auto)}"
+                  f" removed_instances={sum(map(len, removed.values()))}"
+                  f" fully_removed_name_versions={len(fully_removed)}"
+                  f" protected_root_names={protected_count}"
+                  f" projected_high={projected['HIGH']} projected_critical={projected['CRITICAL']}")
+    print(f"WINE11_REMOVAL_SCREEN mode={mode} stage=qualified cases=8 result=pass"
+          " disposition=simulation_only")
+
 def read_report(path, status):
     report = json.loads(Path(path).read_text())
     if report["Metadata"]["ImageID"] != image_id:
@@ -222,6 +302,8 @@ try:
     if fixed_findings - all_findings:
         fail("filtered_not_subset")
     excluded = sum((all_findings - fixed_findings).values())
+    if mode == "instrumented":
+        removal_screen(all_findings - fixed_findings)
     if fixed_triage - all_triage:
         fail("triage_not_subset")
     excluded_triage = all_triage - fixed_triage
