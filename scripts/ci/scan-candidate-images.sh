@@ -548,6 +548,52 @@ PY
                         >"$scratch/$recorder-$color.rgb" 2>"$scratch/private.log" || fail_recorder decode
                 done
                 done
+                # R107: recorder receives only a bounded byte stream, never
+                # the display socket, Xauthority, host directory or output mount.
+                # This is a trusted producer experiment, not a production broker.
+                stream_sandbox=(--network none --read-only --cap-drop ALL --security-opt no-new-privileges
+                    --user "$(id -u):$(id -g)" --pids-limit 64 --memory 256m --cpus 1
+                    --tmpfs /tmp:rw,nosuid,nodev,size=32m -e HOME=/tmp -e DISPLAY=:97
+                    -e XAUTHORITY=/nonexistent)
+                if timeout 15 docker run --rm "${stream_sandbox[@]}" --entrypoint ffmpeg "$recorder_id" \
+                    -nostdin -loglevel error -f x11grab -video_size 320x240 -i :97.0 -frames:v 1 -f null - \
+                    >"$scratch/private.log" 2>&1; then
+                    fail_recorder stream_direct_display
+                else
+                    status=$?
+                    [ "$status" = 1 ] || fail_recorder stream_negative_infrastructure
+                fi
+                for color in red blue; do
+                    timeout 10 docker exec "$server" xsetroot -solid "$color" \
+                        >"$scratch/private.log" 2>&1 || fail_recorder stream_synthetic_frame
+                    # Capture on the trusted display side. ImageMagick is an
+                    # existing runtime dependency; no new package installation.
+                    timeout 15 docker exec "$server" import -window root -depth 8 rgb:- \
+                        >"$scratch/producer.rgb" 2>"$scratch/private.log" || fail_recorder stream_producer
+                    python3 - "$scratch/producer.rgb" "$color" >"$scratch/input.rgb" <<'PY'
+from pathlib import Path
+import sys
+frame = Path(sys.argv[1]).read_bytes()
+primary = {"red": 0, "blue": 2}[sys.argv[2]]
+if len(frame) != 320 * 240 * 3:
+    sys.exit("WINE11_RECORDER_STREAM stage=producer_size result=fail")
+means = [sum(frame[i::3]) / (320 * 240) for i in range(3)]
+if means[primary] < 220 or any(means[i] > 30 for i in range(3) if i != primary):
+    sys.exit("WINE11_RECORDER_STREAM stage=producer_pixels result=fail")
+sys.stdout.buffer.write(frame * 5)
+PY
+                    timeout 30 docker run --rm -i "${stream_sandbox[@]}" --entrypoint ffmpeg "$recorder_id" \
+                        -nostdin -loglevel error -f rawvideo -pixel_format rgb24 -video_size 320x240 \
+                        -framerate 5 -i pipe:0 -frames:v 5 -threads 1 -c:v ffv1 -f matroska pipe:1 \
+                        <"$scratch/input.rgb" >"$scratch/output/stream-$color.mkv" 2>"$scratch/private.log" \
+                        || fail_recorder stream_encode
+                    timeout 20 docker run --rm "${sandbox[@]}" \
+                        -v "$scratch/output:/out:ro" --entrypoint ffmpeg "$image_id" \
+                        -nostdin -loglevel error -i "/out/stream-$color.mkv" -f rawvideo -pix_fmt rgb24 - \
+                        >"$scratch/stream-$color.rgb" 2>"$scratch/private.log" || fail_recorder stream_decode
+                    cmp -s "$scratch/input.rgb" "$scratch/stream-$color.rgb" || fail_recorder stream_exact_pixels
+                done
+                printf 'WINE11_RECORDER_STREAM stage=qualified clips=2 frames=10 direct_display=denied exact_pixels=pass disposition=transport_only\n'
                 python3 - "$scratch" <<'PY'
 from pathlib import Path
 import sys
