@@ -346,11 +346,15 @@ PY
             set -euo pipefail
             tag="winebot:rdte-ffmpeg-clean-$GITHUB_RUN_ID"
             context="$(mktemp -d)"
+            recorder_tag="winebot:rdte-recorder-minimal-$GITHUB_RUN_ID"
+            own_recorder=0
             cleanup_variant() {
+                if [ "$own_recorder" = 1 ]; then docker image rm "$recorder_tag" >/dev/null 2>&1 || true; fi
                 docker image rm "$tag" >/dev/null 2>&1 || true
                 rm -rf "$context"
                 rm -f "$work/variant.tar" "$work/variant.json" "$work/variant.log" \
-                    "$work/baseline-dpkg.tsv" "$work/variant-dpkg.tsv"
+                    "$work/baseline-dpkg.tsv" "$work/variant-dpkg.tsv" \
+                    "$work/recorder.tar" "$work/recorder.json" "$work/recorder-dpkg.tsv"
             }
             trap cleanup_variant EXIT
             fail_variant() {
@@ -438,6 +442,40 @@ PY
                 fail_variant required_tool_contract
             fi
             printf 'WINE11_RECORDER_ISOLATION stage=required_tool_contract result=pass disposition=service_replay_blocked\n'
+            # R106: compare a standalone recorder with the full comparator,
+            # using the already pinned Debian tool-builder base and an empty
+            # build context. No WineBot source, Wine prefix or host display.
+            if docker image inspect "$recorder_tag" >/dev/null 2>&1; then fail_variant recorder_tag_occupied; fi
+            mkdir "$context/recorder"
+            recorder_base="$(sed -n 's/^ARG TOOL_BUILDER_BASE_IMAGE=//p' "$context/original")"
+            [[ "$recorder_base" =~ ^debian@sha256:[0-9a-f]{64}$ ]] || fail_variant recorder_base_contract
+            cat >"$context/recorder/Dockerfile" <<EOF
+FROM $recorder_base
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && apt-get clean && rm -rf /var/lib/apt/lists/*
+LABEL io.winebot.release_channel="rdte-only"
+LABEL org.opencontainers.image.revision="$source_sha"
+USER 1000:1000
+ENTRYPOINT ["ffmpeg"]
+EOF
+            if ! docker build --pull=false --tag "$recorder_tag" "$context/recorder" >"$work/variant.log" 2>&1; then
+                fail_variant recorder_build
+            fi
+            own_recorder=1
+            recorder_id="$(docker image inspect --format '{{.Id}}' "$recorder_tag")"
+            [ "$recorder_id" != "$image_id" ] && [ "$recorder_id" != "$variant_id" ] || fail_variant recorder_identity
+            [ "$(docker image inspect --format '{{index .Config.Labels "io.winebot.release_channel"}}' "$recorder_id")" = rdte-only ] || fail_variant recorder_label
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+                --user 1000:1000 --entrypoint dpkg-query "$recorder_id" -W \
+                '-f=${db:Status-Status}\t${Package}\t${Version}\t${Architecture}\n' >"$work/recorder-dpkg.tsv" || fail_variant recorder_inventory
+            python3 - "$work/recorder-dpkg.tsv" <<'PY'
+from pathlib import Path
+import sys
+rows = [line.split("\t") for line in Path(sys.argv[1]).read_text().splitlines()]
+names = {row[1] for row in rows if row[0] == "installed"}
+if "ffmpeg" not in names or names & {"wine", "wine64", "wine32", "gdb", "strace", "xvfb", "x11vnc"}:
+    sys.exit("WINE11_RECORDER_MINIMAL stage=package_roots result=fail")
+print("WINE11_RECORDER_MINIMAL stage=package_roots result=pass")
+PY
             (
                 set -euo pipefail
                 server="winebot-rdte-x11-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -491,36 +529,41 @@ PY
                     [ "$status" = 1 ] || fail_recorder negative_infrastructure
                 fi
                 printf 'WINE11_RECORDER_ISOLATION stage=no_cookie_denied result=pass\n'
+                for recorder in full minimal; do
+                    selected_recorder="$image_id"
+                    if [ "$recorder" = minimal ]; then selected_recorder="$recorder_id"; fi
                 for color in red blue; do
                     timeout 10 docker exec "$server" xsetroot -solid "$color" \
                         >"$scratch/private.log" 2>&1 || fail_recorder synthetic_frame
                     timeout 30 docker run --rm "${sandbox[@]}" "${shared[@]}" \
-                        -v "$scratch/output:/out" --entrypoint ffmpeg "$image_id" \
+                        -v "$scratch/output:/out" --entrypoint ffmpeg "$selected_recorder" \
                         -nostdin -loglevel error -f x11grab -draw_mouse 0 \
                         -video_size 320x240 -framerate 5 -i :97.0 -frames:v 5 \
-                        -threads 1 -c:v ffv1 -y "/out/$color.mkv" \
+                        -threads 1 -c:v ffv1 -y "/out/$recorder-$color.mkv" \
                         >"$scratch/private.log" 2>&1 || fail_recorder capture
                     timeout 20 docker run --rm "${sandbox[@]}" \
                         -v "$scratch/output:/out:ro" --entrypoint ffmpeg "$image_id" \
-                        -nostdin -loglevel error -i "/out/$color.mkv" \
+                        -nostdin -loglevel error -i "/out/$recorder-$color.mkv" \
                         -f rawvideo -pix_fmt rgb24 - \
-                        >"$scratch/$color.rgb" 2>"$scratch/private.log" || fail_recorder decode
+                        >"$scratch/$recorder-$color.rgb" 2>"$scratch/private.log" || fail_recorder decode
+                done
                 done
                 python3 - "$scratch" <<'PY'
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
 frame_size = 320 * 240 * 3
-for color, primary in (("red", 0), ("blue", 2)):
-    raw = (root / f"{color}.rgb").read_bytes()
-    if len(raw) != 5 * frame_size:
-        sys.exit("WINE11_RECORDER_ISOLATION stage=frame_count result=fail")
-    for start in range(0, len(raw), frame_size):
-        frame = raw[start:start + frame_size]
-        means = [sum(frame[channel::3]) / (320 * 240) for channel in range(3)]
-        if means[primary] < 220 or any(means[i] > 30 for i in range(3) if i != primary):
-            sys.exit("WINE11_RECORDER_ISOLATION stage=pixel_oracle result=fail")
-print("WINE11_RECORDER_ISOLATION stage=qualified clips=2 frames=10 result=pass disposition=transport_only")
+for recorder in ("full", "minimal"):
+    for color, primary in (("red", 0), ("blue", 2)):
+        raw = (root / f"{recorder}-{color}.rgb").read_bytes()
+        if len(raw) != 5 * frame_size:
+            sys.exit("WINE11_RECORDER_ISOLATION stage=frame_count result=fail")
+        for start in range(0, len(raw), frame_size):
+            frame = raw[start:start + frame_size]
+            means = [sum(frame[channel::3]) / (320 * 240) for channel in range(3)]
+            if means[primary] < 220 or any(means[i] > 30 for i in range(3) if i != primary):
+                sys.exit("WINE11_RECORDER_ISOLATION stage=pixel_oracle result=fail")
+    print(f"WINE11_RECORDER_ISOLATION recorder={recorder} stage=qualified clips=2 frames=10 result=pass disposition=transport_only")
 PY
             )
             docker image save "$variant_id" --output "$work/variant.tar" || fail_variant archive
@@ -534,16 +577,27 @@ PY
                 --input /image.tar --list-all-pkgs --format json --output /out/variant.json \
                 --exit-code 1 --severity CRITICAL,HIGH \
                 >"$work/variant.log" 2>&1 || variant_status=$?
+            docker image save "$recorder_id" --output "$work/recorder.tar" || fail_variant recorder_archive
+            recorder_status=0
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+                --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+                -v "$work/recorder.tar:/image.tar:ro" -v "$work:/out" \
+                -v "$PWD/.cache/candidate-trivy:/cache" \
+                "$scanner" image --cache-dir /cache --quiet --scanners vuln \
+                --skip-db-update --skip-java-db-update --offline-scan \
+                --input /image.tar --list-all-pkgs --format json --output /out/recorder.json \
+                --exit-code 1 --severity CRITICAL,HIGH \
+                >"$work/variant.log" 2>&1 || recorder_status=$?
             docker run --rm -i --network none --read-only --cap-drop ALL \
                 --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
                 -v "$work:/scan:ro" --entrypoint python3 "$image_id" -I - \
-                "$image_id" "$variant_id" "$all_status" "$variant_status" <<'PY'
+                "$image_id" "$variant_id" "$all_status" "$variant_status" "$recorder_id" "$recorder_status" <<'PY'
 from collections import Counter
 import json
 from pathlib import Path
 import sys
 
-base_id, variant_id, base_status, variant_status = sys.argv[1:]
+base_id, variant_id, base_status, variant_status, recorder_id, recorder_status = sys.argv[1:]
 def fail(stage):
     sys.exit(f"WINE11_REMOVAL_CLEAN stage={stage} result=fail")
 
@@ -607,6 +661,21 @@ try:
           f" removed_high={removed_counts['HIGH']} removed_critical={removed_counts['CRITICAL']}"
           f" remaining_findings={sum(new.values())} new_findings=0")
     print("WINE11_REMOVAL_CLEAN stage=qualified result=pass disposition=rdte_only")
+    recorder = findings("/scan/recorder.json", recorder_id, recorder_status)
+    recorder_packages = installed("recorder")
+    for record in recorder:
+        if record[0] != "os-pkgs" or not any(p[:2] == (record[3].split(":", 1)[0], record[4]) for p in recorder_packages):
+            fail("recorder_finding_inventory")
+    # Count both per-image exposure instances and distinct finding keys.
+    # Do not equate either measure with exploitability or security clearance.
+    pair = new + recorder
+    print(f"WINE11_RECORDER_MINIMAL packages={len(recorder_packages)} baseline_findings={sum(old.values())}"
+          f" recorder_findings={sum(recorder.values())} split_findings={sum(pair.values())}"
+          f" split_distinct_keys={len(pair)} baseline_distinct_keys={len(old)}"
+          f" split_new_keys={len(pair.keys() - old.keys())}"
+          f" split_critical={sum(v for k, v in pair.items() if k[-1] == 'CRITICAL')}"
+          " disposition=review_required")
+    print("WINE11_RECORDER_MINIMAL stage=measured result=pass disposition=rdte_only")
 except (OSError, ValueError, KeyError, TypeError, AttributeError):
     fail("report_contract")
 PY
