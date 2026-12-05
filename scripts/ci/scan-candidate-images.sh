@@ -470,7 +470,7 @@ PY
                 shared=(-v "$scratch/socket:/tmp/.X11-unix" -v "$scratch/auth:/auth:ro")
                 docker run -d --name "$server" "${sandbox[@]}" "${shared[@]}" \
                     --entrypoint Xvfb "$variant_id" :97 -screen 0 320x240x24 \
-                    -nolisten tcp -auth /auth/Xauthority >"$scratch/private.log" 2>&1 || fail_recorder server_start
+                    -noreset -nolisten tcp -auth /auth/Xauthority >"$scratch/private.log" 2>&1 || fail_recorder server_start
                 own_server=1
                 [ "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.Config.Image}}' "$server")" = "none true $variant_id" ] || fail_recorder server_identity
                 [ -z "$(docker port "$server")" ] || fail_recorder port_exposure
@@ -482,8 +482,8 @@ PY
                 [ "$ready" = 1 ] || fail_recorder display_unready
                 # A client with no cookie must fail while an authenticated
                 # client can subsequently capture pixels over only the socket.
-                if timeout 15 docker run --rm "${sandbox[@]}" "${shared[@]}" \
-                    -e XAUTHORITY=/auth/empty --entrypoint xdpyinfo "$image_id" \
+                if timeout 15 docker run --rm "${sandbox[@]}" -v "$scratch/socket:/tmp/.X11-unix" \
+                    -v "$scratch/auth/empty:/auth/empty:ro" -e XAUTHORITY=/auth/empty --entrypoint xdpyinfo "$image_id" \
                     >"$scratch/private.log" 2>&1; then
                     fail_recorder unauthorized_display
                 else
