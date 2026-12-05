@@ -338,13 +338,13 @@ try:
 except (OSError, ValueError, KeyError, TypeError, AttributeError):
     fail("report_validation")
 PY
-    # R103: one-factor actual offline removal experiment on a disposable
-    # derivative of the exact tested instrumented object. Do not retag either
-    # candidate, alter its receipt, or publish the experimental image.
+    # R104: clean-layer experiment, not an installed-package deletion layer.
+    # Preserve the full instrumented baseline and use the exact same source
+    # recipe with one explicit factor: never install FFmpeg in this variant.
     if [ "$mode" = instrumented ] && [ "$scan_status" = 0 ]; then
         (
             set -euo pipefail
-            tag="winebot:rdte-ffmpeg-omission-$GITHUB_RUN_ID"
+            tag="winebot:rdte-ffmpeg-clean-$GITHUB_RUN_ID"
             context="$(mktemp -d)"
             cleanup_variant() {
                 docker image rm "$tag" >/dev/null 2>&1 || true
@@ -354,28 +354,59 @@ PY
             }
             trap cleanup_variant EXIT
             fail_variant() {
-                printf 'WINE11_REMOVAL_ACTUAL stage=%s result=fail\n' "$1" >&2
+                printf 'WINE11_REMOVAL_CLEAN stage=%s result=fail\n' "$1" >&2
                 exit 1
             }
             [ "$(docker image inspect --format '{{.Id}}' winebot:candidate-instrumented)" = "$image_id" ] || fail_variant base_identity
             if docker image inspect "$tag" >/dev/null 2>&1; then
                 fail_variant unexpected_existing_tag
             fi
-            cat >"$context/Dockerfile" <<'DOCKERFILE'
-FROM winebot:candidate-instrumented
-USER root
-RUN apt-get -y --no-download --autoremove remove ffmpeg
-LABEL io.winebot.release_channel="rdte-only"
-ENV WINEBOT_RELEASE_CHANNEL=rdte-only
-USER 1000:1000
-DOCKERFILE
-            if ! docker build --pull=false --network none -t "$tag" "$context" >"$work/variant.log" 2>&1; then
-                fail_variant offline_build
+            source_sha="$(git rev-parse HEAD)"
+            [ "$source_sha" = "$CANDIDATE_SOURCE_SHA" ] || fail_variant source_identity
+            build_date="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.created"}}' "$image_id")"
+            [ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image_id")" = "$source_sha" ] || fail_variant source_label
+            git show "$source_sha:docker/Dockerfile" >"$context/original"
+            cmp -s "$context/original" docker/Dockerfile || fail_variant recipe_identity
+            # One exact substitution in the final diagnostic stage only.
+            python3 - "$context/original" "$context/Dockerfile" <<'PY'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+needle = "RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg gdb strace"
+stage = "FROM candidate-common AS intent-instrumented"
+if source.count(needle) != 1 or source.count(stage) != 1 or needle not in source.split(stage)[1]:
+    sys.exit("WINE11_REMOVAL_CLEAN stage=recipe_contract result=fail")
+Path(sys.argv[2]).write_text(source.replace(needle, needle.replace("ffmpeg ", "")) +
+    '\nLABEL io.winebot.release_channel="rdte-only"\nENV WINEBOT_RELEASE_CHANNEL=rdte-only\n')
+PY
+            if ! docker build --pull=false --file "$context/Dockerfile" --target intent-instrumented \
+                --build-arg BASE_IMAGE=winebot-base:candidate \
+                --build-arg "VCS_REF=$source_sha" --build-arg "BUILD_DATE=$build_date" \
+                --build-arg SOURCE_REPO=https://github.com/SemperSupra/WineBot \
+                --tag "$tag" . >"$work/variant.log" 2>&1; then
+                fail_variant clean_build
             fi
             variant_id="$(docker image inspect --format '{{.Id}}' "$tag")"
             [ "$variant_id" != "$image_id" ] || fail_variant derivative_identity
             [ "$(docker image inspect --format '{{.Id}}' winebot:candidate-instrumented)" = "$image_id" ] || fail_variant base_changed
             [ "$(docker image inspect --format '{{index .Config.Labels "io.winebot.release_channel"}}' "$variant_id")" = rdte-only ] || fail_variant quarantine_label
+            # Require the exact common runtime layer chain; the full diagnostic
+            # install layer must not be inherited. This is a layer-ancestry
+            # witness, not a byte-level archive audit of every base layer.
+            docker image inspect --format '{{json .RootFS.Layers}}' winebot:candidate-runtime >"$context/runtime.json"
+            docker image inspect --format '{{json .RootFS.Layers}}' "$image_id" >"$context/full.json"
+            docker image inspect --format '{{json .RootFS.Layers}}' "$variant_id" >"$context/clean.json"
+            python3 - "$context" <<'PY'
+import json
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+runtime, full, clean = [json.loads((root / (name + ".json")).read_text()) for name in ("runtime", "full", "clean")]
+n = len(runtime)
+if not n or len(full) <= n or len(clean) <= n or full[:n] != runtime or clean[:n] != runtime or full[n] in clean:
+    sys.exit("WINE11_REMOVAL_CLEAN stage=layer_ancestry result=fail")
+print("WINE11_REMOVAL_CLEAN stage=layer_ancestry result=pass")
+PY
             for which in baseline variant; do
                 selected="$image_id"
                 if [ "$which" = variant ]; then selected="$variant_id"; fi
@@ -394,7 +425,7 @@ DOCKERFILE
                 >"$work/variant.log" 2>&1; then
                 fail_variant retained_tool_smoke
             fi
-            printf 'WINE11_REMOVAL_ACTUAL stage=retained_tool_smoke result=pass recording=not_qualified\n'
+            printf 'WINE11_REMOVAL_CLEAN stage=retained_tool_smoke result=pass recording=not_qualified\n'
             docker image save "$variant_id" --output "$work/variant.tar" || fail_variant archive
             variant_status=0
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -417,7 +448,7 @@ import sys
 
 base_id, variant_id, base_status, variant_status = sys.argv[1:]
 def fail(stage):
-    sys.exit(f"WINE11_REMOVAL_ACTUAL stage={stage} result=fail")
+    sys.exit(f"WINE11_REMOVAL_CLEAN stage={stage} result=fail")
 
 def installed(which):
     records = set()
@@ -475,10 +506,10 @@ try:
             fail("unexplained_finding_delta")
     if not removed_counts["HIGH"]:
         fail("no_measured_benefit")
-    print(f"WINE11_REMOVAL_ACTUAL factor=ffmpeg autoremove=1 removed_instances={len(removed)}"
+    print(f"WINE11_REMOVAL_CLEAN factor=ffmpeg build_omission=1 removed_instances={len(removed)}"
           f" removed_high={removed_counts['HIGH']} removed_critical={removed_counts['CRITICAL']}"
           f" remaining_findings={sum(new.values())} new_findings=0")
-    print("WINE11_REMOVAL_ACTUAL stage=qualified result=pass disposition=rdte_only")
+    print("WINE11_REMOVAL_CLEAN stage=qualified result=pass disposition=rdte_only")
 except (OSError, ValueError, KeyError, TypeError, AttributeError):
     fail("report_contract")
 PY
