@@ -426,6 +426,103 @@ PY
                 fail_variant retained_tool_smoke
             fi
             printf 'WINE11_REMOVAL_CLEAN stage=retained_tool_smoke result=pass recording=not_qualified\n'
+            # R105: The current instrumented contract requires FFmpeg. Do not
+            # weaken its health checks or pretend this is a compatible runtime.
+            # Independently test the transport for a separated recorder using
+            # a synthetic X server, not a WineBot session or user display.
+            if ! docker run --rm --network none --read-only --cap-drop ALL \
+                --security-opt no-new-privileges --user 1000:1000 \
+                --entrypoint python3 "$variant_id" -I -c \
+                'import sys,shutil; sys.path.insert(0,"/"); from api.core.runtime_modes import required_tools; assert "ffmpeg" in required_tools() and shutil.which("ffmpeg") is None' \
+                >"$work/variant.log" 2>&1; then
+                fail_variant required_tool_contract
+            fi
+            printf 'WINE11_RECORDER_ISOLATION stage=required_tool_contract result=pass disposition=service_replay_blocked\n'
+            (
+                set -euo pipefail
+                server="winebot-rdte-x11-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+                scratch="$(mktemp -d)"
+                own_server=0
+                cleanup_recorder() {
+                    if [ "$own_server" = 1 ]; then docker rm -f "$server" >/dev/null 2>&1 || true; fi
+                    rm -rf "$scratch"
+                }
+                trap cleanup_recorder EXIT
+                fail_recorder() {
+                    printf 'WINE11_RECORDER_ISOLATION stage=%s result=fail\n' "$1" >&2
+                    exit 1
+                }
+                if docker container inspect "$server" >/dev/null 2>&1; then fail_recorder occupied_name; fi
+                mkdir "$scratch/socket" "$scratch/auth" "$scratch/output"
+                chmod 1777 "$scratch/socket"
+                touch "$scratch/auth/Xauthority" "$scratch/auth/empty"
+                chmod 600 "$scratch/auth/"*
+                sandbox=(--network none --read-only --cap-drop ALL --security-opt no-new-privileges
+                    --user "$(id -u):$(id -g)" --pids-limit 64 --memory 256m --cpus 1
+                    --tmpfs /tmp:rw,nosuid,nodev,size=32m --hostname rdte-x11
+                    -e HOME=/tmp -e DISPLAY=:97 -e XAUTHORITY=/auth/Xauthority)
+                cookie="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+                docker run --rm "${sandbox[@]}" -v "$scratch/auth:/auth" \
+                    --entrypoint xauth "$variant_id" -f /auth/Xauthority add :97 . "$cookie" \
+                    >"$scratch/private.log" 2>&1 || fail_recorder authority
+                unset cookie
+                [ -s "$scratch/auth/Xauthority" ] || fail_recorder empty_authority
+                shared=(-v "$scratch/socket:/tmp/.X11-unix" -v "$scratch/auth:/auth:ro")
+                docker run -d --name "$server" "${sandbox[@]}" "${shared[@]}" \
+                    --entrypoint Xvfb "$variant_id" :97 -screen 0 320x240x24 \
+                    -nolisten tcp -auth /auth/Xauthority >"$scratch/private.log" 2>&1 || fail_recorder server_start
+                own_server=1
+                [ "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{.Config.Image}}' "$server")" = "none true $variant_id" ] || fail_recorder server_identity
+                [ -z "$(docker port "$server")" ] || fail_recorder port_exposure
+                ready=0
+                for attempt in $(seq 1 15); do
+                    if timeout 5 docker exec "$server" xdpyinfo >"$scratch/private.log" 2>&1; then ready=1; break; fi
+                    sleep 1
+                done
+                [ "$ready" = 1 ] || fail_recorder display_unready
+                # A client with no cookie must fail while an authenticated
+                # client can subsequently capture pixels over only the socket.
+                if timeout 15 docker run --rm "${sandbox[@]}" "${shared[@]}" \
+                    -e XAUTHORITY=/auth/empty --entrypoint xdpyinfo "$image_id" \
+                    >"$scratch/private.log" 2>&1; then
+                    fail_recorder unauthorized_display
+                else
+                    status=$?
+                    [ "$status" = 1 ] || fail_recorder negative_infrastructure
+                fi
+                printf 'WINE11_RECORDER_ISOLATION stage=no_cookie_denied result=pass\n'
+                for color in red blue; do
+                    timeout 10 docker exec "$server" xsetroot -solid "$color" \
+                        >"$scratch/private.log" 2>&1 || fail_recorder synthetic_frame
+                    timeout 30 docker run --rm "${sandbox[@]}" "${shared[@]}" \
+                        -v "$scratch/output:/out" --entrypoint ffmpeg "$image_id" \
+                        -nostdin -loglevel error -f x11grab -draw_mouse 0 \
+                        -video_size 320x240 -framerate 5 -i :97.0 -frames:v 5 \
+                        -threads 1 -c:v ffv1 -y "/out/$color.mkv" \
+                        >"$scratch/private.log" 2>&1 || fail_recorder capture
+                    timeout 20 docker run --rm "${sandbox[@]}" \
+                        -v "$scratch/output:/out:ro" --entrypoint ffmpeg "$image_id" \
+                        -nostdin -loglevel error -i "/out/$color.mkv" \
+                        -f rawvideo -pix_fmt rgb24 - \
+                        >"$scratch/$color.rgb" 2>"$scratch/private.log" || fail_recorder decode
+                done
+                python3 - "$scratch" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+frame_size = 320 * 240 * 3
+for color, primary in (("red", 0), ("blue", 2)):
+    raw = (root / f"{color}.rgb").read_bytes()
+    if len(raw) != 5 * frame_size:
+        sys.exit("WINE11_RECORDER_ISOLATION stage=frame_count result=fail")
+    for start in range(0, len(raw), frame_size):
+        frame = raw[start:start + frame_size]
+        means = [sum(frame[channel::3]) / (320 * 240) for channel in range(3)]
+        if means[primary] < 220 or any(means[i] > 30 for i in range(3) if i != primary):
+            sys.exit("WINE11_RECORDER_ISOLATION stage=pixel_oracle result=fail")
+print("WINE11_RECORDER_ISOLATION stage=qualified clips=2 frames=10 result=pass disposition=transport_only")
+PY
+            )
             docker image save "$variant_id" --output "$work/variant.tar" || fail_variant archive
             variant_status=0
             docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
