@@ -570,10 +570,24 @@ PY
                 state="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$negative_id")" || fail_recorder stream_negative_inspect
                 printf 'WINE11_RECORDER_STREAM stage=negative_observed command_status=%s container_state=%s\n' "$status" "$state"
                 if [ "$status" = 0 ]; then fail_recorder stream_direct_display; fi
-                [ "$status" = 1 ] && [ "$state" = "exited 1" ] || fail_recorder stream_negative_infrastructure
-                grep -qi 'cannot open display' "$scratch/private.log" || fail_recorder stream_negative_unclassified
+                # FFmpeg may return AVERROR(EIO) (-5, shell exit 251).
+                # Require the attached command and actual container exit to
+                # agree; neither an arbitrary exit nor a timeout proves denial.
+                case "$status" in
+                    1|251) [ "$state" = "exited $status" ] || fail_recorder stream_negative_infrastructure ;;
+                    *) fail_recorder stream_negative_infrastructure ;;
+                esac
+                grep -Eiq 'cannot open display (unix:97[.]0|:97[.]0)(,|[[:space:]]|$)' "$scratch/private.log" || fail_recorder stream_negative_unclassified
+                printf 'WINE11_RECORDER_STREAM stage=negative_classified reason=display_open_denied result=pass\n'
                 docker rm "$negative_id" >/dev/null || fail_recorder stream_negative_cleanup
                 negative_id=""
+                # Paired positive: same image, explicit local transport and
+                # grab arguments, now with the authenticated display boundary.
+                timeout 30 docker run --rm "${sandbox[@]}" "${shared[@]}" \
+                    --entrypoint ffmpeg "$recorder_id" -nostdin -loglevel error \
+                    -f x11grab -video_size 320x240 -i unix:97.0 -frames:v 1 -f null - \
+                    >"$scratch/private.log" 2>&1 || fail_recorder stream_local_positive
+                printf 'WINE11_RECORDER_STREAM stage=local_transport_positive result=pass\n'
                 for color in red blue; do
                     timeout 10 docker exec "$server" xsetroot -solid "$color" \
                         >"$scratch/private.log" 2>&1 || fail_recorder stream_synthetic_frame
