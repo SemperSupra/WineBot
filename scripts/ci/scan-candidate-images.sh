@@ -555,14 +555,22 @@ PY
                 # This is a trusted producer experiment, not a production broker.
                 stream_sandbox=(--network none --read-only --cap-drop ALL --security-opt no-new-privileges
                     --user "$(id -u):$(id -g)" --pids-limit 64 --memory 256m --cpus 1
-                    --tmpfs /tmp:rw,nosuid,nodev,size=32m -e HOME=/tmp -e DISPLAY=:97
+                    --tmpfs /tmp:rw,nosuid,nodev,size=32m --hostname rdte-x11 -e HOME=/tmp -e DISPLAY=:97
                     -e XAUTHORITY=/nonexistent)
-                # Explicit local-only X transport avoids implicit hostname
-                # resolution/retry. Keep Docker startup/timeout distinct from
-                # an observed FFmpeg display-open failure.
+                # Use the same display spelling that already passed the full
+                # and minimal capture loops above. The unix: spelling failed
+                # even with valid authentication in R109. Establish the paired
+                # positive before interpreting any negative as access denial.
+                timeout 30 docker run --rm "${sandbox[@]}" "${shared[@]}" \
+                    --entrypoint ffmpeg "$recorder_id" -nostdin -loglevel error \
+                    -f x11grab -draw_mouse 0 -video_size 320x240 -framerate 5 -i :97.0 -frames:v 1 -f null - \
+                    >"$scratch/private.log" 2>&1 || fail_recorder stream_local_positive
+                printf 'WINE11_RECORDER_STREAM stage=local_transport_positive result=pass\n'
+                # Keep startup/timeout distinct from an observed display-open
+                # failure; use identical FFmpeg grab arguments in both arms.
                 negative_id="$(docker create "${stream_sandbox[@]}" --entrypoint /bin/sh "$recorder_id" -ec '
                     test ! -e /tmp/.X11-unix/X97 && test ! -e /nonexistent || exit 42
-                    exec ffmpeg -nostdin -loglevel error -f x11grab -video_size 320x240 -i unix:97.0 -frames:v 1 -f null -
+                    exec ffmpeg -nostdin -loglevel error -f x11grab -draw_mouse 0 -video_size 320x240 -framerate 5 -i :97.0 -frames:v 1 -f null -
                 ')" || fail_recorder stream_negative_create
                 [ "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{len .HostConfig.Binds}} {{len .HostConfig.Mounts}}' "$negative_id")" = "none true 0 0" ] || fail_recorder stream_negative_boundary
                 status=0
@@ -577,17 +585,10 @@ PY
                     1|251) [ "$state" = "exited $status" ] || fail_recorder stream_negative_infrastructure ;;
                     *) fail_recorder stream_negative_infrastructure ;;
                 esac
-                grep -Eiq 'cannot open display (unix:97[.]0|:97[.]0)(,|[[:space:]]|$)' "$scratch/private.log" || fail_recorder stream_negative_unclassified
+                grep -Eiq 'cannot open display :97[.]0(,|[[:space:]]|$)' "$scratch/private.log" || fail_recorder stream_negative_unclassified
                 printf 'WINE11_RECORDER_STREAM stage=negative_classified reason=display_open_denied result=pass\n'
                 docker rm "$negative_id" >/dev/null || fail_recorder stream_negative_cleanup
                 negative_id=""
-                # Paired positive: same image, explicit local transport and
-                # grab arguments, now with the authenticated display boundary.
-                timeout 30 docker run --rm "${sandbox[@]}" "${shared[@]}" \
-                    --entrypoint ffmpeg "$recorder_id" -nostdin -loglevel error \
-                    -f x11grab -video_size 320x240 -i unix:97.0 -frames:v 1 -f null - \
-                    >"$scratch/private.log" 2>&1 || fail_recorder stream_local_positive
-                printf 'WINE11_RECORDER_STREAM stage=local_transport_positive result=pass\n'
                 for color in red blue; do
                     timeout 10 docker exec "$server" xsetroot -solid "$color" \
                         >"$scratch/private.log" 2>&1 || fail_recorder stream_synthetic_frame
