@@ -481,7 +481,9 @@ PY
                 server="winebot-rdte-x11-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
                 scratch="$(mktemp -d)"
                 own_server=0
+                negative_id=""
                 cleanup_recorder() {
+                    if [ -n "$negative_id" ]; then docker rm -f "$negative_id" >/dev/null 2>&1 || true; fi
                     if [ "$own_server" = 1 ]; then docker rm -f "$server" >/dev/null 2>&1 || true; fi
                     rm -rf "$scratch"
                 }
@@ -555,14 +557,23 @@ PY
                     --user "$(id -u):$(id -g)" --pids-limit 64 --memory 256m --cpus 1
                     --tmpfs /tmp:rw,nosuid,nodev,size=32m -e HOME=/tmp -e DISPLAY=:97
                     -e XAUTHORITY=/nonexistent)
-                if timeout 15 docker run --rm "${stream_sandbox[@]}" --entrypoint ffmpeg "$recorder_id" \
-                    -nostdin -loglevel error -f x11grab -video_size 320x240 -i :97.0 -frames:v 1 -f null - \
-                    >"$scratch/private.log" 2>&1; then
-                    fail_recorder stream_direct_display
-                else
-                    status=$?
-                    [ "$status" = 1 ] || fail_recorder stream_negative_infrastructure
-                fi
+                # Explicit local-only X transport avoids implicit hostname
+                # resolution/retry. Keep Docker startup/timeout distinct from
+                # an observed FFmpeg display-open failure.
+                negative_id="$(docker create "${stream_sandbox[@]}" --entrypoint /bin/sh "$recorder_id" -ec '
+                    test ! -e /tmp/.X11-unix/X97 && test ! -e /nonexistent || exit 42
+                    exec ffmpeg -nostdin -loglevel error -f x11grab -video_size 320x240 -i unix:97.0 -frames:v 1 -f null -
+                ')" || fail_recorder stream_negative_create
+                [ "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{len .HostConfig.Binds}} {{len .HostConfig.Mounts}}' "$negative_id")" = "none true 0 0" ] || fail_recorder stream_negative_boundary
+                status=0
+                timeout 45 docker start -a "$negative_id" >"$scratch/private.log" 2>&1 || status=$?
+                state="$(docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' "$negative_id")" || fail_recorder stream_negative_inspect
+                printf 'WINE11_RECORDER_STREAM stage=negative_observed command_status=%s container_state=%s\n' "$status" "$state"
+                if [ "$status" = 0 ]; then fail_recorder stream_direct_display; fi
+                [ "$status" = 1 ] && [ "$state" = "exited 1" ] || fail_recorder stream_negative_infrastructure
+                grep -qi 'cannot open display' "$scratch/private.log" || fail_recorder stream_negative_unclassified
+                docker rm "$negative_id" >/dev/null || fail_recorder stream_negative_cleanup
+                negative_id=""
                 for color in red blue; do
                     timeout 10 docker exec "$server" xsetroot -solid "$color" \
                         >"$scratch/private.log" 2>&1 || fail_recorder stream_synthetic_frame
