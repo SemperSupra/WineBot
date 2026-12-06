@@ -589,14 +589,22 @@ PY
                 printf 'WINE11_RECORDER_STREAM stage=negative_classified reason=display_open_denied result=pass\n'
                 docker rm "$negative_id" >/dev/null || fail_recorder stream_negative_cleanup
                 negative_id=""
+                # R111: capture each changing synthetic frame independently.
+                # Opposite alternating sequences distinguish dropped, repeated,
+                # reordered and stale frames; no live user display or media custody.
                 for color in red blue; do
-                    timeout 10 docker exec "$server" xsetroot -solid "$color" \
-                        >"$scratch/private.log" 2>&1 || fail_recorder stream_synthetic_frame
-                    # Capture on the trusted display side. ImageMagick is an
-                    # existing runtime dependency; no new package installation.
-                    timeout 15 docker exec "$server" import -window root -depth 8 rgb:- \
-                        >"$scratch/producer.rgb" 2>"$scratch/private.log" || fail_recorder stream_producer
-                    python3 - "$scratch/producer.rgb" "$color" >"$scratch/input.rgb" <<'PY'
+                    if [ "$color" = red ]; then
+                        sequence=(red blue red blue red)
+                    else
+                        sequence=(blue red blue red blue)
+                    fi
+                    : >"$scratch/input.rgb"
+                    for frame_color in "${sequence[@]}"; do
+                        timeout 10 docker exec "$server" xsetroot -solid "$frame_color" \
+                            >"$scratch/private.log" 2>&1 || fail_recorder stream_synthetic_frame
+                        timeout 15 docker exec "$server" import -window root -depth 8 rgb:- \
+                            >"$scratch/producer.rgb" 2>"$scratch/private.log" || fail_recorder stream_producer
+                        python3 - "$scratch/producer.rgb" "$frame_color" >>"$scratch/input.rgb" <<'PY'
 from pathlib import Path
 import sys
 frame = Path(sys.argv[1]).read_bytes()
@@ -606,8 +614,10 @@ if len(frame) != 320 * 240 * 3:
 means = [sum(frame[i::3]) / (320 * 240) for i in range(3)]
 if means[primary] < 220 or any(means[i] > 30 for i in range(3) if i != primary):
     sys.exit("WINE11_RECORDER_STREAM stage=producer_pixels result=fail")
-sys.stdout.buffer.write(frame * 5)
+sys.stdout.buffer.write(frame)
 PY
+                    done
+                    [ "$(wc -c <"$scratch/input.rgb")" -eq 1152000 ] || fail_recorder stream_input_size
                     timeout 30 docker run --rm -i "${stream_sandbox[@]}" --entrypoint ffmpeg "$recorder_id" \
                         -nostdin -loglevel error -f rawvideo -pixel_format rgb24 -video_size 320x240 \
                         -framerate 5 -i pipe:0 -frames:v 5 -threads 1 -c:v ffv1 -f matroska pipe:1 \
@@ -619,7 +629,7 @@ PY
                         >"$scratch/stream-$color.rgb" 2>"$scratch/private.log" || fail_recorder stream_decode
                     cmp -s "$scratch/input.rgb" "$scratch/stream-$color.rgb" || fail_recorder stream_exact_pixels
                 done
-                printf 'WINE11_RECORDER_STREAM stage=qualified clips=2 frames=10 direct_display=denied exact_pixels=pass disposition=transport_only\n'
+                printf 'WINE11_RECORDER_STREAM stage=qualified clips=2 frames=10 transitions=8 direct_display=denied exact_pixels=pass disposition=transport_only\n'
                 python3 - "$scratch" <<'PY'
 from pathlib import Path
 import sys
