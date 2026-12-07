@@ -70,11 +70,10 @@ jobs:
         with:
           go-version-file: cmd/installer-capture/go.mod
           cache: false
-      - name: Install distribution Wine for rights-cleared fixture only
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends wine wine64 xvfb xauth
+      - name: Build pinned Wine 11 fixture runtime
+        run: bash scripts/ci/build-wine11-base.sh
       - name: Execute original installer, replay separate recipe, compare Wine postconditions
+        timeout-minutes: 18
         shell: bash
         env:
           GOTOOLCHAIN: local
@@ -86,33 +85,119 @@ jobs:
           WINEDLLOVERRIDES: 'mscoree,mshtml='
         run: |
           set -euo pipefail
-          work="$(mktemp -d)"
-          trap 'rm -rf "$work"' EXIT
+          control="$(mktemp -d)"
+          work="$control/work"
+          mkdir -p "$work"
+          cleanup() {
+            local rc=$? cid=""
+            trap - EXIT
+            # The cidfile is outside the workload mount and written by Docker.
+            if [ -f "$control/container.cid" ]; then
+              cid="$(cat "$control/container.cid")"
+              if [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+                timeout -k 5s 20s docker rm -f "$cid" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -rf -- "$control"
+            exit "$rc"
+          }
+          trap cleanup EXIT
           export WINEPREFIX="$work/prefix" WORK="$work"
           mkdir -p "$WINEPREFIX"
+          echo 'RECIPE_RDTE stage=fixture_build_start'
           (cd cmd/windows-installer-fixture && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/original.exe" .)
           (cd cmd/windows-recipe-replayer && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/replay.exe" .)
           (cd cmd/installer-capture && go build -trimpath -o "$work/capture" .)
-          xvfb-run -a /bin/bash -euo pipefail -c '
-            timeout 180 wineboot -u >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+          echo 'RECIPE_RDTE stage=fixture_build_complete'
+          mkdir -p "$work/home"
+          timeout -k 10s 900s docker run --rm --init --cidfile "$control/container.cid" \
+            --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -v "$work:$work" -e "HOME=$work/home" -e USER=winebot -e LOGNAME=winebot \
+            -e WORK -e WINEPREFIX -e WINEARCH -e WINEDEBUG -e WINEDLLOVERRIDES \
+            -e WINEBOT_FIXTURE_PERMIT -e WIN_FIXTURE \
+            --entrypoint /bin/bash "$BASE_IMAGE" -euo pipefail -c '
+            printf "RECIPE_RDTE stage=container_entered\n"
+            xvfb_pid=""
+            cleanup_display() {
+              local rc=$?
+              trap - EXIT
+              if [ -n "$xvfb_pid" ]; then
+                kill "$xvfb_pid" >/dev/null 2>&1 || true
+                for attempt in {1..20}; do
+                  kill -0 "$xvfb_pid" >/dev/null 2>&1 || break
+                  sleep 0.1
+                done
+                if kill -0 "$xvfb_pid" >/dev/null 2>&1; then
+                  kill -KILL "$xvfb_pid" >/dev/null 2>&1 || true
+                fi
+                wait "$xvfb_pid" 2>/dev/null || true
+              fi
+              exit "$rc"
+            }
+            trap cleanup_display EXIT
+            trap "exit 130" INT
+            trap "exit 143" TERM
+            run_stage() {
+              local stage="$1" limit="$2" rc
+              shift 2
+              printf "RECIPE_RDTE stage=%s_start\n" "$stage"
+              if timeout -k 5s "${limit}s" "$@" >"$WORK/$stage.log" 2>&1; then
+                printf "RECIPE_RDTE stage=%s_complete\n" "$stage"
+              else
+                rc=$?
+                printf "RECIPE_RDTE stage=%s_failed rc=%s\n" "$stage" "$rc"
+                exit 1
+              fi
+            }
+            quiesce() {
+              run_stage "$1_stop" 30 wineserver -k
+              run_stage "$1_wait" 30 wineserver -w
+            }
+            # Explicit readiness avoids the opaque xvfb-run SIGUSR1 wait.
+            # --init owns PID1 while this shell owns and reaps only its Xvfb child.
+            export DISPLAY=:99
+            printf "RECIPE_RDTE stage=xvfb_start\n"
+            Xvfb "$DISPLAY" -screen 0 1280x720x24 -nolisten tcp -noreset >"$WORK/xvfb.log" 2>&1 &
+            xvfb_pid=$!
+            display_ready=0
+            display_deadline=$((SECONDS + 30))
+            while (( SECONDS < display_deadline )); do
+              if ! kill -0 "$xvfb_pid" >/dev/null 2>&1; then
+                printf "RECIPE_RDTE stage=xvfb_failed\n"
+                exit 1
+              fi
+              if timeout -k 1s 2s xdpyinfo -display "$DISPLAY" >"$WORK/x11-ready.log" 2>&1; then
+                display_ready=1
+                break
+              fi
+              sleep 0.25
+            done
+            if [ "$display_ready" -ne 1 ]; then
+              printf "RECIPE_RDTE stage=xvfb_unready\n"
+              exit 1
+            fi
+            printf "RECIPE_RDTE stage=xvfb_ready\n"
+            run_stage prefix_init 180 wineboot -i
+            quiesce prefix_init
             cp "$WINEPREFIX/user.reg" "$WORK/base.reg"
-            timeout 120 wine "$WORK/original.exe" install >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage original_install 120 wine "$WORK/original.exe" install
+            quiesce original_install
             cp "$WINEPREFIX/user.reg" "$WORK/original-after.reg"
-            "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/original-files.json" || exit 31
-            timeout 120 wine "$WORK/original.exe" uninstall >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage snapshot_original 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/original-files.json"
+            run_stage original_uninstall 120 wine "$WORK/original.exe" uninstall
+            quiesce original_uninstall
             cp "$WINEPREFIX/user.reg" "$WORK/after-remove.reg"
-            timeout 120 wine "$WORK/replay.exe" install >/dev/null 2>&1
-            timeout 120 wine "$WORK/replay.exe" verify >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage replay_install 120 wine "$WORK/replay.exe" install
+            run_stage replay_verify 120 wine "$WORK/replay.exe" verify
+            quiesce replay_verify
             cp "$WINEPREFIX/user.reg" "$WORK/replay-after.reg"
-            "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/replay-files.json" || exit 32
-            timeout 120 wine "$WORK/replay.exe" uninstall >/dev/null 2>&1
-            wineserver -k >/dev/null 2>&1 || true
+            run_stage snapshot_replay 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/replay-files.json"
+            run_stage replay_uninstall 120 wine "$WORK/replay.exe" uninstall
+            quiesce replay_uninstall
             cp "$WINEPREFIX/user.reg" "$WORK/replay-removed.reg"
-          ' || { echo 'RECIPE_RDTE stage=wine_run_failed'; exit 1; }
+          ' 2>"$control/docker.log" || { echo 'RECIPE_RDTE stage=wine_run_failed'; exit 1; }
           "$work/capture" regdiff -before "$work/base.reg" -after "$work/original-after.reg" -out "$work/original-delta.json" ||
             { echo 'RECIPE_RDTE stage=original_regdiff_failed'; exit 1; }
           "$work/capture" regdiff -before "$work/after-remove.reg" -after "$work/replay-after.reg" -out "$work/replay-delta.json" ||
