@@ -15,6 +15,9 @@ else
     [ "$source_sha" = "${CANDIDATE_SOURCE_SHA:-}" ] || fail source_event_mismatch
 fi
 git diff --quiet --exit-code || fail modified_source
+for script in scripts/bin/winebot-runtime scripts/ci/qualify-candidate-images.sh scripts/ci/qualify-candidate-launcher.sh; do
+    bash -n "$script" || fail launcher_shell_syntax
+done
 work="$(mktemp -d)"
 created_volumes=()
 project=""
@@ -70,7 +73,13 @@ printf 'WINE11_CANDIDATE stage=images_built runtime_id=%s runtime_bytes=%s instr
 
 # Reuse the same built objects for actual host-launcher qualification.
 for mode in runtime instrumented; do
-    bash scripts/ci/qualify-candidate-launcher.sh "$mode" "$source_sha" "$(docker image inspect --format '{{.Id}}' "winebot:candidate-$mode")" || fail "${mode}_launcher"
+    if timeout -k 15s 20m bash scripts/ci/qualify-candidate-launcher.sh "$mode" "$source_sha" "$(docker image inspect --format '{{.Id}}' "winebot:candidate-$mode")"; then
+        :
+    else
+        rc=$?
+        if [[ $rc == 124 || $rc == 137 ]]; then fail "${mode}_launcher_deadline"; fi
+        fail "${mode}_launcher"
+    fi
 done
 
 for mode in runtime instrumented; do
