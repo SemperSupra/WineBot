@@ -9,13 +9,16 @@ WineBot prebuilt disposable runtime (Linux amd64, Linux VM or WSL2 Docker host)
 
 Usage: scripts/bin/winebot-runtime start|stop|status|credentials [options]
   --name NAME          Instance name (default: desktop)
-  --image REF@sha256:DIGEST  Exact qualified image; required on first start
+  --image REF@sha256:DIGEST  Exact qualified registry image
+  --local-image sha256:ID    Exact locally built image, never pulled
+  --source-revision SHA      Required with --local-image
   --mode runtime|instrumented  Must match the selected image (default: runtime)
   --visual human|cv    Human 144 DPI or reproducible CV 96 DPI (default: human)
   --api-port PORT      Loopback API/dashboard port (default: 8000)
   --viewer-port PORT   Loopback noVNC port (default: 6080)
 
-Start pulls the prebuilt image, creates private credentials and separate named
+Start pulls a registry image or verifies an explicit local image, then creates
+private credentials and separate named
 state volumes, then waits for health. Stop preserves every state volume.
 Use a NEW name for independent disposable experiments. No command deletes data.
 The credentials command prints this instance's secrets only to your terminal.
@@ -32,6 +35,10 @@ image=${WINEBOT_RUNTIME_IMAGE:-}
 mode=${WINEBOT_RUNTIME_MODE:-runtime}
 visual=human
 mode_requested=0
+image_requested=0
+local_requested=0
+source_revision=""
+unset WINEBOT_LOCAL_SOURCE_REVISION
 visual_requested=0
 api_port_requested=0
 viewer_port_requested=0
@@ -41,7 +48,9 @@ while (($#)); do
   (($# >= 2)) || fail missing_option_value
   case "$1" in
     --name) name=$2 ;;
-    --image) image=$2 ;;
+    --image) [[ $image_requested == 0 ]] || fail conflicting_image_options; image=$2; image_requested=1 ;;
+    --local-image) [[ $image_requested == 0 ]] || fail conflicting_image_options; image=$2; image_requested=1; local_requested=1 ;;
+    --source-revision) source_revision=$2 ;;
     --mode) mode=$2; mode_requested=1 ;;
     --visual) visual=$2; visual_requested=1 ;;
     --api-port) api_port=$2; api_port_requested=1 ;;
@@ -51,6 +60,13 @@ while (($#)); do
   shift 2
 done
 [[ $name =~ ^[a-z][a-z0-9-]{1,39}$ ]] || fail invalid_instance_name
+if [[ $local_requested == 1 ]]; then
+  [[ $action == start && $image =~ ^sha256:[0-9a-f]{64}$ ]] || fail local_image_id_required
+  [[ $source_revision =~ ^[0-9a-f]{40}$ ]] || fail local_source_revision_required
+else
+  [[ -z $source_revision ]] || fail local_image_option_required
+  [[ ! $image =~ ^sha256: ]] || fail local_image_option_required
+fi
 case "$mode" in runtime|instrumented) ;; *) fail invalid_mode ;; esac
 case "$visual" in human) dpi=144 ;; cv) dpi=96 ;; *) fail invalid_visual_profile ;; esac
 for port in "$api_port" "$viewer_port"; do
@@ -95,11 +111,16 @@ if [[ $action == stop ]]; then
 fi
 
 if [[ $action == start && ! -e $env_file ]]; then
-  [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+  if [[ $local_requested == 0 ]]; then
+    [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+  fi
   token() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
   temporary=$(mktemp "$control_dir/runtime.env.XXXXXX")
   {
     printf 'WINEBOT_RUNTIME_IMAGE=%s\nWINEBOT_RUNTIME_MODE=%s\n' "$image" "$mode"
+    if [[ $local_requested == 1 ]]; then
+      printf 'WINEBOT_LOCAL_SOURCE_REVISION=%s\n' "$source_revision"
+    fi
     printf 'WINEBOT_PROJECT_NAME=winebot-%s\nWINEBOT_OWNER_ID=%s\n' "$name" "$(token)"
     printf 'WINEBOT_DPI=%s\nWINEBOT_API_PORT=%s\nWINEBOT_VIEWER_PORT=%s\n' "$dpi" "$api_port" "$viewer_port"
     printf 'WINEBOT_API_TOKEN=%s\nWINEBOT_API_READONLY_TOKEN=%s\nWINEBOT_VNC_PASSWORD=%s\n' "$(token)" "$(token)" "$(token)"
@@ -130,7 +151,15 @@ if [[ $action == start ]]; then
   [[ $api_port_requested == 0 || $api_port == "$WINEBOT_API_PORT" ]] || fail port_change_requires_new_instance
   [[ $viewer_port_requested == 0 || $viewer_port == "$WINEBOT_VIEWER_PORT" ]] || fail port_change_requires_new_instance
 fi
-[[ $WINEBOT_RUNTIME_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+local_image=0
+if [[ $WINEBOT_RUNTIME_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  local_image=1
+  [[ ${WINEBOT_LOCAL_SOURCE_REVISION:-} =~ ^[0-9a-f]{40}$ ]] || fail local_source_revision_required
+  [[ $local_requested == 0 || $source_revision == "$WINEBOT_LOCAL_SOURCE_REVISION" ]] || fail source_change_requires_new_instance
+else
+  [[ $WINEBOT_RUNTIME_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+  [[ -z ${WINEBOT_LOCAL_SOURCE_REVISION:-} ]] || fail unexpected_local_source_revision
+fi
 [[ ${WINEBOT_OWNER_ID:-} =~ ^[0-9a-f]{48}$ && $WINEBOT_PROJECT_NAME == "winebot-$name" ]] || fail control_binding_unavailable
 for suffix in PREFIX HOME CONFIG USERDATA ARTIFACT SHARED; do
   variable="WINEBOT_${suffix}_VOLUME"
@@ -226,9 +255,22 @@ terminate_project() {
 
 if [[ $action == start ]]; then
   [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
-  timeout -k 5s 300s docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
+  if [[ $local_image == 1 ]]; then
+    actual_identity=$(provider image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null) || fail local_image_unavailable
+    [[ $actual_identity == "$WINEBOT_RUNTIME_IMAGE $WINEBOT_LOCAL_SOURCE_REVISION" ]] || fail local_image_identity_mismatch
+  else
+    timeout -k 5s 300s docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
+  fi
   actual_mode=$(provider image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
   [[ $actual_mode == "$WINEBOT_RUNTIME_MODE" ]] || fail image_mode_mismatch
+  if [[ $local_image == 1 ]]; then
+    # This checks identity, not independent source provenance.
+    version=$(provider run --rm --pull never --network none --read-only --cap-drop ALL \
+      --security-opt no-new-privileges --user 1000:1000 --pids-limit 32 --memory 128m \
+      --entrypoint wine "$WINEBOT_RUNTIME_IMAGE" --version 2>/dev/null) || fail local_wine_version_unavailable
+    [[ $version =~ ^wine-([0-9]{1,3})\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || fail local_wine_version_invalid
+    ((10#${BASH_REMATCH[1]} >= 11)) || fail local_wine_version_floor
+  fi
   [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
   require_owner || fail control_owner_unavailable
   operation_id=$(create_marker operation) || fail operation_reserved_or_unknown
@@ -286,7 +328,9 @@ if [[ $action == start ]]; then
   # Once submitted, a crash/error may leave external effects. Retain the
   # reservation and block automatic replay rather than guessing completion.
   release_operation=0
-  if ! "${compose[@]}" up -d --wait --wait-timeout 360; then
+  up_options=()
+  if [[ $local_image == 1 ]]; then up_options=(--pull never --no-build); fi
+  if ! "${compose[@]}" up "${up_options[@]}" -d --wait --wait-timeout 360; then
     block_admission
     terminate_project || true
     fail runtime_start_failed

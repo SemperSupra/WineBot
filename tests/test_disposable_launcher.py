@@ -14,6 +14,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE = "ghcr.io/sempersupra/winebot@sha256:" + "0" * 64
+LOCAL_IMAGE = "sha256:" + "a" * 64
+SOURCE = "b" * 40
 
 
 @pytest.fixture
@@ -54,7 +56,15 @@ def allocate(name, image, labels, running=False):
 if args[:2] == ['compose', 'version'] or args[:1] == ['pull']:
     done()
 if args[:2] == ['image', 'inspect']:
-    done(output='WINEBOT_RUNTIME_MODE=runtime')
+    if '.Id' in args[args.index('--format') + 1]:
+        if os.environ.get('WB_TEST_LOCAL_MISSING') == '1':
+            done(1)
+        done(output=os.environ.get('WB_TEST_LOCAL_ID', args[-1]) + ' ' + os.environ.get('WB_TEST_LOCAL_SOURCE', 'b' * 40))
+    done(output='WINEBOT_RUNTIME_MODE=' + os.environ.get('WB_TEST_LOCAL_MODE', 'runtime'))
+if args[:1] == ['run']:
+    if args[-3:] != ['wine', 'sha256:' + 'a' * 64, '--version'] or '--pull' not in args or args[args.index('--pull') + 1] != 'never':
+        done(97)
+    done(output=os.environ.get('WB_TEST_LOCAL_VERSION', 'wine-11.0'))
 if args[:1] == ['create']:
     name = args[args.index('--name') + 1]
     if any(item['name'] == name for item in data['containers'].values()):
@@ -243,6 +253,40 @@ done(97)
 
 def up_calls(launcher):
     return [call for call in launcher.calls() if call[:1] == ["compose"] and "up" in call]
+
+
+def test_local_image_requires_explicit_source_and_no_registry_access(launcher):
+    assert launcher.run("--image", LOCAL_IMAGE).returncode != 0
+    assert launcher.run("--local-image", LOCAL_IMAGE).returncode != 0
+    assert launcher.calls() == []
+    started = launcher.run("--local-image", LOCAL_IMAGE, "--source-revision", SOURCE)
+    assert started.returncode == 0, started.stderr
+    assert all(call[0] != "pull" for call in launcher.calls())
+    assert len(up_calls(launcher)) == 1
+    assert "--no-build" in up_calls(launcher)[0]
+    assert up_calls(launcher)[0][up_calls(launcher)[0].index("--pull") + 1] == "never"
+    before = launcher.config().read_bytes()
+    assert launcher.run(action="stop").returncode == 0
+    assert launcher.run().returncode == 0
+    assert launcher.config().read_bytes() == before
+    assert all(call[0] != "pull" for call in launcher.calls())
+
+
+@pytest.mark.parametrize(("overrides", "reason"), [
+    ({"WB_TEST_LOCAL_MISSING": "1"}, "local_image_unavailable"),
+    ({"WB_TEST_LOCAL_ID": "sha256:" + "c" * 64}, "local_image_identity_mismatch"),
+    ({"WB_TEST_LOCAL_SOURCE": "d" * 40}, "local_image_identity_mismatch"),
+    ({"WB_TEST_LOCAL_MODE": "instrumented"}, "image_mode_mismatch"),
+    ({"WB_TEST_LOCAL_VERSION": "wine-10.0"}, "local_wine_version_floor"),
+    ({"WB_TEST_LOCAL_VERSION": "unknown"}, "local_wine_version_invalid"),
+])
+def test_local_image_admission_refuses_mismatch(launcher, overrides, reason):
+    result = launcher.run("--local-image", LOCAL_IMAGE, "--source-revision", SOURCE, overrides=overrides)
+    assert result.returncode != 0 and "stage=" + reason in result.stderr
+    assert up_calls(launcher) == []
+    assert not launcher.provider()["containers"]
+    assert not launcher.provider()["volumes"]
+    assert all(call[0] != "pull" for call in launcher.calls())
 
 
 def test_failed_volume_inventory_prevents_compose_start(launcher):
