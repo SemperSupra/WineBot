@@ -126,6 +126,10 @@ for mode in runtime instrumented; do
             < tests/qualification/candidate_runtime_probe.py >"$work/probe.log" 2>&1; then
             probe_failure "${mode}_${phase}" "$work/probe.log"
         fi
+        if [ "$phase" = health ]; then
+            [[ "$(grep -Fxc "WINE11_RECORDING_AUTHORITY mode=$mode result=pass" "$work/probe.log")" == 1 ]] || fail "${mode}_recording_authority_missing"
+            printf 'WINE11_RECORDING_AUTHORITY mode=%s config=disabled result=pass\n' "$mode"
+        fi
         sed -nE '/^WINE11_CANDIDATE_TRACE mode=(runtime|instrumented) result=pass$/p' "$work/probe.log"
         printf 'WINE11_CANDIDATE mode=%s phase=%s result=pass\n' "$mode" "$phase"
     done

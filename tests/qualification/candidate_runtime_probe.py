@@ -126,7 +126,8 @@ if PHASE == "health":
     # Product HTTP authority, not the separate synthetic encoder transport.
     # Run before the GUI journey and never issue an authorized recording start.
     status, before = request("/recording/health", READONLY)
-    assert status == 200 and isinstance(before["running"], bool)
+    # Both candidate images deliberately default to recording disabled.
+    assert status == 200 and before["status"] == "disabled" and before["running"] is False
     for action in ("start", "pause", "resume", "stop"):
         path = "/recording/" + action
         assert request(path, READONLY, {})[0] == 403
@@ -134,6 +135,9 @@ if PHASE == "health":
     if MODE == "runtime":
         for action in ("start", "resume"):
             assert request("/recording/" + action, TOKEN, {})[0] == 409
+    else:
+        for action in ("start", "pause", "resume", "stop"):
+            assert request("/recording/" + action, TOKEN, {})[0] == 400
     status, after = request("/recording/health", READONLY)
     assert status == 200
     assert (after["status"], after["running"], after.get("pid")) == (
