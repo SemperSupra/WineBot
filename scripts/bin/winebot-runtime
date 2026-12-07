@@ -246,6 +246,18 @@ if [[ $action == start ]]; then
   }
   trap finish_operation EXIT
   admission_open || fail admission_blocked
+  # Compose must not adopt a same-project container from an unexpected image
+  # or service. Validate exact identities before submitting any new workload.
+  existing=$(project_inventory) || fail project_inventory_unavailable
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || fail project_identity_unknown
+    identity=$(provider inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || fail project_identity_unknown
+    case "$identity" in
+      "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+      *) fail project_identity_mismatch ;;
+    esac
+  done <<<"$existing"
   declare -A mounts=()
   for variable in WINEBOT_PREFIX_VOLUME WINEBOT_HOME_VOLUME WINEBOT_CONFIG_VOLUME WINEBOT_USERDATA_VOLUME WINEBOT_ARTIFACT_VOLUME WINEBOT_SHARED_VOLUME; do
     admission_open || fail admission_blocked

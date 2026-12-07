@@ -300,6 +300,31 @@ def test_copied_config_in_another_private_root_does_not_share_authority(launcher
     assert launcher.provider() == before
 
 
+@pytest.mark.parametrize("mismatch", ["image", "service"])
+def test_start_refuses_unexpected_same_project_container(launcher, mismatch):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    state_path = Path(launcher.env["WB_TEST_PROVIDER"])
+    before = launcher.provider()
+    workload = next(item for item in before["containers"].values() if item["running"])
+    if mismatch == "image":
+        workload["image"] = IMAGE[:-1] + "1"
+    else:
+        workload["labels"]["com.docker.compose.service"] = "unexpected"
+    state_path.write_text(json.dumps(before))
+    previous_up = up_calls(launcher)
+    previous_calls = len(launcher.calls())
+    rejected = launcher.run()
+    assert rejected.returncode != 0
+    assert "stage=project_identity_mismatch" in rejected.stderr
+    assert up_calls(launcher) == previous_up
+    assert "WineBot ready:" not in rejected.stdout
+    assert launcher.provider()["volumes"] == before["volumes"]
+    assert launcher.provider()["containers"] == before["containers"]
+    for call in launcher.calls()[previous_calls:]:
+        assert call[0] not in ("stop", "kill", "exec")
+        assert not (call[0] == "compose" and "down" in call)
+
+
 def test_stop_persistence_failure_does_not_suppress_engine_termination(launcher):
     assert launcher.run("--image", IMAGE).returncode == 0
     stopped = launcher.run(action="stop", overrides={"WB_TEST_SYNC_FAIL": "1"})
