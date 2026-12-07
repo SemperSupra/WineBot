@@ -90,6 +90,11 @@ Critical path: settle #264 exact first failure and active image result, then con
 - P6 remains BLOCKED: eight unchanged mandatory pre-hardware gates are unchecked. Independent source/security, provider and architecture holds are unchanged; no publication, legacy Wine qualification, deployment or hardware authorization.
 
 
+## 2026-12-07 R121 incremental evidence delta
+
+- P1/P3/P7: exact integrated #250 `bc4494f5cbb536e53d64cbe7a89a7efcc3a0bed4` now 18/19 successful workflow records, no terminal failures. [Composite 47861862077/job 146777782779](https://github.com/SemperSupra/WineBot/actions/runs/47861862077/job/146777782779) actual public runner records Wine version floor, volume identity readiness, long soak, Openbox recovery and qualified composite. This is bounded exact-source container evidence, not complete production upgrade/rollback or physical HIL. [Dual-mode image 47861862097](https://github.com/SemperSupra/WineBot/actions/runs/47861862097) remains active; do not interrupt or duplicate it. The next critical-path admission correction is staged on the existing delivery line, pending terminal image evidence and unchanged source/runner admission; then qualify full-ID volume membership checks with positive restart and late-user negative controls. Trusted lifecycle and persistent-state rollback remain dependent on actual integrated effects.
+- P0: predecessor roadmap `8631448c73f36d6c7d3d2b3278587d6d92ba5b0e` remains 9/9 successful. Preserve exact historical scope and the unresolved security/provider/architecture holds; P6 remains BLOCKED with all eight mandatory gates unchecked.
+
 ## First bounded workcell: installer prefix inventory
 
 A source-only Go stdlib CLI captures deterministic quiesced Wine-prefix inventory before/after installation and emits a local delta. It does NOT record installer sequencing/process activity or reconstruct installers yet; these are subsequent workcells. It must avoid raw contents in output, avoid following symlinks, omit host root paths and reject traversal/duplicate manifest entries. Treat all outputs as potentially private: do not upload them from public GHA. Synthetic CI fixtures only.
