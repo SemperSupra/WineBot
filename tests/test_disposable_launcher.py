@@ -102,6 +102,14 @@ if args[:1] == ['ps']:
     if any(f.startswith('volume=') for f in filters):
         if os.environ.get('WB_TEST_INVENTORY_FAIL') == '1':
             done(42)
+        if os.environ.get('WB_TEST_LATE_VOLUME_USER') and not any(
+            item['name'] == 'late-fixture' for item in data['containers'].values()
+        ):
+            existing = next(item for item in data['containers'].values() if item['running'])
+            late_image = existing['image']
+            if os.environ['WB_TEST_LATE_VOLUME_USER'] == 'wrong-image':
+                late_image = late_image[:-1] + '1'
+            allocate('late-fixture', late_image, dict(existing['labels']), running=True)
         done(output='\n'.join(
             key for key, item in data['containers'].items()
             if item['labels'].get('com.docker.compose.service') == 'winebot'
@@ -320,6 +328,29 @@ def test_start_refuses_unexpected_same_project_container(launcher, mismatch):
     assert "WineBot ready:" not in rejected.stdout
     assert launcher.provider()["volumes"] == before["volumes"]
     assert launcher.provider()["containers"] == before["containers"]
+    for call in launcher.calls()[previous_calls:]:
+        assert call[0] not in ("stop", "kill", "exec")
+        assert not (call[0] == "compose" and "down" in call)
+
+
+@pytest.mark.parametrize(("late_kind", "reason"), [
+    ("same-image", "volume_user_not_preflighted"),
+    ("wrong-image", "foreign_volume_user"),
+])
+def test_start_refuses_late_same_project_volume_user(launcher, late_kind, reason):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    prior_up = up_calls(launcher)
+    previous_calls = len(launcher.calls())
+    rejected = launcher.run(overrides={"WB_TEST_LATE_VOLUME_USER": late_kind})
+    assert rejected.returncode != 0
+    assert "stage=" + reason in rejected.stderr
+    assert "WineBot ready:" not in rejected.stdout
+    assert up_calls(launcher) == prior_up
+    after = launcher.provider()
+    assert after["volumes"] == before["volumes"]
+    assert all(after["containers"][cid] == item for cid, item in before["containers"].items())
+    assert any(item["name"] == "late-fixture" and item["running"] for item in after["containers"].values())
     for call in launcher.calls()[previous_calls:]:
         assert call[0] not in ("stop", "kill", "exec")
         assert not (call[0] == "compose" and "down" in call)

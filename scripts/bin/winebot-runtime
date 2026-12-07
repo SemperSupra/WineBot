@@ -249,6 +249,7 @@ if [[ $action == start ]]; then
   # Compose must not adopt a same-project container from an unexpected image
   # or service. Validate exact identities before submitting any new workload.
   existing=$(project_inventory) || fail project_inventory_unavailable
+  declare -A admitted_cids=()
   while IFS= read -r cid; do
     [[ -n $cid ]] || continue
     [[ $cid =~ ^[0-9a-f]{64}$ ]] || fail project_identity_unknown
@@ -257,6 +258,7 @@ if [[ $action == start ]]; then
       "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
       *) fail project_identity_mismatch ;;
     esac
+    admitted_cids[$cid]=1
   done <<<"$existing"
   declare -A mounts=()
   for variable in WINEBOT_PREFIX_VOLUME WINEBOT_HOME_VOLUME WINEBOT_CONFIG_VOLUME WINEBOT_USERDATA_VOLUME WINEBOT_ARTIFACT_VOLUME WINEBOT_SHARED_VOLUME; do
@@ -268,11 +270,16 @@ if [[ $action == start ]]; then
     mount=$(provider volume inspect --format '{{.Mountpoint}}' "$volume")
     [[ $driver == local && ( $options == null || $options == '{}' ) && $mount == /* && $mount != / && -z ${mounts[$mount]:-} ]] || fail volume_alias_or_driver
     mounts[$mount]=1
-    inventory=$(provider ps -aq --filter "volume=$volume") || fail volume_user_inventory_unavailable
+    inventory=$(provider ps -aq --no-trunc --filter "volume=$volume") || fail volume_user_inventory_unavailable
     while IFS= read -r container; do
       [[ -n $container ]] || continue
-      project=$(provider inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container")
-      [[ $project == "$WINEBOT_PROJECT_NAME" ]] || fail foreign_volume_user
+      [[ $container =~ ^[0-9a-f]{64}$ ]] || fail volume_user_identity_unknown
+      identity=$(provider inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>/dev/null) || fail volume_user_identity_unknown
+      case "$identity" in
+        "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+        *) fail foreign_volume_user ;;
+      esac
+      [[ ${admitted_cids[$container]:-} == 1 ]] || fail volume_user_not_preflighted
     done <<<"$inventory"
   done
   admission_open || fail admission_blocked
