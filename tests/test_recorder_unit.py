@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from api.routers import recording
-
 from automation.recorder.models import Event, SessionManifest
 from automation.recorder.subtitles import SubtitleGenerator
 
