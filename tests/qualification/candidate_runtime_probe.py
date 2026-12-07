@@ -122,6 +122,29 @@ if MODE == "runtime":
 assert request("/health/runtime", "")[0] in (401, 403)
 assert request("/input/key", READONLY, {"keys": "must-not-be-delivered"})[0] == 403
 
+if PHASE == "health":
+    # Product HTTP authority, not the separate synthetic encoder transport.
+    # Run before the GUI journey and never issue an authorized recording start.
+    status, before = request("/recording/health", READONLY)
+    # Both candidate images deliberately default to recording disabled.
+    assert status == 200 and before["status"] == "disabled" and before["running"] is False
+    for action in ("start", "pause", "resume", "stop"):
+        path = "/recording/" + action
+        assert request(path, READONLY, {})[0] == 403
+        assert request(path, "", {})[0] == 401
+    if MODE == "runtime":
+        for action in ("start", "resume"):
+            assert request("/recording/" + action, TOKEN, {})[0] == 409
+    else:
+        for action in ("start", "pause", "resume", "stop"):
+            assert request("/recording/" + action, TOKEN, {})[0] == 400
+    status, after = request("/recording/health", READONLY)
+    assert status == 200
+    assert (after["status"], after["running"], after.get("pid")) == (
+        before["status"], before["running"], before.get("pid"),
+    ), "denied recording control changed observed recorder state"
+    print(f"WINE11_RECORDING_AUTHORITY mode={MODE} result=pass", flush=True)
+
 if PHASE == "journey":
     FILE.write_text("seed\n", encoding="utf-8")
     run("wine", "cmd", "/c", "echo", "winebot-candidate-engine")

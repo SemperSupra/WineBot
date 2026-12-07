@@ -1,6 +1,11 @@
 import json
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
+from api.routers import recording
 from automation.recorder.models import Event, SessionManifest
 from automation.recorder.subtitles import SubtitleGenerator
 
@@ -86,6 +91,31 @@ class TestSubtitles(unittest.TestCase):
             "Dialogue: 1,0:00:01.50,0:00:04.50,Overlay,,0,0,0,,{\\pos(100,100)}Note",
             ass,
         )
+
+
+class TestRecordingHealth(unittest.TestCase):
+    def test_enabled_session_without_pid_is_idle(self):
+        with tempfile.TemporaryDirectory() as session_dir:
+            with patch.dict(os.environ, {"WINEBOT_RECORD": "1"}), patch.object(
+                recording, "read_session_dir", return_value=session_dir
+            ):
+                observed = recording.recording_health()
+        self.assertEqual(observed["status"], "idle")
+        self.assertFalse(observed["running"])
+        self.assertIsNone(observed["pid"])
+
+    def test_enabled_session_reads_pid_file_not_directory(self):
+        # A live local process is only a PID-file/health oracle, not a recorder.
+        with tempfile.TemporaryDirectory() as session_dir:
+            Path(session_dir, "recorder.pid").write_text(str(os.getpid()), encoding="utf-8")
+            Path(session_dir, "recorder.state").write_text("recording", encoding="utf-8")
+            with patch.dict(os.environ, {"WINEBOT_RECORD": "1"}), patch.object(
+                recording, "read_session_dir", return_value=session_dir
+            ):
+                observed = recording.recording_health()
+        self.assertEqual(observed["pid"], os.getpid())
+        self.assertTrue(observed["running"])
+        self.assertEqual(observed["status"], "recording")
 
 
 if __name__ == "__main__":

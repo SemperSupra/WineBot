@@ -904,8 +904,7 @@ def recording_health():
     Returns recorder status, PID, video stats, and uptime.
     Used by compose health checks and sidecar monitoring (winebot-cv).
     """
-    from api.utils.files import read_pid as _read_pid
-    from api.utils.files import recorder_running, recorder_state
+    from api.utils.files import recorder_pid, recorder_running, recorder_state
 
     session_dir = read_session_dir()
     enabled = os.getenv("WINEBOT_RECORD", "0") == "1"
@@ -918,7 +917,7 @@ def recording_health():
 
     running = recorder_running(session_dir)
     state = recorder_state(session_dir)
-    pid = _read_pid(session_dir)
+    pid = recorder_pid(session_dir)
 
     # Find video file info
     video_info = {}
