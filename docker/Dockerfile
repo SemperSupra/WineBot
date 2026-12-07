@@ -1,11 +1,12 @@
-# Pinned to digest-based Debian Trixie base published by .github/workflows/base-image.yml.
-ARG BASE_IMAGE=ghcr.io/sempersupra/winebot-base:base-2026-05-04
+# Build the pinned Wine 11 recipe with scripts/ci/build-wine11-base.sh.
+ARG BASE_IMAGE=winebot-base:wine11-ci
+ARG TOOL_BUILDER_BASE_IMAGE=debian@sha256:cedb1ef40439206b673ee8b33a46a03a0c9fa90bf3732f54704f99cb061d2c5a
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG SOURCE_REPO="https://github.com/SemperSupra/WineBot"
 
 # --- Stage 1: Tool Builders (Parallel) ---
-FROM debian:trixie-slim AS tool-base
+FROM ${TOOL_BUILDER_BASE_IMAGE} AS tool-base
 RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY windows-tools/download_tool.sh /download_tool.sh
 
@@ -44,6 +45,7 @@ RUN bash /download_tool.sh "WinInspect" \
 # --- Stage 2: Base System (From pre-built base) ---
 FROM ${BASE_IMAGE} AS base-system
 ARG BASE_IMAGE
+RUN wine --version | grep -Eq '^wine-(1[1-9]|[2-9][0-9]|[1-9][0-9]{2})[.]'
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Common Setup (Structure & User) - Ensure winebot user exists with correct UID
