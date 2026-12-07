@@ -24,12 +24,21 @@ run_launcher() {
     fi
 }
 inventory() { docker ps -aq --no-trunc --filter "label=com.docker.compose.project=winebot-$1"; }
+require_empty_project() {
+    local found
+    found=$(inventory "$1") || fail inventory_unavailable
+    [[ -z $found ]] || fail unexpected_project
+}
 unused() {
     local instance=$1 suffix
-    [[ -z $(inventory "$instance") ]] || fail occupied_project
-    [[ -z $(docker ps -aq --filter "name=^/winebot-$instance-control-") ]] || fail occupied_marker
-    for suffix in prefix home config userdata artifacts shared; do
-        if docker volume inspect "winebot-$instance-$suffix" >/dev/null 2>&1; then fail occupied_volume; fi
+    local found volumes
+    found=$(inventory "$instance") || fail inventory_unavailable
+    [[ -z $found ]] || fail occupied_project
+    found=$(docker ps -aq --filter "name=^/winebot-$instance-control-") || fail marker_inventory_unavailable
+    [[ -z $found ]] || fail occupied_marker
+    volumes=$(docker volume ls --format '{{.Name}}') || fail volume_inventory_unavailable
+    for suffix in prefix home config userdata artifact shared; do
+        if grep -Fxq "winebot-$instance-$suffix" <<<"$volumes"; then fail occupied_volume; fi
     done
 }
 deny() {
@@ -44,7 +53,8 @@ for suffix in m s i; do unused "$name-$suffix"; done
 deny image_mode_mismatch start --name "$name-m" --local-image "$image" --source-revision "$source_sha" --mode "$other"
 deny local_image_identity_mismatch start --name "$name-s" --local-image "$image" --source-revision "$wrong_source" --mode "$mode"
 missing="sha256:$(printf '%064d' 0)"
-if docker image inspect "$missing" >/dev/null 2>&1; then fail occupied_negative_image; fi
+images=$(docker image ls --no-trunc --quiet) || fail image_inventory_unavailable
+if grep -Fxq "$missing" <<<"$images"; then fail occupied_negative_image; fi
 deny local_image_unavailable start --name "$name-i" --local-image "$missing" --source-revision "$source_sha" --mode "$mode"
 for suffix in m s i; do unused "$name-$suffix"; done
 unused "$name"
@@ -58,28 +68,35 @@ workload() {
 }
 volume_receipt() {
     local suffix
-    for suffix in prefix home config userdata artifacts shared; do
-        docker volume inspect --format '{{.Name}} {{.Driver}} {{.Mountpoint}} {{.CreatedAt}}' "$project-$suffix"
+    for suffix in prefix home config userdata artifact shared; do
+        docker volume inspect --format '{{.Name}} {{.Driver}} {{.Mountpoint}} {{.CreatedAt}}' "$project-$suffix" || return 1
     done
 }
 cid=$(workload)
-before=$(volume_receipt)
+before=$(volume_receipt) || fail volume_receipt_unavailable
 fixture=winebot-synthetic-launcher-restart-v1
 docker exec "$cid" sh -c 'printf "%s" "$1" > /userdata/launcher-qualification.txt && sync /userdata/launcher-qualification.txt' sh "$fixture" >/dev/null 2>&1 || fail write_fixture
 run_launcher stop stop --name "$name"
-[[ -z $(inventory "$name") && $(volume_receipt) == "$before" ]] || fail stop_retention
+require_empty_project "$name"
+after=$(volume_receipt) || fail volume_receipt_unavailable
+[[ $after == "$before" ]] || fail stop_retention
 # Create only a never-started synthetic foreign volume user. Do not terminate it through the launcher.
 foreign=$(docker create --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount "type=volume,source=$project-userdata,target=/probe,readonly" --entrypoint /bin/true "$image" 2>"$work/foreign.log") || fail foreign_fixture
 [[ $foreign =~ ^[0-9a-f]{64}$ ]] || fail foreign_identity
 deny foreign_volume_user start --name "$name"
-[[ -z $(inventory "$name") && $(volume_receipt) == "$before" && $(docker inspect --format '{{.State.Running}}' "$foreign") == false ]] || fail foreign_denial_effect
+require_empty_project "$name"
+after=$(volume_receipt) || fail volume_receipt_unavailable
+[[ $after == "$before" && $(docker inspect --format '{{.State.Running}}' "$foreign") == false ]] || fail foreign_denial_effect
 # Remove only the exact disposable test container created above; never a volume.
 docker rm "$foreign" >/dev/null 2>&1 || fail foreign_fixture_retirement
 run_launcher restart start --name "$name"
 next=$(workload)
-[[ $next != "$cid" && $(volume_receipt) == "$before" ]] || fail restart_identity
+after=$(volume_receipt) || fail volume_receipt_unavailable
+[[ $next != "$cid" && $after == "$before" ]] || fail restart_identity
 [[ $(docker exec "$next" cat /userdata/launcher-qualification.txt) == "$fixture" ]] || fail retained_bytes
 run_launcher final_stop stop --name "$name"
-[[ -z $(inventory "$name") && $(volume_receipt) == "$before" ]] || fail final_retention
+require_empty_project "$name"
+after=$(volume_receipt) || fail volume_receipt_unavailable
+[[ $after == "$before" ]] || fail final_retention
 # Keep synthetic external volumes and private control receipts until disposable runner retirement.
 printf 'WINE11_LAUNCHER mode=%s stage=offline_lifecycle result=pass\n' "$mode"
