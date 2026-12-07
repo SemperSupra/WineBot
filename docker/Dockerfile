@@ -90,6 +90,13 @@ RUN pip3 install --break-system-packages --no-cache-dir -r /tmp/requirements-rel
 
 # --- Stage 2.6: Base Logic (Code Foundation) ---
 FROM base-core AS base-logic
+# The shared entrypoint launches Openbox and tint2 in headless and interactive modes.
+# Keep their dependencies and checked-in configuration in every runtime intent.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openbox tint2 x11-xserver-utils \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY docker/openbox/ /etc/xdg/openbox/
+COPY docker/tint2/tint2rc /etc/xdg/tint2/tint2rc
 # Copy application code
 COPY automation /automation
 COPY scripts /scripts
@@ -146,10 +153,8 @@ COPY --from=hook-dll-builder /opt/winebot/hooks /opt/winebot/hooks
 # --- Stage 3: Base Interactive ---
 FROM base-ready AS base-interactive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openbox x11vnc novnc websockify tint2 x11-xserver-utils \
+    x11vnc novnc websockify \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
-COPY docker/openbox/ /etc/xdg/openbox/
-COPY docker/tint2/tint2rc /etc/xdg/tint2/tint2rc
 
 # --- Final Intents ---
 
