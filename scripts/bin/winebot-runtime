@@ -208,6 +208,14 @@ require_owner() {
   create_marker owner >/dev/null || true
   load_marker owner || fail owner_mismatch
 }
+# Owner reservation is a daemon-retained immutable image witness, not a
+# generation fence or protection against another privileged Docker admin.
+owner_image_identity() {
+  local actual
+  actual=$(provider inspect --format '{{.Image}}' "$marker_id" 2>/dev/null) || return 1
+  [[ $actual =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\\n' "$actual"
+}
 admission_open() {
   local rc
   [[ ! -e $private_stop && ! -e $private_block ]] || return 1
@@ -227,9 +235,9 @@ terminate_project() {
   while IFS= read -r cid; do
     [[ -n $cid ]] || continue
     if [[ ! $cid =~ ^[0-9a-f]{64}$ ]]; then termination_failed=1; continue; fi
-    identity=$(provider inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || { termination_failed=1; continue; }
+    identity=$(provider inspect --format '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || { termination_failed=1; continue; }
     case "$identity" in
-      "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+      "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
       *) termination_failed=1; continue ;;
     esac
     running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
@@ -301,6 +309,8 @@ if [[ $action == start ]]; then
   fi
   [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
   require_owner || fail control_owner_unavailable
+  scope_image_id=$(owner_image_identity) || fail owner_image_identity_unknown
+  [[ $scope_image_id == "$resolved_image_id" ]] || fail owner_image_identity_mismatch
   operation_id=$(create_marker operation) || fail operation_reserved_or_unknown
   [[ $operation_id =~ ^[0-9a-f]{64}$ ]] || fail operation_reservation_unknown
   release_operation=1
@@ -323,9 +333,9 @@ if [[ $action == start ]]; then
   while IFS= read -r cid; do
     [[ -n $cid ]] || continue
     [[ $cid =~ ^[0-9a-f]{64}$ ]] || fail project_identity_unknown
-    identity=$(provider inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || fail project_identity_unknown
+    identity=$(provider inspect --format '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || fail project_identity_unknown
     case "$identity" in
-      "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+      "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
       *) fail project_identity_mismatch ;;
     esac
     admitted_cids[$cid]=1
@@ -344,9 +354,9 @@ if [[ $action == start ]]; then
     while IFS= read -r container; do
       [[ -n $container ]] || continue
       [[ $container =~ ^[0-9a-f]{64}$ ]] || fail volume_user_identity_unknown
-      identity=$(provider inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>/dev/null) || fail volume_user_identity_unknown
+      identity=$(provider inspect --format '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>/dev/null) || fail volume_user_identity_unknown
       case "$identity" in
-        "$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+        "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
         *) fail foreign_volume_user ;;
       esac
       [[ ${admitted_cids[$container]:-} == 1 ]] || fail volume_user_not_preflighted
@@ -388,6 +398,13 @@ elif [[ $action == stop ]]; then
     # already prevents its later admission; no ownership is fabricated.
     block_admission
     fail stop_owner_unavailable_admission_blocked
+  fi
+  # Resolve the original immutable scope from the owner reservation, not
+  # from a newly pulled or re-tagged image. No image pull during STOP.
+  scope_image_id=$(owner_image_identity) || { block_admission; fail owner_image_identity_unknown; }
+  if [[ $local_image == 1 && $scope_image_id != "$WINEBOT_RUNTIME_IMAGE" ]]; then
+    block_admission
+    fail owner_image_identity_mismatch
   fi
   stop_marker_failed=0
   if ! load_marker stop; then

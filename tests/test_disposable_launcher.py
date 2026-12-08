@@ -155,6 +155,13 @@ if args[:1] == ['inspect']:
             labels.get('io.winebot.control.location', ''),
             str(item['running']).lower(),
         ]))
+    if template == '{{.Image}}':
+        done(output=item['actual_image'])
+    if '{{.Image}}' in template and '.Config.Image' in template:
+        done(output=' '.join([
+            item['actual_image'], item['image'], labels.get('com.docker.compose.project', ''),
+            labels.get('com.docker.compose.service', ''),
+        ]))
     if '{{.Image}}' in template:
         done(output=' '.join([
             item['actual_image'], labels.get('com.docker.compose.project', ''),
@@ -390,7 +397,7 @@ def test_copied_config_in_another_private_root_does_not_share_authority(launcher
     assert launcher.provider() == before
 
 
-@pytest.mark.parametrize("mismatch", ["image", "service"])
+@pytest.mark.parametrize("mismatch", ["image", "actual-image", "service"])
 def test_start_refuses_unexpected_same_project_container(launcher, mismatch):
     assert launcher.run("--image", IMAGE).returncode == 0
     state_path = Path(launcher.env["WB_TEST_PROVIDER"])
@@ -398,6 +405,8 @@ def test_start_refuses_unexpected_same_project_container(launcher, mismatch):
     workload = next(item for item in before["containers"].values() if item["running"])
     if mismatch == "image":
         workload["image"] = IMAGE[:-1] + "1"
+    elif mismatch == "actual-image":
+        workload["actual_image"] = "sha256:" + "d" * 64
     else:
         workload["labels"]["com.docker.compose.service"] = "unexpected"
     state_path.write_text(json.dumps(before))
@@ -436,6 +445,37 @@ def test_start_refuses_late_same_project_volume_user(launcher, late_kind, reason
     for call in launcher.calls()[previous_calls:]:
         assert call[0] not in ("stop", "kill", "exec")
         assert not (call[0] == "compose" and "down" in call)
+
+
+def test_start_refuses_owner_image_drift(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    marker = next(item for item in before["containers"].values()
+                  if item["labels"].get("io.winebot.control.kind") == "owner")
+    marker["actual_image"] = "sha256:" + "d" * 64
+    Path(launcher.env["WB_TEST_PROVIDER"]).write_text(json.dumps(before))
+    prior_up = up_calls(launcher)
+    rejected = launcher.run()
+    assert rejected.returncode != 0 and "stage=owner_image_identity_mismatch" in rejected.stderr
+    assert up_calls(launcher) == prior_up
+    assert launcher.provider() == before
+
+
+def test_stop_refuses_wrong_actual_image_despite_matching_requested_reference(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    cid = next(key for key, item in before["containers"].items() if item["running"])
+    before["containers"][cid]["actual_image"] = "sha256:" + "d" * 64
+    Path(launcher.env["WB_TEST_PROVIDER"]).write_text(json.dumps(before))
+    prior_calls = len(launcher.calls())
+    rejected = launcher.run(action="stop")
+    assert rejected.returncode != 0 and "stage=termination_unknown_restart_blocked" in rejected.stderr
+    assert launcher.provider()["containers"][cid] == before["containers"][cid]
+    assert launcher.provider()["volumes"] == before["volumes"]
+    for call in launcher.calls()[prior_calls:]:
+        assert not (call[0] in ("stop", "kill", "exec") and cid in call)
+        assert not (call[0] == "compose" and "down" in call)
+    assert "stage=admission_blocked" in launcher.run().stderr
 
 
 def test_stop_persistence_failure_does_not_suppress_engine_termination(launcher):
