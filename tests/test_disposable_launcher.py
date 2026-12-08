@@ -54,6 +54,17 @@ def allocate(name, image, labels, running=False):
         'actual_image': image if image.startswith('sha256:') else 'sha256:' + 'c' * 64,
     }
     return identity
+def replace_reservation(phase):
+    fault = os.environ.get('WB_TEST_RESERVATION_REPLACE', '')
+    if not fault.endswith(':' + phase):
+        return
+    kind = fault.split(':', 1)[0]
+    key = next((key for key, item in data['containers'].items()
+                if item['labels'].get('io.winebot.control.kind') == kind), None)
+    if key is not None and not data.get('reservation_replaced'):
+        item = data['containers'].pop(key)
+        new_key = allocate(item['name'], item['image'], dict(item['labels']))
+        data['reservation_replaced'] = new_key
 if args[:2] == ['compose', 'version'] or args[:1] == ['pull']:
     done()
 if args[:2] == ['image', 'inspect']:
@@ -98,6 +109,7 @@ if args[:2] == ['volume', 'create']:
     data['volumes'].setdefault(args[-1], {})
     done(output=args[-1])
 if args[:2] == ['volume', 'inspect']:
+    replace_reservation('before')
     if args[-1] not in data['volumes']:
         done(1)
     if '--format' in args:
@@ -239,6 +251,7 @@ if args[:1] == ['compose']:
             allocate(project + '-unexpected', config['WINEBOT_RUNTIME_IMAGE'], labels, running=True)
         if os.environ.get('WB_TEST_STARTED_SCOPE') == 'not-running':
             data['containers'][cid]['running'] = False
+        replace_reservation('after')
         done()
     if 'down' in args:
         data['containers'] = {
@@ -706,6 +719,25 @@ def test_readiness_service_failure_is_closed_and_never_echoed(readiness, monkeyp
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+@pytest.mark.parametrize("kind", ["owner", "operation"])
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_start_refuses_replaced_reservation(launcher, kind, phase):
+    rejected = launcher.run("--image", IMAGE, overrides={
+        "WB_TEST_RESERVATION_REPLACE": kind + ":" + phase,
+    })
+    assert rejected.returncode != 0
+    assert "stage=reservation_continuity_unknown_restart_blocked" in rejected.stderr
+    assert "WineBot ready:" not in rejected.stdout
+    state = launcher.provider()
+    replacement = state["reservation_replaced"]
+    assert replacement in state["containers"]
+    assert (launcher.config().parent / "admission.blocked").is_dir()
+    assert len(up_calls(launcher)) == (1 if phase == "after" else 0)
+    assert not any(call[0] in ("stop", "kill", "exec", "rm") for call in launcher.calls())
+    assert not any(call[0] == "compose" and "down" in call for call in launcher.calls())
+    assert "stage=admission_blocked" in launcher.run().stderr
 
 
 @pytest.mark.parametrize("mismatch", [

@@ -309,6 +309,7 @@ if [[ $action == start ]]; then
   fi
   [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
   require_owner || fail control_owner_unavailable
+  owner_reservation_id=$marker_id
   scope_image_id=$(owner_image_identity) || fail owner_image_identity_unknown
   [[ $scope_image_id == "$resolved_image_id" ]] || fail owner_image_identity_mismatch
   operation_id=$(create_marker operation) || fail operation_reserved_or_unknown
@@ -325,6 +326,22 @@ if [[ $action == start ]]; then
     exit "$rc"
   }
   trap finish_operation EXIT
+  # The exact daemon IDs are continuity witnesses, not atomic fences against
+  # privileged engine administrators. Never adopt a replacement reservation.
+  verify_reservations() {
+    load_marker owner && [[ $marker_id == "$owner_reservation_id" ]] &&
+      [[ $(owner_image_identity) == "$scope_image_id" ]] &&
+      load_marker operation && [[ $marker_id == "$operation_id" ]] &&
+      [[ $(owner_image_identity) == "$scope_image_id" ]]
+  }
+  require_reservations() {
+    if ! verify_reservations; then
+      release_operation=0
+      block_admission
+      fail reservation_continuity_unknown_restart_blocked
+    fi
+  }
+  require_reservations
   admission_open || fail admission_blocked
   # Compose must not adopt a same-project container from an unexpected image
   # or service. Validate exact identities before submitting any new workload.
@@ -367,6 +384,7 @@ if [[ $action == start ]]; then
       [[ ${admitted_cids[$container]:-} == 1 ]] || fail volume_user_not_preflighted
     done <<<"$inventory"
   done
+  require_reservations
   admission_open || fail admission_blocked
   # Once submitted, a crash/error may leave external effects. Retain the
   # reservation and block automatic replay rather than guessing completion.
@@ -375,9 +393,11 @@ if [[ $action == start ]]; then
   if [[ $local_image == 1 ]]; then up_options=(--pull never --no-build); fi
   if ! "${compose[@]}" up "${up_options[@]}" -d --wait --wait-timeout 360; then
     block_admission
+    require_reservations
     terminate_project || true
     fail runtime_start_failed
   fi
+  require_reservations
   if ! admission_open; then
     block_admission
     terminate_project || true
@@ -387,6 +407,7 @@ if [[ $action == start ]]; then
     block_admission
     fail started_scope_unknown_restart_blocked
   fi
+  require_reservations
   if ! admission_open; then
     block_admission
     terminate_project || true
