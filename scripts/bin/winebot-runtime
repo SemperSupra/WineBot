@@ -329,7 +329,7 @@ if [[ $action == start ]]; then
   # Compose must not adopt a same-project container from an unexpected image
   # or service. Validate exact identities before submitting any new workload.
   existing=$(project_inventory) || fail project_inventory_unavailable
-  declare -A admitted_cids=()
+  declare -A admitted_cids=() admitted_services=()
   while IFS= read -r cid; do
     [[ -n $cid ]] || continue
     [[ $cid =~ ^[0-9a-f]{64}$ ]] || fail project_identity_unknown
@@ -338,6 +338,11 @@ if [[ $action == start ]]; then
       "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
       *) fail project_identity_mismatch ;;
     esac
+    # Compose must not adopt a duplicate known service even if both CIDs
+    # have the expected image and project labels. Refuse before touching volumes.
+    service=${identity##* }
+    [[ -z ${admitted_services[$service]:-} ]] || fail project_service_duplicate
+    admitted_services[$service]=1
     admitted_cids[$cid]=1
   done <<<"$existing"
   declare -A mounts=()

@@ -424,6 +424,32 @@ def test_start_refuses_unexpected_same_project_container(launcher, mismatch):
         assert not (call[0] == "compose" and "down" in call)
 
 
+@pytest.mark.parametrize("service", ["winebot", "ingress", "state-init"])
+def test_start_refuses_duplicate_preexisting_service_before_volume_or_compose(launcher, service):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    source = next(item for item in before["containers"].values()
+                  if item["labels"].get("com.docker.compose.service") == service)
+    duplicate_cid = "f" * 64
+    assert duplicate_cid not in before["containers"]
+    before["containers"][duplicate_cid] = dict(source, name="duplicate-fixture")
+    Path(launcher.env["WB_TEST_PROVIDER"]).write_text(json.dumps(before))
+    previous_up = up_calls(launcher)
+    previous_calls = len(launcher.calls())
+    rejected = launcher.run()
+    assert rejected.returncode != 0
+    assert "stage=project_service_duplicate" in rejected.stderr
+    assert "WineBot ready:" not in rejected.stdout
+    assert up_calls(launcher) == previous_up
+    after = launcher.provider()
+    assert after["containers"] == before["containers"]
+    assert after["volumes"] == before["volumes"]
+    for call in launcher.calls()[previous_calls:]:
+        assert call[0] not in ("stop", "kill", "exec", "volume")
+        assert not (call[0] == "compose" and "down" in call)
+        assert not (call[0] == "rm" and duplicate_cid in call)
+
+
 @pytest.mark.parametrize(("late_kind", "reason"), [
     ("same-image", "volume_user_not_preflighted"),
     ("wrong-image", "foreign_volume_user"),
