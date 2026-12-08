@@ -61,6 +61,20 @@ class DisposableAppBundleSourceTests(unittest.TestCase):
         self.assertNotIn("    build:", source)
         self.assertNotIn("actions/upload-artifact@", source)
 
+    def test_disposable_initializer_mounts_never_copy_image_state(self):
+        source = (ROOT / "compose/disposable.yml").read_text(encoding="utf-8")
+        init = source.split("  state-init:\n", 1)[1].split("\n  winebot:\n", 1)[0]
+        mounts = init.split("    volumes:\n", 1)[1].splitlines()
+        expected = []
+        for name in ("prefix", "home", "config", "userdata", "artifacts", "shared"):
+            expected.extend([
+                "      - type: volume",
+                f"        source: {name}",
+                f"        target: /state/{name}",
+                "        volume: {nocopy: true}",
+            ])
+        self.assertEqual(mounts, expected)
+
     def test_live_resource_envelope_is_explicit_and_rechecked(self):
         compose = (ROOT / "compose/layered.yml").read_text(encoding="utf-8")
         script = (ROOT / "scripts/ci/qualify-mvp-windows-workloads.sh").read_text(
