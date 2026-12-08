@@ -130,7 +130,8 @@ for mode in runtime instrumented; do
                 if [ "$1" = default ]; then
                     cmp /scripts/layers/prepare-state.sh /copyup-witness/layers/prepare-state.sh
                 else
-                    test -z "$(find /copyup-witness -mindepth 1 -maxdepth 1 -print -quit)"
+                    entries="$(find /copyup-witness -mindepth 1 -maxdepth 1 -print -quit)" || exit 1
+                    test -z "$entries"
                 fi
             ' sh "$variant" || fail "${mode}_copyup_${variant}"
         docker rm "$witness" >/dev/null || fail copyup_retirement
