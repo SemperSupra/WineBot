@@ -214,7 +214,7 @@ owner_image_identity() {
   local actual
   actual=$(provider inspect --format '{{.Image}}' "$marker_id" 2>/dev/null) || return 1
   [[ $actual =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-  printf '%s\\n' "$actual"
+  printf '%s\n' "$actual"
 }
 admission_open() {
   local rc
