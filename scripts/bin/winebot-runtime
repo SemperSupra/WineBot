@@ -257,23 +257,23 @@ terminate_project() {
 # Verify the actual image ID, not only the requested Config.Image string.
 # Unknown scope stays blocked; do not use a broad cleanup against it.
 verify_started_project() {
-  local inventory cid identity actual project service running
+  local inventory cid identity actual project service running health exit_code
   local -A seen=()
   inventory=$(project_inventory) || return 1
   while IFS= read -r cid; do
     [[ -n $cid ]] || continue
     [[ $cid =~ ^[0-9a-f]{64}$ ]] || return 1
-    identity=$(provider inspect --format '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}}' "$cid" 2>/dev/null) || return 1
-    read -r actual project service running <<<"$identity"
+    identity=$(provider inspect --format '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}}' "$cid" 2>/dev/null) || return 1
+    read -r actual project service running health exit_code <<<"$identity"
     [[ $actual == "$resolved_image_id" && $project == "$WINEBOT_PROJECT_NAME" ]] || return 1
-    case "$service:$running" in
-      winebot:true|ingress:true|state-init:false) ;;
+    case "$service:$running:$health:$exit_code" in
+      winebot:true:healthy:0|ingress:true:healthy:0|state-init:false:none:0) ;;
       *) return 1 ;;
     esac
     [[ -z ${seen[$service]:-} ]] || return 1
     seen[$service]=1
   done <<<"$inventory"
-  [[ ${seen[winebot]:-} == 1 ]]
+  [[ ${seen[winebot]:-} == 1 && ${seen[ingress]:-} == 1 && ${seen[state-init]:-} == 1 ]]
 }
 
 if [[ $action == start ]]; then

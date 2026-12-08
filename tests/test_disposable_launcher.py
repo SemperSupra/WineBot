@@ -159,6 +159,8 @@ if args[:1] == ['inspect']:
         done(output=' '.join([
             item['actual_image'], labels.get('com.docker.compose.project', ''),
             labels.get('com.docker.compose.service', ''), str(item['running']).lower(),
+            item.get('health', 'healthy' if item['running'] else 'none'),
+            str(item.get('exit_code', 0)),
         ]))
     if '.Config.Image' in template:
         done(output=' '.join([
@@ -205,6 +207,25 @@ if args[:1] == ['compose']:
         labels = {'com.docker.compose.project': project, 'com.docker.compose.service': 'winebot'}
         cid = existing[0] if existing else allocate(
             project + '-winebot-1', config['WINEBOT_RUNTIME_IMAGE'], labels, running=True)
+        for service in ('ingress', 'state-init'):
+            if not any(item['labels'].get('com.docker.compose.project') == project
+                       and item['labels'].get('com.docker.compose.service') == service
+                       for item in data['containers'].values()):
+                allocate(project + '-' + service + '-1', config['WINEBOT_RUNTIME_IMAGE'],
+                         dict(labels, **{'com.docker.compose.service': service}),
+                         running=service == 'ingress')
+        scope_fault = os.environ.get('WB_TEST_STARTED_SCOPE')
+        if scope_fault in ('missing-ingress', 'missing-init', 'failed-init', 'unhealthy-ingress'):
+            service = 'ingress' if scope_fault.endswith('ingress') else 'state-init'
+            target = next(key for key, item in data['containers'].items()
+                          if item['labels'].get('com.docker.compose.project') == project
+                          and item['labels'].get('com.docker.compose.service') == service)
+            if scope_fault.startswith('missing-'):
+                del data['containers'][target]
+            elif scope_fault == 'failed-init':
+                data['containers'][target]['exit_code'] = 1
+            else:
+                data['containers'][target]['health'] = 'unhealthy'
         if os.environ.get('WB_TEST_STARTED_SCOPE') == 'wrong-actual-image':
             data['containers'][cid]['actual_image'] = 'sha256:' + 'd' * 64
         if os.environ.get('WB_TEST_STARTED_SCOPE') == 'duplicate-service':
@@ -621,7 +642,10 @@ def test_readiness_service_failure_is_closed_and_never_echoed(readiness, monkeyp
     assert captured.err == ""
 
 
-@pytest.mark.parametrize("mismatch", ["wrong-actual-image", "duplicate-service", "not-running"])
+@pytest.mark.parametrize("mismatch", [
+    "wrong-actual-image", "duplicate-service", "not-running", "missing-ingress",
+    "missing-init", "failed-init", "unhealthy-ingress",
+])
 def test_unverified_started_scope_does_not_grant_ready_or_retry(launcher, mismatch):
     result = launcher.run("--image", IMAGE, overrides={"WB_TEST_STARTED_SCOPE": mismatch})
     assert result.returncode != 0
