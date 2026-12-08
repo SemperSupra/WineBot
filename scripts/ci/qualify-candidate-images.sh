@@ -20,11 +20,15 @@ for script in scripts/bin/winebot-runtime scripts/ci/qualify-candidate-images.sh
 done
 work="$(mktemp -d)"
 created_volumes=()
+copyup_containers=()
 project=""
 cleanup() {
     if [ -n "$project" ]; then
         docker compose -p "$project" -f compose/disposable.yml down --remove-orphans >/dev/null 2>&1 || true
     fi
+    for container in "${copyup_containers[@]}"; do
+        docker rm "$container" >/dev/null 2>&1 || true
+    done
     for volume in "${created_volumes[@]}"; do
         docker volume rm "$volume" >/dev/null 2>&1 || true
     done
@@ -105,6 +109,46 @@ for mode in runtime instrumented; do
     done
     compose=(docker compose -p "$project" -f compose/disposable.yml)
     "${compose[@]}" config --quiet >/dev/null 2>&1 || fail compose_contract
+    # Paired create-only control: use a known public image file, never user data.
+    # The observer also uses nocopy, so it cannot populate either test volume.
+    for variant in default blocked; do
+        volume="$project-copyup-$variant"
+        if docker volume inspect "$volume" >/dev/null 2>&1; then fail occupied_copyup_volume; fi
+        docker volume create "$volume" >/dev/null || fail create_copyup_volume
+        created_volumes+=("$volume")
+        mount="type=volume,source=$volume,target=/scripts"
+        if [ "$variant" = blocked ]; then mount="$mount,volume-nocopy"; fi
+        witness="$(docker create --network none --read-only --cap-drop ALL \
+            --mount "$mount" --entrypoint /bin/true "$WINEBOT_RUNTIME_IMAGE")" || fail copyup_create
+        [[ "$witness" =~ ^[0-9a-f]{64}$ ]] || fail copyup_identity
+        copyup_containers+=("$witness")
+        [ "$(docker inspect --format '{{.State.Status}}' "$witness")" = created ] || fail copyup_not_created
+        docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --mount "type=volume,source=$volume,target=/copyup-witness,readonly,volume-nocopy" \
+            --entrypoint /bin/sh "$WINEBOT_RUNTIME_IMAGE" -ec '
+                if [ "$1" = default ]; then
+                    cmp /scripts/layers/prepare-state.sh /copyup-witness/layers/prepare-state.sh
+                else
+                    test -z "$(find /copyup-witness -mindepth 1 -maxdepth 1 -print -quit)"
+                fi
+            ' sh "$variant" || fail "${mode}_copyup_${variant}"
+        docker rm "$witness" >/dev/null || fail copyup_retirement
+    done
+    copyup_containers=()
+    printf 'WINE11_CANDIDATE mode=%s stage=copyup_create_control result=pass\n' "$mode"
+    # Check the resolved production Compose contract independently of YAML spelling.
+    "${compose[@]}" config --format json | python3 -c '
+import json, sys
+mounts = json.load(sys.stdin)["services"]["state-init"]["volumes"]
+names = ("prefix", "home", "config", "userdata", "artifacts", "shared")
+expected = {(name, "/state/" + name) for name in names}
+actual = {(mount["source"], mount["target"]) for mount in mounts
+          if mount.get("type") == "volume" and mount.get("volume", {}).get("nocopy") is True}
+if len(mounts) != len(names) or actual != expected:
+    sys.exit(1)
+' || fail "${mode}_initializer_resolved_nocopy"
+    printf 'WINE11_CANDIDATE mode=%s stage=initializer_resolved_nocopy result=pass\n' "$mode"
     if ! "${compose[@]}" up --no-build --detach --wait --wait-timeout 240 >"$work/start.log" 2>&1; then
         "${compose[@]}" logs --no-color --tail 200 winebot 2>&1 |
             docker run --rm -i --network none --read-only --cap-drop ALL \
@@ -216,6 +260,6 @@ for mode in runtime instrumented; do
 done
 
 cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","paired-create-only-copyup-control","resolved-initializer-nocopy","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
 EOF
 printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"
