@@ -139,6 +139,8 @@ if args[:1] == ['ps']:
             key for key, item in data['containers'].items()
             if item['labels'].get('com.docker.compose.service') == 'winebot'
         ))
+    if any(f.startswith('label=com.docker.compose.project=') for f in filters):
+        replace_reservation('stop-before')
     selected = []
     for key, item in data['containers'].items():
         keep = True
@@ -201,6 +203,7 @@ if args[:1] in (['stop'], ['kill']):
     if item is None:
         done(1)
     item['running'] = False
+    replace_reservation('stop-after')
     done()
 if args[:1] == ['compose']:
     config = dict(line.split('=', 1) for line in Path(args[args.index('--env-file') + 1]).read_text().splitlines())
@@ -514,6 +517,47 @@ def test_stop_refuses_wrong_actual_image_despite_matching_requested_reference(la
     for call in launcher.calls()[prior_calls:]:
         assert not (call[0] in ("stop", "kill", "exec") and cid in call)
         assert not (call[0] == "compose" and "down" in call)
+    assert "stage=admission_blocked" in launcher.run().stderr
+
+
+@pytest.mark.parametrize("kind", ["owner", "stop"])
+@pytest.mark.parametrize("phase", ["stop-before", "stop-after"])
+def test_stop_refuses_replaced_reservation(launcher, kind, phase):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    foreign_id = "f" * 64
+    foreign = {
+        "name": "unrelated-fixture",
+        "image": IMAGE,
+        "actual_image": "sha256:" + "c" * 64,
+        "labels": {
+            "com.docker.compose.project": "unrelated",
+            "com.docker.compose.service": "winebot",
+        },
+        "running": True,
+    }
+    before["containers"][foreign_id] = foreign
+    Path(launcher.env["WB_TEST_PROVIDER"]).write_text(json.dumps(before))
+    offset = len(launcher.calls())
+    rejected = launcher.run(action="stop", overrides={
+        "WB_TEST_RESERVATION_REPLACE": kind + ":" + phase,
+    })
+    assert rejected.returncode != 0
+    assert "stage=termination_unknown_restart_blocked" in rejected.stderr
+    state = launcher.provider()
+    assert state["reservation_replaced"] in state["containers"]
+    assert state["containers"][foreign_id] == foreign
+    assert state["volumes"] == before["volumes"]
+    assert (launcher.config().parent / "admission.blocked").is_dir()
+    assert (launcher.config().parent / "stop.requested").is_dir()
+    calls = launcher.calls()[offset:]
+    assert not any(call[0] == "rm" for call in calls)
+    assert not any(call[0] == "compose" and "down" in call for call in calls)
+    assert not any(call[0] in ("stop", "kill", "exec") and foreign_id in call for call in calls)
+    if phase == "stop-before":
+        assert not any(call[0] in ("stop", "kill", "exec") for call in calls)
+    else:
+        assert sum(call[0] == "stop" for call in calls) == 1
     assert "stage=admission_blocked" in launcher.run().stderr
 
 
