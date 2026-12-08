@@ -253,6 +253,29 @@ terminate_project() {
   [[ -z $remaining ]] || { termination_failed=1; return 1; }
 }
 
+# A successful Compose return is not an independent engine effect receipt.
+# Verify the actual image ID, not only the requested Config.Image string.
+# Unknown scope stays blocked; do not use a broad cleanup against it.
+verify_started_project() {
+  local inventory cid identity actual project service running
+  local -A seen=()
+  inventory=$(project_inventory) || return 1
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || return 1
+    identity=$(provider inspect --format '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}}' "$cid" 2>/dev/null) || return 1
+    read -r actual project service running <<<"$identity"
+    [[ $actual == "$resolved_image_id" && $project == "$WINEBOT_PROJECT_NAME" ]] || return 1
+    case "$service:$running" in
+      winebot:true|ingress:true|state-init:false) ;;
+      *) return 1 ;;
+    esac
+    [[ -z ${seen[$service]:-} ]] || return 1
+    seen[$service]=1
+  done <<<"$inventory"
+  [[ ${seen[winebot]:-} == 1 ]]
+}
+
 if [[ $action == start ]]; then
   [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
   if [[ $local_image == 1 ]]; then
@@ -263,6 +286,11 @@ if [[ $action == start ]]; then
   fi
   actual_mode=$(provider image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
   [[ $actual_mode == "$WINEBOT_RUNTIME_MODE" ]] || fail image_mode_mismatch
+  resolved_image_id=$(provider image inspect --format '{{.Id}}' "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null) || fail image_id_unavailable
+  [[ $resolved_image_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail image_id_invalid
+  if [[ $local_image == 1 ]]; then
+    [[ $resolved_image_id == "$WINEBOT_RUNTIME_IMAGE" ]] || fail local_image_identity_mismatch
+  fi
   if [[ $local_image == 1 ]]; then
     # This checks identity, not independent source provenance.
     version=$(provider run --rm --pull never --network none --read-only --cap-drop ALL \
@@ -334,6 +362,15 @@ if [[ $action == start ]]; then
     block_admission
     terminate_project || true
     fail runtime_start_failed
+  fi
+  if ! admission_open; then
+    block_admission
+    terminate_project || true
+    fail start_interrupted_restart_blocked
+  fi
+  if ! verify_started_project; then
+    block_admission
+    fail started_scope_unknown_restart_blocked
   fi
   if ! admission_open; then
     block_admission

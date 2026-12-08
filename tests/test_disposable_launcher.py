@@ -51,11 +51,14 @@ def allocate(name, image, labels, running=False):
     data['next'] += 1
     data['containers'][identity] = {
         'name': name, 'image': image, 'labels': labels, 'running': running,
+        'actual_image': image if image.startswith('sha256:') else 'sha256:' + 'c' * 64,
     }
     return identity
 if args[:2] == ['compose', 'version'] or args[:1] == ['pull']:
     done()
 if args[:2] == ['image', 'inspect']:
+    if args[args.index('--format') + 1] == '{{.Id}}':
+        done(output=args[-1] if args[-1].startswith('sha256:') else 'sha256:' + 'c' * 64)
     if '.Id' in args[args.index('--format') + 1]:
         if os.environ.get('WB_TEST_LOCAL_MISSING') == '1':
             done(1)
@@ -152,6 +155,11 @@ if args[:1] == ['inspect']:
             labels.get('io.winebot.control.location', ''),
             str(item['running']).lower(),
         ]))
+    if '{{.Image}}' in template:
+        done(output=' '.join([
+            item['actual_image'], labels.get('com.docker.compose.project', ''),
+            labels.get('com.docker.compose.service', ''), str(item['running']).lower(),
+        ]))
     if '.Config.Image' in template:
         done(output=' '.join([
             item['image'], labels.get('com.docker.compose.project', ''),
@@ -190,10 +198,19 @@ if args[:1] == ['compose']:
                 time.sleep(0.01)
             fcntl.flock(lock, fcntl.LOCK_EX)
             data = json.loads(state_path.read_text())
-        allocate(project + '-winebot-1', config['WINEBOT_RUNTIME_IMAGE'], {
-            'com.docker.compose.project': project,
-            'com.docker.compose.service': 'winebot',
-        }, running=True)
+        # Repeated successful up reuses an existing service in the fake.
+        existing = [key for key, item in data['containers'].items()
+                    if item['labels'].get('com.docker.compose.project') == project
+                    and item['labels'].get('com.docker.compose.service') == 'winebot']
+        labels = {'com.docker.compose.project': project, 'com.docker.compose.service': 'winebot'}
+        cid = existing[0] if existing else allocate(
+            project + '-winebot-1', config['WINEBOT_RUNTIME_IMAGE'], labels, running=True)
+        if os.environ.get('WB_TEST_STARTED_SCOPE') == 'wrong-actual-image':
+            data['containers'][cid]['actual_image'] = 'sha256:' + 'd' * 64
+        if os.environ.get('WB_TEST_STARTED_SCOPE') == 'duplicate-service':
+            allocate(project + '-unexpected', config['WINEBOT_RUNTIME_IMAGE'], labels, running=True)
+        if os.environ.get('WB_TEST_STARTED_SCOPE') == 'not-running':
+            data['containers'][cid]['running'] = False
         done()
     if 'down' in args:
         data['containers'] = {
@@ -602,3 +619,19 @@ def test_readiness_service_failure_is_closed_and_never_echoed(readiness, monkeyp
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+@pytest.mark.parametrize("mismatch", ["wrong-actual-image", "duplicate-service", "not-running"])
+def test_unverified_started_scope_does_not_grant_ready_or_retry(launcher, mismatch):
+    result = launcher.run("--image", IMAGE, overrides={"WB_TEST_STARTED_SCOPE": mismatch})
+    assert result.returncode != 0
+    assert "stage=started_scope_unknown_restart_blocked" in result.stderr
+    assert "WineBot ready:" not in result.stdout
+    assert (launcher.config().parent / "admission.blocked").is_dir()
+    assert any(item["labels"].get("io.winebot.control.kind") == "operation"
+               for item in launcher.provider()["containers"].values())
+    assert not any(call[0] in ("stop", "kill", "exec") for call in launcher.calls())
+    assert not any(call[0] == "compose" and "down" in call for call in launcher.calls())
+    before = up_calls(launcher)
+    assert "stage=admission_blocked" in launcher.run().stderr
+    assert up_calls(launcher) == before
