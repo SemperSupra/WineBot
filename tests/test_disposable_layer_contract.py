@@ -262,5 +262,85 @@ class Wine11RuntimeAdmissionTests(unittest.TestCase):
             )
 
 
+
+class StateInitializerPreflightTests(unittest.TestCase):
+    def test_invalid_last_volume_refuses_before_mutation(self):
+        source = (ROOT / "scripts/layers/prepare-state.sh").read_text(
+            encoding="utf-8"
+        )
+        names = ("prefix", "home", "config", "userdata", "artifacts", "shared")
+        cases = (
+            ("foreign", 1, "unexpected_ownership", 0),
+            ("badmode", 1, "permissions_failed", 0),
+            ("missing", 1, "mount_unavailable", 0),
+            ("symlink", 1, "mount_unavailable", 0),
+            ("fresh", 0, "ready", 12),
+            ("existing", 0, "ready", 0),
+        )
+        for scenario, status, stage, mutations in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                state.mkdir()
+                for name in names:
+                    if name != "shared" or scenario not in ("missing", "symlink"):
+                        (state / name).mkdir()
+                if scenario == "symlink":
+                    (state / "shared").symlink_to(state / "prefix")
+                binary = root / "bin"
+                binary.mkdir()
+                trace = root / "trace"
+                trace.touch()
+                wrappers = {
+                    "id": "#!/bin/sh\nprintf '0\\n'\n",
+                    "stat": (
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        "  %u:%g)\n"
+                        '    case "$FIXTURE_CASE:$3" in\n'
+                        "      foreign:*/shared) echo 2000:2000 ;;\n"
+                        "      badmode:*/shared|existing:*) echo 1000:1000 ;;\n"
+                        "      *) echo 0:0 ;;\n"
+                        "    esac ;;\n"
+                        "  %A)\n"
+                        '    case "$FIXTURE_CASE:$3" in\n'
+                        "      badmode:*/shared) echo dr-x------ ;;\n"
+                        "      *) echo drwx------ ;;\n"
+                        "    esac ;;\n"
+                        "  *) exit 2 ;;\n"
+                        "esac\n"
+                    ),
+                    "chmod": '#!/bin/sh\nprintf "chmod\\n" >> "$FIXTURE_TRACE"\n',
+                    "chown": '#!/bin/sh\nprintf "chown\\n" >> "$FIXTURE_TRACE"\n',
+                }
+                for name, body in wrappers.items():
+                    path = binary / name
+                    path.write_text(body, encoding="utf-8")
+                    path.chmod(0o700)
+                fixture = root / "prepare-state.sh"
+                fixture.write_text(
+                    source.replace("/state/", str(state) + "/"), encoding="utf-8"
+                )
+                result = subprocess.run(
+                    ["/bin/sh", str(fixture)],
+                    env={
+                        **os.environ,
+                        "PATH": str(binary),
+                        "FIXTURE_CASE": scenario,
+                        "FIXTURE_TRACE": str(trace),
+                    },
+                    capture_output=True, text=True, timeout=8, check=False,
+                )
+                self.assertEqual(result.returncode, status)
+                self.assertIn(
+                    f"STATE_LAYER_DIAGNOSTIC stage={stage}",
+                    result.stdout + result.stderr,
+                )
+                self.assertEqual(
+                    trace.read_text(encoding="utf-8").splitlines(),
+                    ["chmod", "chown"] * (mutations // 2),
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
