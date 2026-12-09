@@ -1,4 +1,9 @@
-import os, pathlib, subprocess, sys, tempfile, time
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
 root=pathlib.Path(__file__).parent
 frame=b'a'*64+b'\nCOMMIT\n'
 # Execute exact admission function in independent process, then exec a fixed
@@ -13,15 +18,18 @@ for name, data, expected, hold in [('valid',frame,True,False),('prepare_only',fr
         effect=pathlib.Path(d)/'effect'
         p=subprocess.Popen([sys.executable,'-c',child,'bad' if name=='invalid_generation' else 'a'*64,str(effect)],cwd=root,stdin=subprocess.PIPE)
         try:
-            p.stdin.write(data);p.stdin.flush()
-        except BrokenPipeError: pass
+            p.stdin.write(data)
+            p.stdin.flush()
+        except BrokenPipeError:
+            pass
         if hold:
             assert p.wait(timeout=2)==1 and not effect.exists()
         else:
             p.stdin.close()
             assert p.wait(timeout=2)==(0 if expected else 1)
         assert effect.exists()==expected,(name,p.returncode)
-        if expected: assert effect.read_text()=='effect'
+        if expected:
+            assert effect.read_text()=='effect'
         print(name,'PASS')
 # Actual fixed entrypoint without generation must refuse before effect exec.
 p=subprocess.run([sys.executable,str(root/'held_state_init.py')],input=frame,capture_output=True,env={k:v for k,v in os.environ.items() if k!='WINEBOT_INIT_GENERATION'},timeout=2)
