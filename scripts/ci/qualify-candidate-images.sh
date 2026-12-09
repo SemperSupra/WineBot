@@ -150,6 +150,7 @@ if len(mounts) != len(names) or actual != expected:
     sys.exit(1)
 ' || fail "${mode}_initializer_resolved_nocopy"
     printf 'WINE11_CANDIDATE mode=%s stage=initializer_resolved_nocopy result=pass\n' "$mode"
+    python3 tests/qualification/held_initializer_probe.py "$WINEBOT_RUNTIME_IMAGE" "$mode" || fail "${mode}_held_start_transport"
     if ! "${compose[@]}" up --no-build --detach --wait --wait-timeout 240 >"$work/start.log" 2>&1; then
         "${compose[@]}" logs --no-color --tail 200 winebot 2>&1 |
             docker run --rm -i --network none --read-only --cap-drop ALL \
