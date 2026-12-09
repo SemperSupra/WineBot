@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Public CI only: qualify Docker stdin/EOF transport, not production authority."""
+"""Public CI only: qualify Docker prepare/commit/EOF transport, not production authority."""
 
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 
 CHILD = r"""
 import os, select, time
-expected = b"a" * 64 + b"\n"
+prepare = b"a" * 64 + b"\n"
+expected = prepare + b"COMMIT\n"
+prepared = False
 data = b""
 deadline = time.monotonic() + 15
 print("HELD", flush=True)
@@ -30,10 +33,14 @@ while True:
     if not expected.startswith(data):
         print("REFUSE_FRAME", flush=True)
         raise SystemExit(1)
-    if data == expected:
+    if not prepared and data.startswith(prepare):
+        prepared = True
         print("FRAME", flush=True)
+    if data == expected:
+        print("COMMIT", flush=True)
 """
 FRAME = b"a" * 64 + b"\n"
+COMMIT = b"COMMIT\n"
 
 
 def require(condition, stage):
@@ -78,6 +85,33 @@ def same_process(cid, pid, started):
     return state["Running"] and state["Pid"] == pid and birth(pid) == started
 
 
+def wait_terminal(cid):
+    end = time.monotonic() + 25
+    while time.monotonic() < end:
+        state = inspect(cid)["State"]
+        if not state["Running"]:
+            require(state["Status"] == "exited", "container_not_exited")
+            return state["ExitCode"], lines(cid)
+        time.sleep(0.05)
+    raise RuntimeError("container_exit_missing")
+
+
+def crash_outcome(case, status, observed):
+    prefix = ["HELD", "FRAME"]
+    if case == "crash_commit":
+        prefix.append("COMMIT")
+        if status == 0 and observed == prefix + ["EFFECT"]:
+            return "ambiguous_postcommit_effect"
+        require(status == 1 and observed == prefix + ["REFUSE_TIMEOUT"],
+                "postcommit_crash_oracle")
+        return "postcommit_timeout"
+    require(case == "crash_prepare", "crash_case")
+    require(status == 1 and observed in (prefix + ["REFUSE_FRAME"],
+                                        prefix + ["REFUSE_TIMEOUT"]),
+            "precommit_crash_oracle")
+    return "precommit_refused"
+
+
 def experiment(image, case):
     cid = docker(
         "create", "-i", "--network", "none", "--read-only",
@@ -107,26 +141,42 @@ def experiment(image, case):
         if case != "wrong":
             wait_marker(cid, "FRAME", proc)
             require(same_process(cid, pid, started), "held_process_identity")
-            require("EFFECT" not in lines(cid), "effect_before_eof")
-            if case == "extra":
-                proc.stdin.write(b"x")
+            require("EFFECT" not in lines(cid), "effect_before_commit")
+            if case not in ("abort", "crash_prepare"):
+                proc.stdin.write(b"X\n" if case == "wrong_commit" else COMMIT)
                 proc.stdin.flush()
-        if case == "exact":
+                if case != "wrong_commit":
+                    wait_marker(cid, "COMMIT", proc)
+                    require(same_process(cid, pid, started), "commit_process_identity")
+                    require("EFFECT" not in lines(cid), "effect_before_eof")
+                    if case == "extra":
+                        proc.stdin.write(b"x")
+                        proc.stdin.flush()
+        if case in ("crash_prepare", "crash_commit"):
+            proc.kill()
+            require(proc.wait(timeout=5) == -signal.SIGKILL, "attach_kill_status")
             proc.stdin.close()
-        # For the negative cases leave stdin open until the child exits.
+            status, observed = wait_terminal(cid)
+            # Docker may deliver EOF on detach or leave stdin open until timeout.
+            # The postcommit result is deliberately not a safe-retry receipt.
+            return crash_outcome(case, status, observed)
+        if case in ("exact", "abort"):
+            proc.stdin.close()
+        # For other negative cases leave stdin open until the child exits.
         expected = 0 if case == "exact" else 1
         require(proc.wait(timeout=25) == expected, "attach_exit_status")
-        state = inspect(cid)["State"]
-        require(not state["Running"] and state["ExitCode"] == expected,
-                "container_exit_status")
-        observed = lines(cid)
+        status, observed = wait_terminal(cid)
+        require(status == expected, "container_exit_status")
         expected_lines = {
-            "exact": ["HELD", "FRAME", "EFFECT"],
+            "exact": ["HELD", "FRAME", "COMMIT", "EFFECT"],
             "wrong": ["HELD", "REFUSE_FRAME"],
-            "extra": ["HELD", "FRAME", "REFUSE_FRAME"],
-            "no_eof": ["HELD", "FRAME", "REFUSE_TIMEOUT"],
+            "extra": ["HELD", "FRAME", "COMMIT", "REFUSE_FRAME"],
+            "no_eof": ["HELD", "FRAME", "COMMIT", "REFUSE_TIMEOUT"],
+            "abort": ["HELD", "FRAME", "REFUSE_FRAME"],
+            "wrong_commit": ["HELD", "FRAME", "REFUSE_FRAME"],
         }[case]
         require(observed == expected_lines, "effect_or_refusal_oracle")
+        return None
     finally:
         if proc is not None:
             if proc.poll() is None:
@@ -143,9 +193,10 @@ def main():
     image, mode = sys.argv[1:]
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "image_argument")
     require(mode in ("runtime", "instrumented"), "mode_argument")
-    for case in ("exact", "wrong", "extra", "no_eof"):
+    for case in ("exact", "wrong", "extra", "no_eof", "abort", "wrong_commit",
+                 "crash_prepare", "crash_commit"):
         try:
-            experiment(image, case)
+            outcome = experiment(image, case)
         except (RuntimeError, OSError, subprocess.SubprocessError, ValueError,
                 KeyError, IndexError) as exc:
             # Do not publish raw process, host or Docker output.
@@ -154,7 +205,8 @@ def main():
                 stage = "unclassified"
             print(f"WINE11_HELD_START mode={mode} case={case} stage={stage} result=fail")
             return 1
-        print(f"WINE11_HELD_START mode={mode} case={case} result=pass")
+        detail = f" outcome={outcome}" if outcome else ""
+        print(f"WINE11_HELD_START mode={mode} case={case}{detail} result=pass")
     return 0
 
 
