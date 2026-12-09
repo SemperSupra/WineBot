@@ -23,6 +23,7 @@ type emergencyDispatch struct {
  inFlight bool
  returned bool
  ambiguous bool
+ initCommitAttempted bool
 }
 
 type emergencyStatus struct {

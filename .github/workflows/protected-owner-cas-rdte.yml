@@ -27,6 +27,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 rdte/protected-control/held_state_init_test.py
           GO111MODULE=off go vet ./rdte/protected-control
           GO111MODULE=off go test -race -count=1 ./rdte/protected-control
           GO111MODULE=off go build -o "$RUNNER_TEMP/winebot-protected-owner" ./rdte/protected-control
