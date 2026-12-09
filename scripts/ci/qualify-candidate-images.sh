@@ -75,6 +75,28 @@ printf 'WINE11_CANDIDATE stage=images_built runtime_id=%s runtime_bytes=%s instr
 # Keep an explicit generous ceiling; actual measurements are in the receipt.
 (( runtime_bytes <= 3500000000 && instrumented_bytes <= 4000000000 )) || fail size_budget
 
+# Verify the installed canonical held initializer without state mounts or startup.
+held_sha="$(sha256sum rdte/protected-control/held_state_init.py | cut -c 1-64)"
+[[ "$held_sha" =~ ^[0-9a-f]{64}$ ]] || fail held_source_identity
+for mode in runtime instrumented; do
+    if [[ "$mode" == runtime ]]; then image="$runtime_id"; else image="$instrumented_id"; fi
+    volumes="$(docker image inspect --format '{{json .Config.Volumes}}' "$image")"
+    [[ "$volumes" == null || "$volumes" == '{}' ]] || fail "${mode}_held_image_volumes"
+    timeout -k 5s 30s docker run --rm --pull=never --network none --read-only \
+        --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+        --entrypoint /bin/sh "$image" -ec '
+            path=/scripts/layers/held-state-init.py
+            test "$(stat -c "%a:%u:%g" "$path")" = 555:0:0
+            test "$(sha256sum "$path" | cut -c 1-64)" = "$1"
+            unset WINEBOT_INIT_GENERATION
+            rc=0
+            output="$(python3 "$path" </dev/null 2>&1)" || rc=$?
+            test "$rc" -eq 1
+            test "$output" = "STATE_LAYER_DIAGNOSTIC stage=admission_refused"
+        ' sh "$held_sha" >"$work/held-package.log" 2>&1 || fail "${mode}_held_package"
+    printf 'WINE11_CANDIDATE mode=%s stage=held_initializer_packaged_refused result=pass\n' "$mode"
+done
+
 # Reuse the same built objects for actual host-launcher qualification.
 for mode in runtime instrumented; do
     if timeout -k 15s 20m bash scripts/ci/qualify-candidate-launcher.sh "$mode" "$source_sha" "$(docker image inspect --format '{{.Id}}' "winebot:candidate-$mode")"; then
@@ -262,6 +284,6 @@ if len(mounts) != len(names) or actual != expected:
 done
 
 cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","paired-create-only-copyup-control","resolved-initializer-nocopy","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","paired-create-only-copyup-control","resolved-initializer-nocopy","held-initializer-installed-bytes-mode-and-missing-generation-refusal","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
 EOF
 printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"

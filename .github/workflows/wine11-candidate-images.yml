@@ -12,6 +12,7 @@ on:
       - 'requirements/requirements-rel.txt'
       - 'scripts/init/**'
       - 'scripts/layers/**'
+      - 'rdte/protected-control/held_state_init.py'
       - 'scripts/internal/**'
       - 'scripts/ci/*candidate*'
       - 'scripts/ci/test.sh'

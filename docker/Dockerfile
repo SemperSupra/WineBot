@@ -255,6 +255,7 @@ RUN pip3 install --break-system-packages --no-cache-dir -r /tmp/requirements-rel
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 COPY automation /automation
 COPY scripts /scripts
+COPY --chmod=0555 rdte/protected-control/held_state_init.py /scripts/layers/held-state-init.py
 COPY api /api
 COPY docker/entrypoint.sh /entrypoint.sh
 COPY docker/openbox/ /etc/xdg/openbox/
