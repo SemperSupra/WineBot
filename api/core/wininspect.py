@@ -478,7 +478,7 @@ def observer_poll(stream: str, after_sequence: int,
                 or item.get("source") != "win32.setwineventhook"
                 or item.get("status") != "observed"
                 or not isinstance(kind, str) or kind not in OBSERVER_EVENT_KINDS
-                or not last < seq <= next_sequence):
+                or seq != last + 1 or seq > next_sequence):
             raise WinInspectError("WinInspect observer response contract mismatch")
         last = seq
         canonical.append({
@@ -486,7 +486,7 @@ def observer_poll(stream: str, after_sequence: int,
             "source": "win32.setwineventhook", "sequence": seq,
             "status": "observed", "kind": kind,
         })
-    if events and last != next_sequence:
+    if last != next_sequence:
         raise WinInspectError("WinInspect observer response contract mismatch")
     return {
         "contract": OBSERVER_READ_CONTRACT,
