@@ -165,6 +165,7 @@ def test_observer_rpc_error_preserves_code_but_redacts_identity():
     assert str(err.value) == "WinInspect observer RPC rejected"
     assert "NEVER_RETURN_IDENTITY" not in str(err.value)
 
+
 @pytest.mark.parametrize("after,sequences,next_sequence", [
     (4, [], 9),
     (4, [6], 6),
@@ -207,4 +208,3 @@ def test_observer_poll_accepts_contiguous_batch_or_stable_idle(
     assert observed["reinspect_required"] is False
     assert [event["sequence"] for event in observed["events"]] == sequences
     assert observed["status"] == ("observed" if sequences else "idle")
-
