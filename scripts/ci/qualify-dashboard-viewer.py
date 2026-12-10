@@ -64,6 +64,53 @@ export default class FixtureDisplay extends EventTarget {
 """
 
 
+# Exact synthetic request contract, separate from the production API contract.
+READ_REQUESTS = {
+    "/ui/": "", "/ui/index.html": "", "/ui/core/rfb.js": "",
+    "/version": "", "/health": "", "/health/runtime": "", "/health/x11": "",
+    "/health/windows": "", "/health/recording": "", "/health/storage": "",
+    "/lifecycle/status": "", "/lifecycle/events": "limit=6",
+    "/sessions": "limit=3", "/sessions/ui-fixture/control": "",
+    "/sessions/ui-fixture/artifacts": "", "/input/trace/client/status": "",
+    "/input/events": "limit=1&origin=agent",
+}
+
+
+def fixture_status(method, url):
+    if url.scheme != "http" or url.netloc != "winebot.test":
+        return 403
+    if method == "POST" and url.path == "/input/mouse/click":
+        return 400 if url.query else 200
+    if method != "GET":
+        return 405
+    if url.path not in READ_REQUESTS:
+        return 404
+    return 200 if url.query == READ_REQUESTS[url.path] else 400
+
+
+def check_fixture_contract():
+    cases = [
+        ("GET", "/health", 200),
+        ("GET", "/sessions?limit=3", 200),
+        ("GET", "/input/events?limit=1&origin=agent", 200),
+        ("GET", "/sessions/ui-fixture/artifacts", 200),
+        ("POST", "/input/mouse/click", 200),
+        ("GET", "/unrecognized", 404),
+        ("GET", "/sessions/other/artifacts", 404),
+        ("GET", "/sessions/other/control", 404),
+        ("GET", "/sessions", 400),
+        ("GET", "/sessions?limit=3&limit=3", 400),
+        ("GET", "/input/events?limit=1&origin=human", 400),
+        ("POST", "/input/mouse/click?extra=1", 400),
+        ("DELETE", "/health", 405),
+        ("HEAD", "/health", 405),
+    ]
+    for method, path, expected in cases:
+        assert fixture_status(method, urlsplit("http://winebot.test" + path)) == expected
+    assert fixture_status("GET", urlsplit("https://example.invalid/health")) == 403
+    print("UI_EVIDENCE_SCOPE=synthetic_route_contract_controls_pass")
+
+
 def fixture_response(path, mode="runtime"):
     """Use only constant fixture data, with no credential or host discovery."""
     if path == "/version":
@@ -97,11 +144,15 @@ def fixture_response(path, mode="runtime"):
         return {"events": []}
     if path == "/sessions":
         return {"sessions": []}
-    if path.endswith("/artifacts"):
+    if path == "/sessions/ui-fixture/artifacts":
         return {"artifacts": []}
     if path == "/input/trace/client/status":
         return {"enabled": False}
-    return {"status": "ok"}
+    if path == "/health":
+        return {"status": "ok"}
+    if path == "/input/events":
+        return {"events": []}
+    raise AssertionError("unhandled admitted fixture read")
 
 
 def capture(page, name, images):
@@ -112,6 +163,7 @@ def capture(page, name, images):
 
 
 def qualify(emit_images=False):
+    check_fixture_contract()
     ui = (ROOT / "api/ui/index.html").read_text(encoding="utf-8")
     images = []
     errors = []
@@ -133,6 +185,11 @@ def qualify(emit_images=False):
                 route.abort("blockedbyclient")
                 return
             method = route.request.method
+            admission = fixture_status(method, url)
+            if admission != 200:
+                unexpected.append(f"fixture request refused ({admission})")
+                route.fulfill(status=admission, body="")
+                return
             if url.path == "/input/mouse/click" and method == "POST":
                 input_calls.append(route.request.post_data_json)
                 status = fixture_state["click_status"]

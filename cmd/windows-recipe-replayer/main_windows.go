@@ -128,10 +128,27 @@ func regRead(r Recipe)(string,error){
  if len(chars)==0 || chars[len(chars)-1]!=0{return "",errors.New("unterminated registry string")}
  return string(utf16.Decode(chars[:len(chars)-1])),nil
 }
+// Require ordinary objects in the immediate fixture path. A single metadata
+// snapshot must agree on both type and absence of Windows reparse attributes.
+// This is a disposable single-writer fixture, not race-free path confinement.
+func ordinaryPath(path string, directory bool) error {
+ info,err:=os.Lstat(path)
+ if err!=nil{return errors.New("fixture path unavailable")}
+ attrs,ok:=info.Sys().(*syscall.Win32FileAttributeData)
+ if !ok || attrs.FileAttributes & syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+  return errors.New("fixture path is reparse or ambiguous")
+ }
+ if directory {
+  if !info.IsDir() || attrs.FileAttributes & syscall.FILE_ATTRIBUTE_DIRECTORY == 0{return errors.New("fixture directory invalid")}
+ } else if !info.Mode().IsRegular() || attrs.FileAttributes & syscall.FILE_ATTRIBUTE_DIRECTORY != 0 {
+  return errors.New("fixture file invalid")
+ }
+ return nil
+}
 func verify(r Recipe)error{
- _,f,err:=fixturePath(r);if err!=nil{return err}
- info,err:=os.Lstat(f)
- if err!=nil || !info.Mode().IsRegular(){return errors.New("fixture file invalid")}
+ dir,f,err:=fixturePath(r);if err!=nil{return err}
+ for _,p:=range []string{filepath.Dir(dir),dir}{if err:=ordinaryPath(p,true);err!=nil{return err}}
+ if err:=ordinaryPath(f,false);err!=nil{return err}
  got,err:=os.ReadFile(f);if err!=nil{return err}
  expected:=sha256.Sum256([]byte(r.FileContent));actual:=sha256.Sum256(got)
  if actual!=expected{return errors.New("fixture file digest mismatch")}
@@ -142,8 +159,7 @@ func verify(r Recipe)error{
 func install(r Recipe)error{
  dir,f,err:=fixturePath(r);if err!=nil{return err}
  if _,err:=os.Lstat(dir);!errors.Is(err,os.ErrNotExist){return errors.New("fixture directory absence unproved")}
- parent,err:=os.Stat(filepath.Dir(dir))
- if err!=nil || !parent.IsDir(){return errors.New("fixture parent unavailable")}
+ if err:=ordinaryPath(filepath.Dir(dir),true);err!=nil{return err}
  if err:=requireAbsentKey(r);err!=nil{return err}
  // Reserve registry identity before any file mutation. A later failure is
  // sticky and requires disposable fixture reset; do not delete ambiguous state.
