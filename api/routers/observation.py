@@ -96,7 +96,7 @@ def capabilities():
     if provider["wire_compatible"]:
         try:
             response["observer"] = wininspect.observer_capabilities(start=False)
-        except wininspect.WinInspectError as exc:
+        except (wininspect.WinInspectError, OSError) as exc:
             raise _rpc_error(exc) from exc
     return response
 
