@@ -25,4 +25,4 @@ jobs:
           /tmp/winebot-ui-venv/bin/pip -q install playwright==1.59.0
           /tmp/winebot-ui-venv/bin/playwright install --with-deps chromium
       - name: Qualify keyboard, mobile drawer and CV viewer without a live runtime
-        run: /tmp/winebot-ui-venv/bin/python scripts/ci/qualify-dashboard-viewer.py --emit-images
+        run: /tmp/winebot-ui-venv/bin/python scripts/ci/qualify-dashboard-viewer.py

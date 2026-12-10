@@ -30,6 +30,7 @@ jobs:
           GOPROXY: 'off'
           GOSUMDB: 'off'
           WINEBOT_FIXTURE_PERMIT: synthetic-ci
+          WINEBOT_FIXTURE_DISPOSABLE: "1"
         run: |
           Push-Location cmd/windows-installer-fixture
           go build -trimpath -o "$env:RUNNER_TEMP\original.exe" .
@@ -38,6 +39,9 @@ jobs:
           Push-Location cmd/windows-recipe-replayer
           go build -trimpath -o "$env:RUNNER_TEMP\replay.exe" .
           if ($LASTEXITCODE -ne 0) { throw "RECIPE_RDTE stage=recipe_build_failed" }
+          $guard = & go test -count=1 -v -run '^TestRegistryPreservation$' . 2>&1
+          if ($LASTEXITCODE -ne 0 -or -not ($guard -match "REGISTRY_GUARD stage=pass")) { throw "RECIPE_RDTE stage=native_registry_guard_failed" }
+          "RECIPE_RDTE stage=native_registry_guard_pass"
           Pop-Location
           & "$env:RUNNER_TEMP\original.exe" install
           if ($LASTEXITCODE -ne 0) { throw "RECIPE_RDTE stage=original_install_failed" }
@@ -80,6 +84,7 @@ jobs:
           GOPROXY: 'off'
           GOSUMDB: 'off'
           WINEBOT_FIXTURE_PERMIT: synthetic-ci
+          WINEBOT_FIXTURE_DISPOSABLE: '1'
           WINEDEBUG: '-all'
           WINEARCH: win64
           WINEDLLOVERRIDES: 'mscoree,mshtml='
@@ -107,6 +112,7 @@ jobs:
           echo 'RECIPE_RDTE stage=fixture_build_start'
           (cd cmd/windows-installer-fixture && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/original.exe" .)
           (cd cmd/windows-recipe-replayer && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/replay.exe" .)
+          (cd cmd/windows-recipe-replayer && GOOS=windows GOARCH=amd64 go test -c -o "$work/guard.exe" .)
           (cd cmd/installer-capture && go build -trimpath -o "$work/capture" .)
           echo 'RECIPE_RDTE stage=fixture_build_complete'
           mkdir -p "$work/home"
@@ -116,7 +122,7 @@ jobs:
             --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
             -v "$work:$work" -e "HOME=$work/home" -e USER=winebot -e LOGNAME=winebot \
             -e WORK -e WINEPREFIX -e WINEARCH -e WINEDEBUG -e WINEDLLOVERRIDES \
-            -e WINEBOT_FIXTURE_PERMIT -e WIN_FIXTURE \
+            -e WINEBOT_FIXTURE_PERMIT -e WINEBOT_FIXTURE_DISPOSABLE -e WIN_FIXTURE \
             --entrypoint /bin/bash "$BASE_IMAGE" -euo pipefail -c '
             printf "RECIPE_RDTE stage=container_entered\n"
             xvfb_pid=""
@@ -181,6 +187,10 @@ jobs:
             printf "RECIPE_RDTE stage=xvfb_ready\n"
             run_stage prefix_init 180 wineboot -i
             quiesce prefix_init
+            run_stage registry_guard 120 wine "$WORK/guard.exe" -test.v -test.run=^TestRegistryPreservation$
+            grep -q "REGISTRY_GUARD stage=pass" "$WORK/registry_guard.log"
+            printf "RECIPE_RDTE stage=wine_registry_guard_pass\n"
+            quiesce registry_guard
             cp "$WINEPREFIX/user.reg" "$WORK/base.reg"
             run_stage original_install 120 wine "$WORK/original.exe" install
             quiesce original_install

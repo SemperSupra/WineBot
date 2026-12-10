@@ -116,7 +116,8 @@ def qualify(emit_images=False):
     images = []
     errors = []
     input_calls = []
-    fixture_state = {"mode": "runtime"}
+    unexpected = []
+    fixture_state = {"mode": "runtime", "click_status": 200}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page(
@@ -127,9 +128,24 @@ def qualify(emit_images=False):
         def fulfill(route):
             url = urlsplit(route.request.url)
             # Strict synthetic-origin boundary: unexpected requests fail visibly.
-            if url.path == "/input/mouse/click" and route.request.method == "POST":
+            if url.scheme != "http" or url.netloc != "winebot.test":
+                unexpected.append("external origin")
+                route.abort("blockedbyclient")
+                return
+            method = route.request.method
+            if url.path == "/input/mouse/click" and method == "POST":
                 input_calls.append(route.request.post_data_json)
-            assert url.netloc == "winebot.test", "Unexpected external browser request"
+                status = fixture_state["click_status"]
+                if status is None:
+                    route.abort("failed")
+                else:
+                    route.fulfill(status=status, content_type="application/json",
+                                  body=json.dumps({"status": "ok" if status == 200 else "refused"}))
+                return
+            if method not in ("GET", "HEAD"):
+                unexpected.append("unexpected mutation")
+                route.fulfill(status=405, body="")
+                return
             if url.path in ["/ui/", "/ui/index.html"]:
                 route.fulfill(status=200, content_type="text/html", body=ui)
             elif url.path == "/ui/core/rfb.js":
@@ -229,6 +245,19 @@ def qualify(emit_images=False):
         page.locator("#toolbar-inject").click()
         expect(page.locator("#log-entries")).to_contain_text("API click injected successfully")
         assert input_calls == [{"x": 1200, "y": 650}], input_calls
+        for status in (403, 409, 503, None):
+            fixture_state["click_status"] = status
+            before = len(input_calls)
+            success = page.get_by_text("API click injected successfully.", exact=True).count()
+            page.locator("#toolbar-inject").click()
+            if status is None:
+                expect(page.locator("#log-entries")).to_contain_text("API click injection error:")
+            else:
+                expect(page.locator("#log-entries")).to_contain_text(f"API click injection failed: {status}")
+            assert len(input_calls) == before + 1 and input_calls[-1] == {"x": 1200, "y": 650}
+            assert page.get_by_text("API click injected successfully.", exact=True).count() == success
+        fixture_state["click_status"] = 200
+        print("UI_EVIDENCE_SCOPE=synthetic_click_refusal_controls_pass")
         page.locator("#vnc-container").evaluate("element => { element.scrollLeft = 0; element.scrollTop = 0; }")
         capture(page, "cv-desktop", images)
         page.reload()
@@ -277,6 +306,7 @@ def qualify(emit_images=False):
         expect(page.locator("#btn-record-start")).to_be_disabled()
         expect(page.locator("#btn-record-resume")).to_be_disabled()
         assert not errors, errors
+        assert not unexpected, unexpected
         browser.close()
 
     print("PASS: dashboard keyboard, drawer focus, CV 1:1 geometry and scrolled click mapping, mode-aware capture and reduced motion")

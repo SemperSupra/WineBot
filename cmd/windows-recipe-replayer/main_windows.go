@@ -44,6 +44,7 @@ var (
  openKey = advapi.NewProc("RegOpenKeyExW")
  closeKey = advapi.NewProc("RegCloseKey")
  deleteKey = advapi.NewProc("RegDeleteKeyW")
+ keyInfo = advapi.NewProc("RegQueryInfoKeyW")
 )
 const hkcu = uintptr(0x80000001)
 const keySetValue = uintptr(0x0002)
@@ -74,14 +75,37 @@ func fixturePath(r Recipe)(string,string,error){
  return out,filepath.Join(out,r.FileName),nil
 }
 func utf16Pointer(s string)(*uint16,error){return syscall.UTF16PtrFromString(s)}
+// An existing key, or any result other than FILE_NOT_FOUND, is not permission
+// to modify registry state. This fixture assumes a disposable single-writer prefix.
+func requireAbsentKey(r Recipe) error {
+ key,err:=utf16Pointer(r.RegistryKey);if err!=nil{return err}
+ var handle uintptr
+ status,_,_:=openKey.Call(hkcu,uintptr(unsafe.Pointer(key)),0,keyQueryValue,uintptr(unsafe.Pointer(&handle)))
+ if status==0{closeKey.Call(handle);return errors.New("fixture registry key exists")}
+ if status!=2{return errors.New("registry absence unproved")}
+ return nil
+}
+func requireExclusiveContents(r Recipe) error {
+ key,err:=utf16Pointer(r.RegistryKey);if err!=nil{return err}
+ var handle uintptr
+ status,_,_:=openKey.Call(hkcu,uintptr(unsafe.Pointer(key)),0,0x0009,uintptr(unsafe.Pointer(&handle)))
+ if status!=0{return errors.New("registry shape unavailable")}
+ defer closeKey.Call(handle)
+ var subkeys,values uint32
+ status,_,_=keyInfo.Call(handle,0,0,0,uintptr(unsafe.Pointer(&subkeys)),0,0,uintptr(unsafe.Pointer(&values)),0,0,0,0)
+ if status!=0 || subkeys!=0 || values!=1{return errors.New("foreign or ambiguous registry contents")}
+ return nil
+}
 func regWrite(r Recipe)error{
  key,err:=utf16Pointer(r.RegistryKey);if err!=nil{return err}
  name,err:=utf16Pointer(r.RegistryValueName);if err!=nil{return err}
  val,err:=syscall.UTF16FromString(r.RegistryData);if err!=nil{return err}
  var handle uintptr
- result,_,_:=createKey.Call(hkcu,uintptr(unsafe.Pointer(key)),0,0,0,keySetValue,0,uintptr(unsafe.Pointer(&handle)),0)
+ var disposition uint32
+ result,_,_:=createKey.Call(hkcu,uintptr(unsafe.Pointer(key)),0,0,0,keySetValue,0,uintptr(unsafe.Pointer(&handle)),uintptr(unsafe.Pointer(&disposition)))
  if result!=0{return errors.New("registry key create failed")}
  defer closeKey.Call(handle)
+ if disposition!=1{return errors.New("registry key was not newly created")}
  result,_,_=setValue.Call(handle,uintptr(unsafe.Pointer(name)),0,uintptr(regSZ),uintptr(unsafe.Pointer(&val[0])),uintptr(len(val)*2))
  if result!=0{return errors.New("registry value write failed")}
  return nil
@@ -117,16 +141,25 @@ func verify(r Recipe)error{
 }
 func install(r Recipe)error{
  dir,f,err:=fixturePath(r);if err!=nil{return err}
- if _,err:=os.Lstat(dir);err==nil{return errors.New("fixture directory exists")}
- if _,err:=regRead(r);err==nil{return errors.New("fixture registry value exists")}
- if err:=os.Mkdir(dir,0700);err!=nil{return errors.New("cannot create fixture directory")}
- if err:=os.WriteFile(f,[]byte(r.FileContent),0600);err!=nil{return errors.New("fixture file write failed")}
+ if _,err:=os.Lstat(dir);!errors.Is(err,os.ErrNotExist){return errors.New("fixture directory absence unproved")}
+ parent,err:=os.Stat(filepath.Dir(dir))
+ if err!=nil || !parent.IsDir(){return errors.New("fixture parent unavailable")}
+ if err:=requireAbsentKey(r);err!=nil{return err}
+ // Reserve registry identity before any file mutation. A later failure is
+ // sticky and requires disposable fixture reset; do not delete ambiguous state.
  if err:=regWrite(r);err!=nil{return err}
+ if err:=os.Mkdir(dir,0700);err!=nil{return errors.New("cannot create fixture directory")}
+ output,err:=os.OpenFile(f,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600)
+ if err!=nil{return errors.New("fixture file create failed")}
+ n,writeErr:=output.Write([]byte(r.FileContent))
+ closeErr:=output.Close()
+ if n!=len(r.FileContent) || writeErr!=nil || closeErr!=nil{return errors.New("fixture file write failed")}
  return verify(r)
 }
 func uninstall(r Recipe)error{
  dir,f,err:=fixturePath(r);if err!=nil{return err}
  if err:=verify(r);err!=nil{return err}
+ if err:=requireExclusiveContents(r);err!=nil{return err}
  items,err:=os.ReadDir(dir)
  if err!=nil || len(items)!=1 || items[0].Name()!=r.FileName || !items[0].Type().IsRegular(){return errors.New("unexpected fixture contents")}
  key,err:=utf16Pointer(r.RegistryKey);if err!=nil{return err}
