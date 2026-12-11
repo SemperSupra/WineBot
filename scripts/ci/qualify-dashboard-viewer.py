@@ -316,6 +316,8 @@ def qualify(emit_images=False):
             assert page.get_by_text("API click injected successfully.", exact=True).count() == success
         fixture_state["click_status"] = 200
         print("UI_EVIDENCE_SCOPE=synthetic_click_refusal_controls_pass")
+        page.locator("#vnc-container").evaluate("element => { element.scrollLeft = 0; element.scrollTop = 0; }")
+        capture(page, "cv-desktop", images)
         # Explicit viewer refusal and old-connection event controls.
         before = len(input_calls)
         page.locator("#toolbar-viewonly").click()
@@ -358,8 +360,6 @@ def qualify(emit_images=False):
         expect(page.locator("#toolbar-inject")).to_be_disabled()
         assert len(input_calls) == before
         print("UI_EVIDENCE_SCOPE=synthetic_reconnect_and_replay_refusal_controls_pass")
-        page.locator("#vnc-container").evaluate("element => { element.scrollLeft = 0; element.scrollTop = 0; }")
-        capture(page, "cv-desktop", images)
         page.reload()
         page.wait_for_selector("#app-ready-marker", state="attached")
         expect(page.locator("#viewer-presentation")).to_have_value("cv")
