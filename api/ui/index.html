@@ -1360,6 +1360,24 @@
     }
 
     let lastVncClick = null;
+    let lastVncClickCanvas = null;
+    let lastVncClickWidth = 0;
+    let lastVncClickHeight = 0;
+    let vncGeneration = 0;
+
+    function clearReplay() {
+      lastVncClick = null;
+      lastVncClickCanvas = null;
+      vncInjectBtn.disabled = true;
+      document.getElementById("toolbar-inject").disabled = true;
+    }
+
+    function replayAllowed() {
+      const canvas = lastVncClickCanvas;
+      return Boolean(lastVncClick && vncConnected && !vncViewOnlyToggle.checked &&
+        canvas && canvas === vncTraceCanvas && canvas.isConnected &&
+        canvas.width === lastVncClickWidth && canvas.height === lastVncClickHeight);
+    }
 
     function updateInputDebug(msg) {
       inputDebugStats.textContent = `Last event: ${msg}`;
@@ -1691,6 +1709,7 @@
 
 
     function resetVncCanvas() {
+      clearReplay();
       viewerGeometryObserver?.disconnect();
       viewerGeometryObserver = null;
       if (viewerGeometryFrame !== null) cancelAnimationFrame(viewerGeometryFrame);
@@ -2605,6 +2624,7 @@
         }
       });
       vncViewOnlyToggle.addEventListener("change", () => {
+        if (vncViewOnlyToggle.checked) clearReplay();
         if (rfbInstance) {
           rfbInstance.viewOnly = vncViewOnlyToggle.checked;
         }
@@ -2635,7 +2655,7 @@
         }
       });
       vncInjectBtn.addEventListener("click", async () => {
-        if (!lastVncClick) return;
+        if (!replayAllowed()) { clearReplay(); return; }
         logMessage("info", `Injecting API click at (${lastVncClick.x}, ${lastVncClick.y})...`);
         try {
           const response = await apiFetch("/input/mouse/click", {
@@ -2822,13 +2842,22 @@
     }
 
     async function initVnc() {
+      const generation = ++vncGeneration;
+      vncConnected = false;
+      vncNeedsCredentials = false;
+      clearReplay();
+      const previous = rfbInstance;
+      rfbInstance = null;
+      if (previous) { try { previous.disconnect(); } catch (err) {} }
       badgeVnc.textContent = "connecting...";
       console.log("Initializing VNC connection...");
       try {
         let mod;
         try {
             mod = await import("./core/rfb.js");
+            if (generation !== vncGeneration) return;
         } catch (e) {
+            if (generation !== vncGeneration) return;
             console.error("Failed to import rfb.js:", e);
             setBadge(badgeVnc, "client missing", "error");
             logMessage("error", "Failed to load VNC client (rfb.js).");
@@ -2855,23 +2884,30 @@
         logMessage("info", `Connecting VNC to ${wsUrl}...`);
         
         let connectionTimeout = setTimeout(() => {
-            if (!vncConnected) {
+            if (generation === vncGeneration && !vncConnected) {
                 console.error("VNC Connection Timed Out");
                 setBadge(badgeVnc, "timeout", "error");
                 logMessage("error", "VNC connection timed out.");
-                if (rfbInstance) {
-                    try { rfbInstance.disconnect(); } catch (e) {}
-                }
+                const timedOut = rfbInstance;
+                ++vncGeneration;
+                rfbInstance = null;
+                vncNeedsCredentials = false;
+                clearReplay();
+                if (timedOut) { try { timedOut.disconnect(); } catch (e) {} }
             }
         }, 10000);
 
-        rfbInstance = new mod.default(vncContainer, wsUrl);
+        const connection = new mod.default(vncContainer, wsUrl);
+        rfbInstance = connection;
         rfbInstance.viewOnly = vncViewOnlyToggle.checked;
         rfbInstance.scaleViewport = vncScaleToggle.checked;
         rfbInstance.resizeSession = false;
         rfbInstance.clipViewport = false;
-        rfbInstance.addEventListener("connect", () => {
+        connection.addEventListener("connect", () => {
+          if (generation !== vncGeneration || rfbInstance !== connection) return;
+          if (vncConnected) return;
           clearTimeout(connectionTimeout);
+          vncNeedsCredentials = false;
           setBadge(badgeVnc, "connected", "ok");
           vncConnected = true;
           showToast("Live session connected", "ok");
@@ -2883,14 +2919,24 @@
             vncTraceCanvas = canvas;
             attachVncKeyListeners();
             canvas.addEventListener("mousedown", (e) => {
+              if (generation !== vncGeneration || rfbInstance !== connection || !vncConnected ||
+                  vncViewOnlyToggle.checked || canvas !== vncTraceCanvas || !canvas.isConnected) return;
               const rect = canvas.getBoundingClientRect();
               const x = e.clientX - rect.left;
               const y = e.clientY - rect.top;
+              if (!(rect.width > 0 && rect.height > 0)) { clearReplay(); return; }
               const vncX = Math.floor(x * (canvas.width / rect.width));
               const vncY = Math.floor(y * (canvas.height / rect.height));
+              if (!Number.isInteger(vncX) || !Number.isInteger(vncY) ||
+                  vncX < 0 || vncY < 0 || vncX >= canvas.width || vncY >= canvas.height) {
+                clearReplay(); return;
+              }
               const buttonLabel = describeMouseButton(e.button);
               const modifierLabel = describeMouseModifiers(e);
               lastVncClick = { x: vncX, y: vncY };
+              lastVncClickCanvas = canvas;
+              lastVncClickWidth = canvas.width;
+              lastVncClickHeight = canvas.height;
               vncInjectBtn.disabled = false;
               document.getElementById("toolbar-inject").disabled = false;
               updateInputDebug(`Mousedown [${buttonLabel}, mods:${modifierLabel}]: client(${Math.round(x)},${Math.round(y)}) -> VNC(${vncX},${vncY})`);
@@ -2967,14 +3013,18 @@
             exitBackoff("vnc");
           }
         });
-        rfbInstance.addEventListener("disconnect", () => {
+        connection.addEventListener("disconnect", () => {
+          if (generation !== vncGeneration || rfbInstance !== connection) return;
           clearTimeout(connectionTimeout);
           setBadge(badgeVnc, "disconnected", "error");
           vncConnected = false;
+          vncNeedsCredentials = false;
+          clearReplay();
           logMessage("warn", "Live session disconnected.");
           enterBackoff("vnc", "Live session disconnected", "noVNC connection lost. Waiting for the live session to reconnect.");
         });
-        rfbInstance.addEventListener("credentialsrequired", () => {
+        connection.addEventListener("credentialsrequired", () => {
+          if (generation !== vncGeneration || rfbInstance !== connection) return;
           clearTimeout(connectionTimeout);
           const password = getVncPassword();
           vncNeedsCredentials = true;
@@ -2990,6 +3040,8 @@
           }
         });
       } catch (err) {
+        if (generation !== vncGeneration) return;
+        clearReplay();
         console.error("VNC Initialization Error:", err);
         logMessage("error", `VNC Load Error: ${err.message}`);
         setBadge(badgeVnc, "noVNC load failed", "error");
@@ -2997,13 +3049,6 @@
     }
 
     function restartVnc() {
-      try {
-        if (rfbInstance) {
-          rfbInstance.disconnect();
-        }
-      } catch (err) {
-        // Ignore disconnect errors.
-      }
       initVnc();
     }
 

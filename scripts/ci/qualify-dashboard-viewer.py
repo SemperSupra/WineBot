@@ -21,6 +21,7 @@ export default class FixtureDisplay extends EventTarget {
   constructor(container) {
     super();
     this.container = container;
+    (window.fixtureDisplays ||= []).push(this);
     this.canvas = document.createElement("canvas");
     this.canvas.width = 1280;
     this.canvas.height = 720;
@@ -58,7 +59,7 @@ export default class FixtureDisplay extends EventTarget {
     this.canvas.style.maxHeight = this.clipped ? "100%" : "none";
   }
   focus() {}
-  disconnect() {}
+  disconnect() { this.resizeObserver.disconnect(); }
   sendCredentials() {}
 }
 """
@@ -315,6 +316,48 @@ def qualify(emit_images=False):
             assert page.get_by_text("API click injected successfully.", exact=True).count() == success
         fixture_state["click_status"] = 200
         print("UI_EVIDENCE_SCOPE=synthetic_click_refusal_controls_pass")
+        # Explicit viewer refusal and old-connection event controls.
+        before = len(input_calls)
+        page.locator("#toolbar-viewonly").click()
+        expect(page.locator("#toolbar-inject")).to_be_disabled()
+        page.locator("#btn-inject-click").evaluate("element => element.dispatchEvent(new Event('click'))")
+        assert len(input_calls) == before
+        page.locator("#toolbar-viewonly").click()
+        expect(page.locator("#toolbar-inject")).to_be_disabled()
+        page.locator("#toolbar-reconnect").click()
+        expect(page.locator("#badge-vnc")).to_have_text("connected")
+        page.evaluate("""() => {
+          const old = window.fixtureDisplays[0];
+          old.dispatchEvent(new Event("disconnect"));
+          old.dispatchEvent(new Event("credentialsrequired"));
+          old.dispatchEvent(new Event("connect"));
+        }""")
+        expect(page.locator("#badge-vnc")).to_have_text("connected")
+        expect(page.locator("#toolbar-inject")).to_be_disabled()
+        assert len(input_calls) == before
+        page.locator("#vnc-container").evaluate("element => { element.scrollLeft = element.scrollWidth; element.scrollTop = element.scrollHeight; }")
+        fresh_box = page.locator("#vnc-container canvas:not(#vnc-crosshair)").bounding_box()
+        assert fresh_box is not None
+        page.mouse.click(fresh_box["x"] + 1200, fresh_box["y"] + 650)
+        page.locator("#toolbar-inject").click()
+        assert len(input_calls) == before + 1 and input_calls[-1] == {"x": 1200, "y": 650}
+        # A stale framebuffer and an out-of-range event must not emit a POST.
+        before = len(input_calls)
+        page.locator("#vnc-container canvas:not(#vnc-crosshair)").evaluate(
+            "canvas => { canvas.width = 1279; }"
+        )
+        page.locator("#toolbar-inject").click()
+        expect(page.locator("#toolbar-inject")).to_be_disabled()
+        page.locator("#vnc-container canvas:not(#vnc-crosshair)").evaluate("""canvas => {
+          canvas.width = 1280;
+          const rect = canvas.getBoundingClientRect();
+          canvas.dispatchEvent(new MouseEvent("mousedown", {
+            clientX: rect.right + 1, clientY: rect.bottom + 1
+          }));
+        }""")
+        expect(page.locator("#toolbar-inject")).to_be_disabled()
+        assert len(input_calls) == before
+        print("UI_EVIDENCE_SCOPE=synthetic_reconnect_and_replay_refusal_controls_pass")
         page.locator("#vnc-container").evaluate("element => { element.scrollLeft = 0; element.scrollTop = 0; }")
         capture(page, "cv-desktop", images)
         page.reload()
