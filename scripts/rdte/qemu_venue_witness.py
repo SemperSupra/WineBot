@@ -328,6 +328,7 @@ def verify_linux_serial(raw, release):
         exec_count = sum("sched_process_exec:" in line for line in trace)
         expected = 0 if mode == "off" else 1
         require(count == expected and exec_count == expected)
+        require(int(stats[0].group(1)) == expected)
     require(previous_end < lines.index("WINEBOT_LINUX_GUEST_COMPLETE"))
 
 
@@ -432,6 +433,8 @@ def linux_self_test():
     negatives = (
         good.replace(b"pid=6 old_pid", b"pid=7 old_pid"),
         good.replace(b"1/1", b"1/2"),
+        good.replace(b"1/1", b"0/0"),
+        good.replace(b"0/0", b"1/1"),
         good.replace(b"WINEBOT_LINUX_END off", b"WINEBOT_LINUX_END on"),
         good.replace(b"release=fixture", b"release=other"),
         good.replace(b"pid=5\n", b"pid=5\nsched_process_exec: filename=/bin/busybox pid=5\n"),
@@ -449,13 +452,130 @@ def linux_self_test():
     require(packed == initramfs(b"fixture"))
     unpacked = gzip.decompress(packed)
     require(unpacked.startswith(b"070701") and b"TRAILER!!!\0" in unpacked)
-    print("WINEBOT_LINUX self_test=pass positive=1 negative=7 deterministic_archive=pass")
+    print("WINEBOT_LINUX self_test=pass positive=1 negative=9 deterministic_archive=pass")
     return 0
+
+
+
+def verify_transfer_bytes(archive, digest, size):
+    """Check a same-job expected digest before loading from a read-only mount."""
+    require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None)
+    require(type(size) is int and 0 < size <= 16 * 1024**3)
+    require(archive.is_file() and not archive.is_symlink())
+    hasher = hashlib.sha256()
+    count = 0
+    with archive.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
+            count += len(block)
+            require(count <= size)
+            hasher.update(block)
+    require(count == size and hasher.hexdigest() == digest)
+
+
+def verify_loaded_image(receipt, image, source):
+    """Verify actual docker image inspect output after load, not a tag."""
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", image) is not None)
+    require(re.fullmatch(r"[0-9a-f]{40}", source) is not None)
+    require(isinstance(receipt, list) and len(receipt) == 1)
+    item = receipt[0]
+    require(isinstance(item, dict) and item.get("Id") == image)
+    require(item.get("Os") == "linux" and item.get("Architecture") == "amd64")
+    config = item.get("Config")
+    require(isinstance(config, dict))
+    labels, env = config.get("Labels"), config.get("Env")
+    require(isinstance(labels, dict) and isinstance(env, list))
+    require(all(isinstance(entry, str) for entry in env))
+    require(labels.get("org.opencontainers.image.revision") == source)
+    require(labels.get("io.winebot.runtime_mode") == "instrumented")
+    require([entry for entry in env if entry.startswith("WINEBOT_RUNTIME_MODE=")]
+            == ["WINEBOT_RUNTIME_MODE=instrumented"])
+    require([entry for entry in env if entry.startswith("WINEBOT_SOURCE_REVISION=")]
+            == [f"WINEBOT_SOURCE_REVISION={source}"])
+
+
+def transfer_self_test():
+    """Synthetic negative controls only; no Docker, image load or guest run."""
+    image, source = "sha256:" + "a" * 64, "b" * 40
+    good = [{"Id": image, "Os": "linux", "Architecture": "amd64", "Config": {
+        "Labels": {"org.opencontainers.image.revision": source,
+                   "io.winebot.runtime_mode": "instrumented"},
+        "Env": ["WINEBOT_RUNTIME_MODE=instrumented", f"WINEBOT_SOURCE_REVISION={source}"]}}]
+    verify_loaded_image(good, image, source)
+    invalid = [[], good + good]
+    for key, value in (("Id", "sha256:" + "c" * 64), ("Architecture", "arm64"), ("Os", "windows")):
+        invalid.append([{**good[0], key: value}])
+    for key, value in (("org.opencontainers.image.revision", "c" * 40),
+                       ("io.winebot.runtime_mode", "runtime")):
+        bad = json.loads(json.dumps(good))
+        bad[0]["Config"]["Labels"][key] = value
+        invalid.append(bad)
+    bad = json.loads(json.dumps(good))
+    bad[0]["Config"]["Env"].append("WINEBOT_RUNTIME_MODE=runtime")
+    invalid.append(bad)
+    bad = json.loads(json.dumps(good))
+    bad[0]["Config"]["Env"].pop()
+    invalid.append(bad)
+    for receipt in invalid:
+        try:
+            verify_loaded_image(receipt, image, source)
+        except ValueError:
+            continue
+        raise ValueError("invalid image identity accepted")
+    with tempfile.TemporaryDirectory(prefix="wb-transfer-") as directory:
+        archive = Path(directory) / "fixture"
+        data = b"synthetic transfer fixture"
+        archive.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        verify_transfer_bytes(archive, digest, len(data))
+        for wanted, size in (("0" * 64, len(data)), (digest, len(data) - 1),
+                             (digest, len(data) + 1), (digest, 0), (digest, 16 * 1024**3 + 1)):
+            try:
+                verify_transfer_bytes(archive, wanted, size)
+            except ValueError:
+                continue
+            raise ValueError("invalid transfer accepted")
+        link = archive.with_name("link")
+        link.symlink_to(archive)
+        try:
+            verify_transfer_bytes(link, digest, len(data))
+        except ValueError:
+            pass
+        else:
+            raise ValueError("symlink accepted")
+    print("WINEBOT_V2 transfer_self_test=pass positive=2 negative=15 scope=synthetic_only")
+
+
+def transfer_cli(args):
+    """The trusted caller must hold the transfer disk read-only and expectations separately."""
+    stage = "arguments"
+    try:
+        if len(args) == 4 and args[0] == "--verify-transfer-bytes":
+            stage = "archive_bytes"
+            require(re.fullmatch(r"[1-9][0-9]{0,10}", args[3]) is not None)
+            verify_transfer_bytes(Path(args[1]), args[2], int(args[3]))
+        elif len(args) == 4 and args[0] == "--verify-loaded-image":
+            stage = "loaded_identity"
+            receipt = Path(args[1])
+            require(receipt.is_file() and not receipt.is_symlink())
+            with receipt.open("rb") as stream:
+                raw = stream.read(1024 * 1024 + 1)
+            require(0 < len(raw) <= 1024 * 1024)
+            verify_loaded_image(json.loads(raw), args[2], args[3])
+        else:
+            return 2
+        print(f"WINEBOT_V2 stage={stage} result=pass scope=identity_only")
+        return 0
+    except (OSError, ValueError, TypeError):
+        print(f"WINEBOT_V2 stage={stage} result=fail")
+        return 1
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
+        transfer_self_test()
         sys.exit(linux_self_test())
+    if len(sys.argv) > 1 and sys.argv[1] in ("--verify-transfer-bytes", "--verify-loaded-image"):
+        sys.exit(transfer_cli(sys.argv[1:]))
     if len(sys.argv) == 1:
         sys.exit(witness())
     if len(sys.argv) == 6 and sys.argv[1] == "--linux":
