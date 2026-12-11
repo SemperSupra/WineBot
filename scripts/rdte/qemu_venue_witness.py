@@ -1,10 +1,14 @@
-"""Bounded QEMU TCG venue witness using a source-built synthetic guest.
+"""Bounded stock-QEMU TCG synthetic and Linux tracefs venue witnesses.
 
-No guest OS, external networking, host device forwarding, image publication or
-Wine qualification. Only fixed-stage diagnostics are emitted. Python stdlib.
+No networking, host device forwarding, image publication, Wine or connected CRE
+qualification. Only fixed-stage diagnostics are emitted. Python stdlib.
 """
+import gzip
+import hashlib
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -228,5 +232,232 @@ def witness():
         return 1
 
 
+
+# A separate real Linux boot witness. This is still stock QEMU, not CRE.
+LINUX_INIT = b"""#!/bin/busybox sh
+set -eu
+b=/bin/busybox
+stage=mount
+trap 'echo WINEBOT_LINUX_GUEST_FAIL stage=$stage; /bin/busybox poweroff -f' EXIT
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t tracefs tracefs /sys/kernel/tracing
+t=/sys/kernel/tracing
+stage=trace
+echo 0 > "$t/tracing_on"
+echo 0 > "$t/events/enable"
+echo > "$t/trace"
+event="$t/events/sched/sched_process_exec/enable"
+test -f "$event"
+echo 0 > "$event"
+echo 1 > "$t/tracing_on"
+/bin/busybox true &
+p=$!
+wait "$p"
+echo 0 > "$t/tracing_on"
+echo WINEBOT_LINUX_BEGIN off pid=$p
+$b cat "$t/trace"
+echo WINEBOT_LINUX_END off
+echo > "$t/trace"
+echo 1 > "$event"
+echo 1 > "$t/tracing_on"
+/bin/busybox true &
+p=$!
+wait "$p"
+echo 0 > "$t/tracing_on"
+echo WINEBOT_LINUX_BEGIN on pid=$p
+$b cat "$t/trace"
+echo WINEBOT_LINUX_END on
+echo 0 > "$event"
+echo WINEBOT_LINUX_KERNEL release=$($b uname -r)
+echo WINEBOT_LINUX_GUEST_COMPLETE
+trap - EXIT
+exec /bin/busybox poweroff -f
+"""
+
+
+def initramfs(busybox):
+    """Deterministic newc initramfs including console nodes, no host mknod."""
+    archive = bytearray()
+
+    def add(name, mode, data=b"", major=0, minor=0):
+        encoded = name.encode("ascii") + b"\0"
+        fields = (0, mode, 0, 0, 1, 0, len(data), 0, 0, major, minor, len(encoded), 0)
+        archive.extend(b"070701" + "".join(f"{n:08x}" for n in fields).encode("ascii"))
+        archive.extend(encoded)
+        archive.extend(b"\0" * (-len(archive) % 4))
+        archive.extend(data)
+        archive.extend(b"\0" * (-len(archive) % 4))
+
+    for directory in ("bin", "dev", "proc", "sys"):
+        add(directory, 0o40755)
+    add("dev/console", 0o20600, major=5, minor=1)
+    add("dev/null", 0o20666, major=1, minor=3)
+    add("bin/busybox", 0o100755, busybox)
+    add("init", 0o100755, LINUX_INIT)
+    add("TRAILER!!!", 0)
+    return gzip.compress(bytes(archive), mtime=0)
+
+
+def verify_linux_serial(raw, release):
+    """Validate guest-produced trace records outside the guest; no raw export."""
+    lines = raw.decode("ascii", errors="replace").splitlines()
+    require(lines.count("WINEBOT_LINUX_GUEST_COMPLETE") == 1)
+    require(lines.count(f"WINEBOT_LINUX_KERNEL release={release}") == 1)
+    require(not any("WINEBOT_LINUX_GUEST_FAIL" in line for line in lines))
+    previous_end = -1
+    for mode in ("off", "on"):
+        start_pattern = re.compile(rf"WINEBOT_LINUX_BEGIN {mode} pid=([1-9][0-9]*)")
+        starts = [(i, start_pattern.fullmatch(line)) for i, line in enumerate(lines)]
+        starts = [(i, match) for i, match in starts if match is not None]
+        ends = [i for i, line in enumerate(lines) if line == f"WINEBOT_LINUX_END {mode}"]
+        require(len(starts) == 1 and len(ends) == 1)
+        start, match = starts[0]
+        end = ends[0]
+        require(previous_end < start < end)
+        previous_end = end
+        event = re.compile(
+            rf"sched_process_exec:\s+filename=/bin/busybox\s+pid={match.group(1)}(?:\s|$)"
+        )
+        trace = lines[start + 1:end]
+        stats = [re.search(r"entries-in-buffer/entries-written:\s*(\d+)/(\d+)", line)
+                 for line in trace]
+        stats = [match for match in stats if match is not None]
+        require(len(stats) == 1 and stats[0].group(1) == stats[0].group(2))
+        count = sum(event.search(line) is not None for line in trace)
+        exec_count = sum("sched_process_exec:" in line for line in trace)
+        expected = 0 if mode == "off" else 1
+        require(count == expected and exec_count == expected)
+    require(previous_end < lines.index("WINEBOT_LINUX_GUEST_COMPLETE"))
+
+
+def linux_witness(kernel, config, busybox, release):
+    stage = "inputs"
+    process = None
+    try:
+        require(re.fullmatch(r"[A-Za-z0-9._+-]{1,128}", release) is not None)
+        config_text = config.read_text(encoding="ascii")
+        for flag in ("CONFIG_TRACING", "CONFIG_FTRACE", "CONFIG_TRACEPOINTS",
+                     "CONFIG_EVENT_TRACING", "CONFIG_BLK_DEV_INITRD"):
+            require(f"{flag}=y" in config_text.splitlines())
+        qemu = shutil.which("qemu-system-x86_64")
+        require(qemu is not None)
+        with tempfile.TemporaryDirectory(prefix="wb-linux-") as directory:
+            root = Path(directory)
+            archive = root / "initramfs.gz"
+            require(0 < busybox.stat().st_size <= 8 * 1024 * 1024)
+            archive.write_bytes(initramfs(busybox.read_bytes()))
+            for label, path in (("kernel", kernel), ("config", config),
+                                ("busybox", busybox), ("initramfs", archive),
+                                ("qemu", Path(qemu))):
+                require(0 < path.stat().st_size <= 128 * 1024 * 1024)
+                print(f"WINEBOT_LINUX input={label} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")
+            stage = "launch"
+            serial = root / "serial"
+            qmp_path = root / "qmp"
+            process = subprocess.Popen(
+                [qemu, "-no-user-config", "-nodefaults", "-machine", "q35,accel=tcg",
+                 "-cpu", "max", "-m", "1024M", "-smp", "1", "-display", "none",
+                 "-monitor", "none", "-nic", "none", "-no-reboot", "-S",
+                 "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+                 "-kernel", str(kernel), "-initrd", str(archive),
+                 "-append", "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=3"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                wait_for(qmp_path.exists, process)
+                stage = "qmp"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(5)
+                    connection.connect(str(qmp_path))
+                    qmp = QMP(connection)
+                    try:
+                        qmp.command("qmp_capabilities")
+                        version = qmp.command("query-version")["qemu"]
+                        require(all(type(version[k]) is int and version[k] >= 0
+                                    for k in ("major", "minor", "micro")))
+                        require(qmp.command("query-kvm")["enabled"] is False)
+                        require(qmp.command("query-status")["running"] is False)
+                        qmp.command("cont")
+                        require(qmp.command("query-status")["running"] is True)
+                        print("WINEBOT_LINUX stage=qmp_running result=pass mode=tcg "
+                              "version={major}.{minor}.{micro}".format(**version))
+                        stage = "guest_shutdown"
+                        connection.settimeout(150)
+                        for _ in range(128):
+                            event = qmp.read()
+                            if event.get("event") == "SHUTDOWN":
+                                data = event.get("data", {})
+                                require(data.get("guest") is True
+                                        and data.get("reason") == "guest-shutdown")
+                                print("WINEBOT_LINUX stage=guest_shutdown result=pass")
+                                break
+                        else:
+                            raise TimeoutError("shutdown event limit")
+                    finally:
+                        qmp.close()
+                stage = "guest_exit"
+                require(process.wait(timeout=150) == 0)
+                stage = "trace_oracle"
+                require(0 < serial.stat().st_size <= 2 * 1024 * 1024)
+                verify_linux_serial(serial.read_bytes(), release)
+                print(f"WINEBOT_LINUX stage=trace_oracle result=pass release={release} off=0 on=1")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+        require(not os.path.exists(directory))
+        print("WINEBOT_LINUX stage=retirement result=pass")
+        print("WINEBOT_LINUX result=pass scope=stock_qemu_linux_tracefs_only wine=false cre=false")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print(f"WINEBOT_LINUX stage={stage} result=fail")
+        return 1
+
+
+
+def linux_self_test():
+    good = (
+        b"WINEBOT_LINUX_BEGIN off pid=5\n"
+        b"# entries-in-buffer/entries-written: 0/0   #P:1\n"
+        b"WINEBOT_LINUX_END off\n"
+        b"WINEBOT_LINUX_BEGIN on pid=6\n"
+        b"# entries-in-buffer/entries-written: 1/1   #P:1\n"
+        b"busybox-6 [000] ... 1.0: sched_process_exec: filename=/bin/busybox pid=6 old_pid=6\n"
+        b"WINEBOT_LINUX_END on\n"
+        b"WINEBOT_LINUX_KERNEL release=fixture\n"
+        b"WINEBOT_LINUX_GUEST_COMPLETE\n"
+    )
+    verify_linux_serial(good, "fixture")
+    negatives = (
+        good.replace(b"pid=6 old_pid", b"pid=7 old_pid"),
+        good.replace(b"1/1", b"1/2"),
+        good.replace(b"WINEBOT_LINUX_END off", b"WINEBOT_LINUX_END on"),
+        good.replace(b"release=fixture", b"release=other"),
+        good.replace(b"pid=5\n", b"pid=5\nsched_process_exec: filename=/bin/busybox pid=5\n"),
+        good + b"WINEBOT_LINUX_GUEST_COMPLETE\n",
+        good + b"WINEBOT_LINUX_GUEST_FAIL stage=trace\n",
+    )
+    for bad in negatives:
+        require(bad != good)
+        try:
+            verify_linux_serial(bad, "fixture")
+        except ValueError:
+            continue
+        raise ValueError("invalid Linux receipt accepted")
+    packed = initramfs(b"fixture")
+    require(packed == initramfs(b"fixture"))
+    unpacked = gzip.decompress(packed)
+    require(unpacked.startswith(b"070701") and b"TRAILER!!!\0" in unpacked)
+    print("WINEBOT_LINUX self_test=pass positive=1 negative=7 deterministic_archive=pass")
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(witness())
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(linux_self_test())
+    if len(sys.argv) == 1:
+        sys.exit(witness())
+    if len(sys.argv) == 6 and sys.argv[1] == "--linux":
+        sys.exit(linux_witness(*(Path(arg) for arg in sys.argv[2:5]), sys.argv[5]))
+    sys.exit(2)

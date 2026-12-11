@@ -37,4 +37,23 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          python3 scripts/rdte/qemu_venue_witness.py --self-test
           timeout --kill-after=10s 100s python3 scripts/rdte/qemu_venue_witness.py
+      - name: Materialize occurrence-local Linux boot inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends busybox-static
+          release="$(uname -r)"
+          dpkg-query -S "/boot/vmlinuz-$release" "/boot/config-$release"
+          dpkg-query -W busybox-static
+          install -d -m 0700 "$RUNNER_TEMP/winebot-linux"
+          sudo install -m 0644 "/boot/vmlinuz-$release" "$RUNNER_TEMP/winebot-linux/kernel"
+          sudo install -m 0644 "/boot/config-$release" "$RUNNER_TEMP/winebot-linux/config"
+      - name: Boot real Linux and verify tracefs off/on controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=10s 210s python3 scripts/rdte/qemu_venue_witness.py --linux \
+            "$RUNNER_TEMP/winebot-linux/kernel" "$RUNNER_TEMP/winebot-linux/config" \
+            "$(command -v busybox)" "$(uname -r)"
