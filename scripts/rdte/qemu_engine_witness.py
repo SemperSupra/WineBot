@@ -49,10 +49,25 @@ echo WB_BOOT_SWITCH_ROOT
 exec $b switch_root /newroot /usr/local/sbin/wb-engine-init
 """
 
-GUEST_INIT = """#!/bin/sh
+GUEST_INIT = """#!/usr/local/bin/wb-busybox sh
+# Keep PID 1 independent of the dynamic userspace worker. A worker failure
+# must be observable and must never implicitly terminate init.
+if [ "$$" = 1 ]; then
+    echo WB_BOOT_SUPERVISOR
+    if /bin/sh "$0" worker; then
+        echo WB_ENGINE_WORKER_OK
+    else
+        echo WB_BOOT_WORKER_FAILED
+    fi
+    /usr/local/bin/wb-busybox sync
+    /usr/local/bin/wb-busybox poweroff -f
+    echo WB_BOOT_POWEROFF_RETURNED
+    while :; do /usr/local/bin/wb-busybox sleep 1; done
+fi
+test "$#" = 1 && test "$1" = worker || exit 2
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-stage=mounts
+stage=mount_run
 daemon=
 finish() {
     rc=$?
@@ -64,15 +79,21 @@ finish() {
     fi
     if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || :; wait "$daemon" || :; fi
     sync
-    /usr/local/bin/wb-busybox poweroff -f
+    exit "$rc"
 }
 trap finish EXIT
 echo WB_BOOT_USERSPACE
 mount -t tmpfs -o mode=0755 tmpfs /run
+echo WB_BOOT_RUN_MOUNTED
+stage=mount_cgroup
 mount -t cgroup2 none /sys/fs/cgroup
+echo WB_BOOT_CGROUP_MOUNTED
+stage=mount_devices
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+echo WB_BOOT_DEVICES_MOUNTED
+stage=mount_effect
 mkdir -p /effect /run/fixture/bin
 test -b /dev/vdb
 mount -t ext4 /dev/vdb /effect
@@ -120,7 +141,7 @@ sync
 umount /effect
 echo "WB_ENGINE_COMPLETE"
 trap - EXIT
-exec /usr/local/bin/wb-busybox poweroff -f
+exit 0
 """
 
 EFFECT = b"winebot-engine-effect-v1\n"
@@ -147,16 +168,20 @@ def verify_serial(raw):
         "WB_ENGINE_DAEMON driver=vfs",
         "WB_ENGINE_CONTAINER effect=written root_write=refused retired=true",
         "WB_ENGINE_COMPLETE",
+        "WB_ENGINE_WORKER_OK",
     ])
 
 
 BOOT_MARKERS = {
     "WB_BOOT_BEGIN", "WB_BOOT_MODULES", "WB_BOOT_ROOT_MOUNTED",
-    "WB_BOOT_SWITCH_ROOT", "WB_BOOT_USERSPACE",
+    "WB_BOOT_SWITCH_ROOT", "WB_BOOT_USERSPACE", "WB_BOOT_SUPERVISOR",
+    "WB_BOOT_WORKER_FAILED", "WB_BOOT_POWEROFF_RETURNED",
+    "WB_BOOT_RUN_MOUNTED", "WB_BOOT_CGROUP_MOUNTED", "WB_BOOT_DEVICES_MOUNTED",
     *("WB_BOOT_FAIL stage=" + stage for stage in
       ("mounts", "modules", "root_disk", "move_mounts", "switch_root")),
     *("WB_ENGINE_FAIL stage=" + stage for stage in
-      ("mounts", "userspace", "engine", "container", "retirement")),
+      ("mount_run", "mount_cgroup", "mount_devices", "mount_effect",
+       "userspace", "engine", "container", "retirement")),
 }
 
 
@@ -172,11 +197,17 @@ def failure_diagnostics(raw):
     ):
         if any(signature in line for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
+    # Only a fixed classification, never raw panic text or exit-code payload.
+    for label, code in (("init_exit_zero", "00000000"), ("init_sigsegv", "0000000b"),
+                        ("init_sigill", "00000004"), ("init_exit_one", "00000100")):
+        if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
+               for line in lines):
+            markers.append("WB_BOOT_DIAG " + label)
     return markers
 
 
 def self_test():
-    good = b"WB_ENGINE_USERSPACE ubuntu=24.04\nWB_ENGINE_DAEMON driver=vfs\nWB_ENGINE_CONTAINER effect=written root_write=refused retired=true\nWB_ENGINE_COMPLETE\n"
+    good = b"WB_ENGINE_USERSPACE ubuntu=24.04\nWB_ENGINE_DAEMON driver=vfs\nWB_ENGINE_CONTAINER effect=written root_write=refused retired=true\nWB_ENGINE_COMPLETE\nWB_ENGINE_WORKER_OK\n"
     verify_serial(good)
     verify_effect(EFFECT)
     negatives = (
@@ -185,6 +216,7 @@ def self_test():
         good.replace(b"retired=true", b"retired=false"),
         good.replace(b"WB_ENGINE_COMPLETE\n", b""),
         good + b"WB_ENGINE_COMPLETE\n",
+        good.replace(b"WB_ENGINE_WORKER_OK\n", b""),
         good + b"WB_ENGINE_FAIL stage=retirement\n",
     )
     for bad in negatives:
@@ -202,7 +234,11 @@ def self_test():
     require(failure_diagnostics(b"WB_BOOT_BEGIN\nKernel panic - not syncing: private text\n")
             == ["WB_BOOT_BEGIN", "WB_BOOT_DIAG kernel_panic"])
     require(failure_diagnostics(b"WB_BOOT_FAIL stage=secret\nWB_BOOT_BEGIN injected\n") == [])
-    print("WB_ENGINE_SELF_TEST positive=3 negative=10 scope=synthetic")
+    require(failure_diagnostics(b"WB_BOOT_SUPERVISOR\nWB_BOOT_WORKER_FAILED\n"
+                                b"Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b\n")
+            == ["WB_BOOT_SUPERVISOR", "WB_BOOT_WORKER_FAILED", "WB_BOOT_DIAG kernel_panic",
+                "WB_BOOT_DIAG init_killed", "WB_BOOT_DIAG init_sigsegv"])
+    print("WB_ENGINE_SELF_TEST positive=4 negative=11 scope=synthetic")
 
 
 def witness(kernel, busybox, release, rootfs):
