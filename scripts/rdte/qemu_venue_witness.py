@@ -6,6 +6,7 @@ qualification. Only fixed-stage diagnostics are emitted. Python stdlib.
 import gzip
 import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
@@ -293,6 +294,40 @@ echo "WINEBOT_CGROUP_RETIRED $($b grep '^populated ' "$g/cgroup.events")"
 test -z "$($b cat "$g/cgroup.procs")"
 $b rmdir "$g"
 echo WINEBOT_CGROUP_END
+stage=storage
+$b mount -t devtmpfs devtmpfs /dev
+for module in /modules/*.ko; do
+    test -f "$module" || continue
+    $b insmod "$module"
+done
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    test ! -b /dev/vda || break
+    $b sleep 1
+done
+test -b /dev/vda
+test "$($b cat /sys/block/vda/ro)" = 1
+# A raw write to the dedicated synthetic read-only disk must fail.
+if $b dd if=/dev/zero of=/dev/vda bs=512 count=1 2>/dev/null; then
+    exit 1
+fi
+$b mkdir -p /lower /scratch /merged
+$b mount -t ext4 -o ro,noload /dev/vda /lower
+test -f /lower/payload
+echo WINEBOT_STORAGE_BEGIN
+echo "WINEBOT_STORAGE_RO $($b cat /sys/block/vda/ro)"
+echo WINEBOT_STORAGE_WRITE refused
+echo "WINEBOT_STORAGE_ORIGINAL $($b sha256sum /lower/payload | $b cut -d ' ' -f1)"
+$b mount -t tmpfs -o size=16m tmpfs /scratch
+$b mkdir /scratch/upper /scratch/work
+$b mount -t overlay overlay -o lowerdir=/lower,upperdir=/scratch/upper,workdir=/scratch/work /merged
+echo "WINEBOT_STORAGE_OVERLAY_BEFORE $($b sha256sum /merged/payload | $b cut -d ' ' -f1)"
+echo 'winebot disposable overlay' > /merged/payload
+echo "WINEBOT_STORAGE_OVERLAY_AFTER $($b sha256sum /merged/payload | $b cut -d ' ' -f1)"
+echo "WINEBOT_STORAGE_LOWER_AFTER $($b sha256sum /lower/payload | $b cut -d ' ' -f1)"
+$b umount /merged
+$b umount /scratch
+$b umount /lower
+echo WINEBOT_STORAGE_END
 echo WINEBOT_LINUX_KERNEL release=$($b uname -r)
 echo WINEBOT_LINUX_GUEST_COMPLETE
 trap - EXIT
@@ -300,7 +335,7 @@ exec /bin/busybox poweroff -f
 """
 
 
-def initramfs(busybox):
+def initramfs(busybox, modules=()):
     """Deterministic newc initramfs including console nodes, no host mknod."""
     archive = bytearray()
 
@@ -318,9 +353,76 @@ def initramfs(busybox):
     add("dev/console", 0o20600, major=5, minor=1)
     add("dev/null", 0o20666, major=1, minor=3)
     add("bin/busybox", 0o100755, busybox)
+    add("modules", 0o40755)
+    for index, module in enumerate(modules):
+        add(f"modules/{index:03d}.ko", 0o100644, module)
     add("init", 0o100755, LINUX_INIT)
     add("TRAILER!!!", 0)
     return gzip.compress(bytes(archive), mtime=0)
+
+
+STORAGE_PAYLOAD = b"winebot read-only transfer fixture\n"
+STORAGE_OVERLAY = b"winebot disposable overlay\n"
+
+
+def digest_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def storage_modules(release):
+    """Use only the executing runner kernel's matching dependency order."""
+    modules = []
+    seen = set()
+    module_root = Path("/lib/modules", release).resolve()
+    for name in ("virtio_pci", "virtio_blk", "ext4", "overlay"):
+        output = subprocess.check_output(
+            ["modprobe", "--set-version", release, "--show-depends", name],
+            text=True, timeout=20,
+        )
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "builtin":
+                continue
+            require(len(parts) == 2 and parts[0] == "insmod")
+            path = Path(parts[1]).resolve()
+            require(path.is_relative_to(module_root) and path.is_file())
+            if path in seen:
+                continue
+            seen.add(path)
+            require(len(seen) <= 64 and 0 < path.stat().st_size <= 16 * 1024**2)
+            if path.suffix == ".zst":
+                data = subprocess.check_output(["zstd", "-dc", str(path)], timeout=20)
+            elif path.suffix == ".xz":
+                data = lzma.decompress(path.read_bytes())
+            elif path.suffix == ".gz":
+                data = gzip.decompress(path.read_bytes())
+            else:
+                require(path.suffix == ".ko")
+                data = path.read_bytes()
+            require(data.startswith(b"\x7fELF") and len(data) <= 16 * 1024**2)
+            modules.append(data)
+            print(f"WINEBOT_STORAGE module={path.name} sha256={digest_bytes(data)}")
+    require(sum(map(len, modules)) <= 64 * 1024**2)
+    return modules
+
+
+def verify_storage_serial(lines, previous_end, complete):
+    receipt = [(i, line) for i, line in enumerate(lines)
+               if line.startswith("WINEBOT_STORAGE_")]
+    original = digest_bytes(STORAGE_PAYLOAD)
+    changed = digest_bytes(STORAGE_OVERLAY)
+    require(len(receipt) == 8)
+    require(previous_end < receipt[0][0] < receipt[-1][0] < complete)
+    require([line for _, line in receipt] == [
+        "WINEBOT_STORAGE_BEGIN",
+        "WINEBOT_STORAGE_RO 1",
+        "WINEBOT_STORAGE_WRITE refused",
+        f"WINEBOT_STORAGE_ORIGINAL {original}",
+        f"WINEBOT_STORAGE_OVERLAY_BEFORE {original}",
+        f"WINEBOT_STORAGE_OVERLAY_AFTER {changed}",
+        f"WINEBOT_STORAGE_LOWER_AFTER {original}",
+        "WINEBOT_STORAGE_END",
+    ])
 
 
 def verify_linux_serial(raw, release):
@@ -355,6 +457,7 @@ def verify_linux_serial(raw, release):
         require(int(stats[0].group(1)) == expected)
     complete = lines.index("WINEBOT_LINUX_GUEST_COMPLETE")
     verify_cgroup_serial(lines, previous_end, complete)
+    verify_storage_serial(lines, lines.index("WINEBOT_CGROUP_END"), complete)
 
 
 def verify_cgroup_serial(lines, previous_end, complete):
@@ -394,7 +497,21 @@ def linux_witness(kernel, config, busybox, release):
             root = Path(directory)
             archive = root / "initramfs.gz"
             require(0 < busybox.stat().st_size <= 8 * 1024 * 1024)
-            archive.write_bytes(initramfs(busybox.read_bytes()))
+            stage = "storage_inputs"
+            modules = storage_modules(release)
+            archive.write_bytes(initramfs(busybox.read_bytes(), modules))
+            payload = root / "payload-dir"
+            payload.mkdir()
+            (payload / "payload").write_bytes(STORAGE_PAYLOAD)
+            disk = root / "transfer.ext4"
+            with disk.open("wb") as stream:
+                stream.truncate(16 * 1024**2)
+            subprocess.run(
+                ["mke2fs", "-q", "-t", "ext4", "-F", "-d", str(payload), str(disk)],
+                check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            disk_digest = digest_bytes(disk.read_bytes())
+            print(f"WINEBOT_STORAGE disk_sha256={disk_digest} bytes={disk.stat().st_size}")
             for label, path in (("kernel", kernel), ("config", config),
                                 ("busybox", busybox), ("initramfs", archive),
                                 ("qemu", Path(qemu))):
@@ -408,6 +525,8 @@ def linux_witness(kernel, config, busybox, release):
                  "-cpu", "max", "-m", "1024M", "-smp", "1", "-display", "none",
                  "-monitor", "none", "-nic", "none", "-no-reboot", "-S",
                  "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+                 "-drive", f"file={disk},format=raw,if=none,id=transfer,readonly=on",
+                 "-device", "virtio-blk-pci,drive=transfer",
                  "-kernel", str(kernel), "-initrd", str(archive),
                  "-append", "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=3"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -451,13 +570,16 @@ def linux_witness(kernel, config, busybox, release):
                 verify_linux_serial(serial.read_bytes(), release)
                 print(f"WINEBOT_LINUX stage=trace_oracle result=pass release={release} off=0 on=1")
                 print("WINEBOT_LINUX stage=cgroup_leaf result=pass controllers=cpu,memory,pids retired=true")
+                stage = "storage_host_oracle"
+                require(digest_bytes(disk.read_bytes()) == disk_digest)
+                print("WINEBOT_STORAGE stage=guest_read_only_overlay result=pass host_disk_unchanged=true")
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=10)
         require(not os.path.exists(directory))
         print("WINEBOT_LINUX stage=retirement result=pass")
-        print("WINEBOT_LINUX result=pass scope=stock_qemu_linux_tracefs_cgroup wine=false cre=false")
+        print("WINEBOT_LINUX result=pass scope=stock_qemu_linux_tracefs_cgroup_storage wine=false cre=false")
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print(f"WINEBOT_LINUX stage={stage} result=fail")
@@ -482,6 +604,14 @@ def linux_self_test():
         b"WINEBOT_CGROUP_PROC 0::/wb-witness\n"
         b"WINEBOT_CGROUP_RETIRED populated 0\n"
         b"WINEBOT_CGROUP_END\n"
+        b"WINEBOT_STORAGE_BEGIN\n"
+        b"WINEBOT_STORAGE_RO 1\n"
+        b"WINEBOT_STORAGE_WRITE refused\n"
+        + f"WINEBOT_STORAGE_ORIGINAL {digest_bytes(STORAGE_PAYLOAD)}\n".encode()
+        + f"WINEBOT_STORAGE_OVERLAY_BEFORE {digest_bytes(STORAGE_PAYLOAD)}\n".encode()
+        + f"WINEBOT_STORAGE_OVERLAY_AFTER {digest_bytes(STORAGE_OVERLAY)}\n".encode()
+        + f"WINEBOT_STORAGE_LOWER_AFTER {digest_bytes(STORAGE_PAYLOAD)}\n".encode()
+        + b"WINEBOT_STORAGE_END\n"
         b"WINEBOT_LINUX_KERNEL release=fixture\n"
         b"WINEBOT_LINUX_GUEST_COMPLETE\n"
     )
@@ -504,6 +634,13 @@ def linux_self_test():
         good.replace(b"populated 0", b"populated 1"),
         good.replace(b"WINEBOT_CGROUP_END\n", b""),
         good.replace(b"WINEBOT_CGROUP_END\n", b"WINEBOT_CGROUP_END\nWINEBOT_CGROUP_END\n"),
+        good.replace(b"WINEBOT_STORAGE_RO 1", b"WINEBOT_STORAGE_RO 0"),
+        good.replace(b"WINEBOT_STORAGE_WRITE refused", b"WINEBOT_STORAGE_WRITE allowed"),
+        good.replace(f"WINEBOT_STORAGE_OVERLAY_AFTER {digest_bytes(STORAGE_OVERLAY)}".encode(),
+                     f"WINEBOT_STORAGE_OVERLAY_AFTER {digest_bytes(STORAGE_PAYLOAD)}".encode()),
+        good.replace(f"WINEBOT_STORAGE_LOWER_AFTER {digest_bytes(STORAGE_PAYLOAD)}".encode(),
+                     f"WINEBOT_STORAGE_LOWER_AFTER {digest_bytes(STORAGE_OVERLAY)}".encode()),
+        good.replace(b"WINEBOT_STORAGE_END\n", b""),
     )
     for bad in negatives:
         require(bad != good)
@@ -516,7 +653,7 @@ def linux_self_test():
     require(packed == initramfs(b"fixture"))
     unpacked = gzip.decompress(packed)
     require(unpacked.startswith(b"070701") and b"TRAILER!!!\0" in unpacked)
-    print("WINEBOT_LINUX self_test=pass positive=1 negative=17 deterministic_archive=pass")
+    print("WINEBOT_LINUX self_test=pass positive=1 negative=22 deterministic_archive=pass")
     return 0
 
 

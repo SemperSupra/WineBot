@@ -43,14 +43,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends busybox-static
+          sudo apt-get install -y --no-install-recommends busybox-static kmod zstd e2fsprogs
           release="$(uname -r)"
           dpkg-query -S "/boot/vmlinuz-$release" "/boot/config-$release"
           dpkg-query -W busybox-static
           install -d -m 0700 "$RUNNER_TEMP/winebot-linux"
           sudo install -m 0644 "/boot/vmlinuz-$release" "$RUNNER_TEMP/winebot-linux/kernel"
           sudo install -m 0644 "/boot/config-$release" "$RUNNER_TEMP/winebot-linux/config"
-      - name: Boot real Linux and verify tracefs off/on controls
+      - name: Boot real Linux and verify tracefs, cgroup and read-only storage controls
         shell: bash
         run: |
           set -euo pipefail
