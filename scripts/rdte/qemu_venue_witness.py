@@ -269,6 +269,30 @@ echo WINEBOT_LINUX_BEGIN on pid=$p
 $b cat "$t/trace"
 echo WINEBOT_LINUX_END on
 echo 0 > "$event"
+stage=cgroup
+c=/sys/fs/cgroup
+$b mount -t cgroup2 none "$c"
+echo '+cpu +memory +pids' > "$c/cgroup.subtree_control"
+g="$c/wb-witness"
+$b mkdir "$g"
+echo '50000 100000' > "$g/cpu.max"
+echo 67108864 > "$g/memory.max"
+echo 8 > "$g/pids.max"
+/bin/busybox sleep 60 &
+p=$!
+echo "$p" > "$g/cgroup.procs"
+echo WINEBOT_CGROUP_BEGIN pid=$p
+echo "WINEBOT_CGROUP_CPU $($b cat "$g/cpu.max")"
+echo "WINEBOT_CGROUP_MEMORY $($b cat "$g/memory.max")"
+echo "WINEBOT_CGROUP_PIDS $($b cat "$g/pids.max")"
+echo "WINEBOT_CGROUP_MEMBER $($b cat "$g/cgroup.procs")"
+echo "WINEBOT_CGROUP_PROC $($b cat "/proc/$p/cgroup")"
+$b kill "$p"
+wait "$p" || :
+echo "WINEBOT_CGROUP_RETIRED $($b grep '^populated ' "$g/cgroup.events")"
+test -z "$($b cat "$g/cgroup.procs")"
+$b rmdir "$g"
+echo WINEBOT_CGROUP_END
 echo WINEBOT_LINUX_KERNEL release=$($b uname -r)
 echo WINEBOT_LINUX_GUEST_COMPLETE
 trap - EXIT
@@ -329,7 +353,28 @@ def verify_linux_serial(raw, release):
         expected = 0 if mode == "off" else 1
         require(count == expected and exec_count == expected)
         require(int(stats[0].group(1)) == expected)
-    require(previous_end < lines.index("WINEBOT_LINUX_GUEST_COMPLETE"))
+    complete = lines.index("WINEBOT_LINUX_GUEST_COMPLETE")
+    verify_cgroup_serial(lines, previous_end, complete)
+
+
+def verify_cgroup_serial(lines, previous_end, complete):
+    """Match actual leaf readbacks and process identity; no stress/host claim."""
+    receipt = [(i, line) for i, line in enumerate(lines)
+               if line.startswith("WINEBOT_CGROUP_")]
+    require(len(receipt) == 8)
+    require(previous_end < receipt[0][0] < receipt[-1][0] < complete)
+    match = re.fullmatch(r"WINEBOT_CGROUP_BEGIN pid=([1-9][0-9]*)", receipt[0][1])
+    require(match is not None)
+    pid = match.group(1)
+    require([line for _, line in receipt[1:]] == [
+        "WINEBOT_CGROUP_CPU 50000 100000",
+        "WINEBOT_CGROUP_MEMORY 67108864",
+        "WINEBOT_CGROUP_PIDS 8",
+        f"WINEBOT_CGROUP_MEMBER {pid}",
+        "WINEBOT_CGROUP_PROC 0::/wb-witness",
+        "WINEBOT_CGROUP_RETIRED populated 0",
+        "WINEBOT_CGROUP_END",
+    ])
 
 
 def linux_witness(kernel, config, busybox, release):
@@ -339,7 +384,9 @@ def linux_witness(kernel, config, busybox, release):
         require(re.fullmatch(r"[A-Za-z0-9._+-]{1,128}", release) is not None)
         config_text = config.read_text(encoding="ascii")
         for flag in ("CONFIG_TRACING", "CONFIG_FTRACE", "CONFIG_TRACEPOINTS",
-                     "CONFIG_EVENT_TRACING", "CONFIG_BLK_DEV_INITRD"):
+                     "CONFIG_EVENT_TRACING", "CONFIG_BLK_DEV_INITRD",
+                     "CONFIG_CGROUPS", "CONFIG_CFS_BANDWIDTH", "CONFIG_MEMCG",
+                     "CONFIG_CGROUP_PIDS"):
             require(f"{flag}=y" in config_text.splitlines())
         qemu = shutil.which("qemu-system-x86_64")
         require(qemu is not None)
@@ -403,13 +450,14 @@ def linux_witness(kernel, config, busybox, release):
                 require(0 < serial.stat().st_size <= 2 * 1024 * 1024)
                 verify_linux_serial(serial.read_bytes(), release)
                 print(f"WINEBOT_LINUX stage=trace_oracle result=pass release={release} off=0 on=1")
+                print("WINEBOT_LINUX stage=cgroup_leaf result=pass controllers=cpu,memory,pids retired=true")
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=10)
         require(not os.path.exists(directory))
         print("WINEBOT_LINUX stage=retirement result=pass")
-        print("WINEBOT_LINUX result=pass scope=stock_qemu_linux_tracefs_only wine=false cre=false")
+        print("WINEBOT_LINUX result=pass scope=stock_qemu_linux_tracefs_cgroup wine=false cre=false")
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print(f"WINEBOT_LINUX stage={stage} result=fail")
@@ -426,6 +474,14 @@ def linux_self_test():
         b"# entries-in-buffer/entries-written: 1/1   #P:1\n"
         b"busybox-6 [000] ... 1.0: sched_process_exec: filename=/bin/busybox pid=6 old_pid=6\n"
         b"WINEBOT_LINUX_END on\n"
+        b"WINEBOT_CGROUP_BEGIN pid=7\n"
+        b"WINEBOT_CGROUP_CPU 50000 100000\n"
+        b"WINEBOT_CGROUP_MEMORY 67108864\n"
+        b"WINEBOT_CGROUP_PIDS 8\n"
+        b"WINEBOT_CGROUP_MEMBER 7\n"
+        b"WINEBOT_CGROUP_PROC 0::/wb-witness\n"
+        b"WINEBOT_CGROUP_RETIRED populated 0\n"
+        b"WINEBOT_CGROUP_END\n"
         b"WINEBOT_LINUX_KERNEL release=fixture\n"
         b"WINEBOT_LINUX_GUEST_COMPLETE\n"
     )
@@ -440,6 +496,14 @@ def linux_self_test():
         good.replace(b"pid=5\n", b"pid=5\nsched_process_exec: filename=/bin/busybox pid=5\n"),
         good + b"WINEBOT_LINUX_GUEST_COMPLETE\n",
         good + b"WINEBOT_LINUX_GUEST_FAIL stage=trace\n",
+        good.replace(b"50000 100000", b"max 100000"),
+        good.replace(b"MEMORY 67108864", b"MEMORY max"),
+        good.replace(b"PIDS 8", b"PIDS 9"),
+        good.replace(b"MEMBER 7", b"MEMBER 8"),
+        good.replace(b"0::/wb-witness", b"0::/"),
+        good.replace(b"populated 0", b"populated 1"),
+        good.replace(b"WINEBOT_CGROUP_END\n", b""),
+        good.replace(b"WINEBOT_CGROUP_END\n", b"WINEBOT_CGROUP_END\nWINEBOT_CGROUP_END\n"),
     )
     for bad in negatives:
         require(bad != good)
@@ -452,7 +516,7 @@ def linux_self_test():
     require(packed == initramfs(b"fixture"))
     unpacked = gzip.decompress(packed)
     require(unpacked.startswith(b"070701") and b"TRAILER!!!\0" in unpacked)
-    print("WINEBOT_LINUX self_test=pass positive=1 negative=9 deterministic_archive=pass")
+    print("WINEBOT_LINUX self_test=pass positive=1 negative=17 deterministic_archive=pass")
     return 0
 
 
