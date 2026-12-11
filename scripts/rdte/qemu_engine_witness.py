@@ -17,22 +17,35 @@ from qemu_venue_witness import QMP, initramfs, require, storage_modules, wait_fo
 EARLY_INIT = b"""#!/bin/busybox sh
 set -eu
 b=/bin/busybox
+stage=mounts
+trap 'echo WB_BOOT_FAIL stage=$stage; $b poweroff -f' EXIT
+echo WB_BOOT_BEGIN
 $b mount -t devtmpfs devtmpfs /dev
 $b mount -t proc proc /proc
 $b mount -t sysfs sysfs /sys
+stage=modules
 for module in /modules/*.ko; do
     test -f "$module" || continue
     $b insmod "$module"
 done
+echo WB_BOOT_MODULES
+stage=root_disk
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     test ! -b /dev/vda || break
     $b sleep 1
 done
 $b mkdir /newroot
+test -b /dev/vda
 $b mount -t ext4 /dev/vda /newroot
+test -x /newroot/usr/local/sbin/wb-engine-init
+echo WB_BOOT_ROOT_MOUNTED
+stage=move_mounts
 for dir in dev proc sys; do
-    $b mount --move "/$dir" "/newroot/$dir"
+    test -d "/newroot/$dir"
+    $b mount -o move "/$dir" "/newroot/$dir"
 done
+stage=switch_root
+echo WB_BOOT_SWITCH_ROOT
 exec $b switch_root /newroot /usr/local/sbin/wb-engine-init
 """
 
@@ -44,17 +57,22 @@ daemon=
 finish() {
     rc=$?
     trap - EXIT
+    set +e
     if [ "$rc" != 0 ]; then
         echo "WB_ENGINE_FAIL stage=$stage"
-        if [ -f /run/wb-engine.log ]; then tail -n 12 /run/wb-engine.log; fi
+        # Raw daemon logs remain in the disposable guest.
     fi
     if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || :; wait "$daemon" || :; fi
     sync
     /usr/local/bin/wb-busybox poweroff -f
 }
 trap finish EXIT
+echo WB_BOOT_USERSPACE
 mount -t tmpfs -o mode=0755 tmpfs /run
 mount -t cgroup2 none /sys/fs/cgroup
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mkdir -p /effect /run/fixture/bin
 test -b /dev/vdb
 mount -t ext4 /dev/vdb /effect
@@ -132,6 +150,31 @@ def verify_serial(raw):
     ])
 
 
+BOOT_MARKERS = {
+    "WB_BOOT_BEGIN", "WB_BOOT_MODULES", "WB_BOOT_ROOT_MOUNTED",
+    "WB_BOOT_SWITCH_ROOT", "WB_BOOT_USERSPACE",
+    *("WB_BOOT_FAIL stage=" + stage for stage in
+      ("mounts", "modules", "root_disk", "move_mounts", "switch_root")),
+    *("WB_ENGINE_FAIL stage=" + stage for stage in
+      ("mounts", "userspace", "engine", "container", "retirement")),
+}
+
+
+def failure_diagnostics(raw):
+    """Fixed allowlisted labels only; never export guest text or daemon logs."""
+    lines = raw.decode("ascii", errors="replace").splitlines()
+    markers = sorted(set(lines) & BOOT_MARKERS)
+    for label, signature in (
+        ("kernel_panic", "Kernel panic - not syncing:"),
+        ("init_killed", "Attempted to kill init!"),
+        ("init_exec_failure", "Failed to execute"),
+        ("root_mount_failure", "Unable to mount root fs"),
+    ):
+        if any(signature in line for line in lines):
+            markers.append("WB_BOOT_DIAG " + label)
+    return markers
+
+
 def self_test():
     good = b"WB_ENGINE_USERSPACE ubuntu=24.04\nWB_ENGINE_DAEMON driver=vfs\nWB_ENGINE_CONTAINER effect=written root_write=refused retired=true\nWB_ENGINE_COMPLETE\n"
     verify_serial(good)
@@ -156,7 +199,10 @@ def self_test():
         except ValueError:
             continue
         raise ValueError("invalid effect accepted")
-    print("WB_ENGINE_SELF_TEST positive=2 negative=9 scope=synthetic")
+    require(failure_diagnostics(b"WB_BOOT_BEGIN\nKernel panic - not syncing: private text\n")
+            == ["WB_BOOT_BEGIN", "WB_BOOT_DIAG kernel_panic"])
+    require(failure_diagnostics(b"WB_BOOT_FAIL stage=secret\nWB_BOOT_BEGIN injected\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=3 negative=10 scope=synthetic")
 
 
 def witness(kernel, busybox, release, rootfs):
@@ -212,6 +258,11 @@ def witness(kernel, busybox, release, rootfs):
                         for _ in range(128):
                             event = qmp.read()
                             if event.get("event") == "SHUTDOWN":
+                                reason = event.get("data", {}).get("reason")
+                                known = ("guest-shutdown", "guest-reset", "guest-panic",
+                                         "host-error", "host-qmp-quit", "host-signal")
+                                print("WB_BOOT_QMP_SHUTDOWN reason=" +
+                                      (reason if reason in known else "other"))
                                 require(event.get("data", {}).get("guest") is True)
                                 require(event["data"].get("reason") == "guest-shutdown")
                                 break
@@ -224,10 +275,10 @@ def witness(kernel, busybox, release, rootfs):
                 require(serial.stat().st_size <= 2 * 1024 * 1024)
                 raw = serial.read_bytes()
                 # Public-safe fixed fixture; only emit scoped stage markers.
+                verify_serial(raw)
                 for line in raw.decode("ascii", errors="replace").splitlines():
                     if line.startswith("WB_ENGINE_"):
                         print(line)
-                verify_serial(raw)
                 stage = "independent_effect"
                 value = subprocess.check_output(["debugfs", "-R", "cat /receipt", str(effect)],
                                                 stderr=subprocess.DEVNULL, timeout=15)
@@ -239,6 +290,9 @@ def witness(kernel, busybox, release, rootfs):
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=10)
+                if serial.is_file() and serial.stat().st_size <= 2 * 1024 * 1024:
+                    for marker in failure_diagnostics(serial.read_bytes()):
+                        print(marker)
         require(not os.path.exists(directory))
         print("WB_ENGINE_RESULT pass scope=stock_qemu_offline_engine_synthetic wine=false cre=false")
         return 0
