@@ -335,7 +335,7 @@ exec /bin/busybox poweroff -f
 """
 
 
-def initramfs(busybox, modules=()):
+def initramfs(busybox, modules=(), init=LINUX_INIT):
     """Deterministic newc initramfs including console nodes, no host mknod."""
     archive = bytearray()
 
@@ -356,7 +356,7 @@ def initramfs(busybox, modules=()):
     add("modules", 0o40755)
     for index, module in enumerate(modules):
         add(f"modules/{index:03d}.ko", 0o100644, module)
-    add("init", 0o100755, LINUX_INIT)
+    add("init", 0o100755, init)
     add("TRAILER!!!", 0)
     return gzip.compress(bytes(archive), mtime=0)
 

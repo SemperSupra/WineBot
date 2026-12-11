@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/qemu-venue-witness.yml'
       - 'scripts/rdte/qemu_venue_witness.py'
+      - 'scripts/rdte/qemu_engine_witness.py'
 
 permissions: {}
 
@@ -14,7 +15,7 @@ jobs:
       github.repository == 'SemperSupra/WineBot' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -57,3 +58,30 @@ jobs:
           timeout --kill-after=10s 210s python3 scripts/rdte/qemu_venue_witness.py --linux \
             "$RUNNER_TEMP/winebot-linux/kernel" "$RUNNER_TEMP/winebot-linux/config" \
             "$(command -v busybox)" "$(uname -r)"
+      - name: Materialize signed snapshot Linux userspace and Docker Engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends mmdebstrap qemu-utils
+          root="$RUNNER_TEMP/winebot-linux/rootfs"
+          sudo mmdebstrap --variant=minbase \
+            --include=docker.io,ca-certificates,kmod,iproute2 \
+            noble "$root" \
+            "deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20250115T000000Z/ noble main universe"
+          sudo install -d "$root/usr/local/sbin" "$root/usr/local/bin"
+          python3 scripts/rdte/qemu_engine_witness.py --guest-init > "$RUNNER_TEMP/winebot-linux/guest-init"
+          sudo install -m 0755 "$RUNNER_TEMP/winebot-linux/guest-init" "$root/usr/local/sbin/wb-engine-init"
+          sudo install -m 0755 "$(command -v busybox)" "$root/usr/local/bin/wb-busybox"
+          sudo chroot "$root" dpkg-query -W | LC_ALL=C sort | sha256sum
+          sudo chroot "$root" dpkg-query -W docker.io containerd runc
+          disk="$RUNNER_TEMP/winebot-linux/rootfs.ext4"
+          truncate -s 2G "$disk"
+          sudo mke2fs -q -t ext4 -F -d "$root" "$disk"
+      - name: Boot full Linux and independently verify offline Docker effect
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/rdte/qemu_engine_witness.py --self-test
+          timeout --kill-after=10s 550s python3 scripts/rdte/qemu_engine_witness.py \
+            "$RUNNER_TEMP/winebot-linux/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$RUNNER_TEMP/winebot-linux/rootfs.ext4"
