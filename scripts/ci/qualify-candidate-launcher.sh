@@ -58,7 +58,11 @@ if grep -Fxq "$missing" <<<"$images"; then fail occupied_negative_image; fi
 deny local_image_unavailable start --name "$name-i" --local-image "$missing" --source-revision "$source_sha" --mode "$mode"
 for suffix in m s i; do unused "$name-$suffix"; done
 unused "$name"
-run_launcher start start --name "$name" --local-image "$image" --source-revision "$source_sha" --mode "$mode"
+# Keep the existing two-start lifecycle budget. Cover human in runtime and CV in
+# instrumented; this is not the full mode/profile cross-product.
+visual=human; wanted_dpi=0x90; wrong_dpi=0x60
+if [[ $mode == instrumented ]]; then visual=cv; wanted_dpi=0x60; wrong_dpi=0x90; fi
+run_launcher start start --name "$name" --local-image "$image" --source-revision "$source_sha" --mode "$mode" --visual "$visual"
 workload() {
     local cid
     cid=$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=winebot)
@@ -72,7 +76,39 @@ volume_receipt() {
         docker volume inspect --format '{{.Name}} {{.Driver}} {{.Mountpoint}} {{.CreatedAt}}' "$project-$suffix" || return 1
     done
 }
+# Observe the actual Wine registry and X server, not the launcher environment.
+registry_dword() {
+    LC_ALL=C awk -v key="$1" -v wanted="$2" '
+        { sub(/\r$/, "") }
+        $1 == key {
+            count++; value=tolower($3); sub(/^0x0+/, "0x", value)
+            if (NF != 3 || $2 != "REG_DWORD" || value != wanted) bad=1
+        }
+        END { exit !(count == 1 && !bad) }'
+}
+x_dimensions() {
+    LC_ALL=C awk -v wanted="$1" '
+        $1 == "dimensions:" {
+            count++; if ($2 != wanted || $3 != "pixels") bad=1
+        }
+        END { exit !(count == 1 && !bad) }'
+}
+verify_visual() {
+    local target=$1 stage=$2 logpixels applied geometry
+    logpixels=$(timeout -k 2s 15s docker exec "$target" env LC_ALL=C wine reg query 'HKEY_CURRENT_USER\Control Panel\Desktop' /v LogPixels 2>/dev/null) || fail visual_registry_query
+    applied=$(timeout -k 2s 15s docker exec "$target" env LC_ALL=C wine reg query 'HKEY_CURRENT_USER\Control Panel\Desktop\WindowMetrics' /v AppliedDPI 2>/dev/null) || fail visual_registry_query
+    geometry=$(timeout -k 2s 15s docker exec "$target" env LC_ALL=C xdpyinfo 2>/dev/null) || fail visual_x11_query
+    registry_dword LogPixels "$wanted_dpi" <<<"$logpixels" || fail visual_logpixels
+    registry_dword AppliedDPI "$wanted_dpi" <<<"$applied" || fail visual_applieddpi
+    x_dimensions 1280x720 <<<"$geometry" || fail visual_x11_dimensions
+    # A paired wrong-value control must reject the very same actual observation.
+    if registry_dword LogPixels "$wrong_dpi" <<<"$logpixels" ||
+       registry_dword AppliedDPI "$wrong_dpi" <<<"$applied" ||
+       x_dimensions 1024x768 <<<"$geometry"; then fail visual_oracle_negative; fi
+    printf 'WINE11_LAUNCHER mode=%s stage=%s visual=%s result=pass\n' "$mode" "$stage" "$visual"
+}
 cid=$(workload)
+verify_visual "$cid" visual_start
 before=$(volume_receipt) || fail volume_receipt_unavailable
 fixture=winebot-synthetic-launcher-restart-v1
 docker exec "$cid" sh -c 'printf "%s" "$1" > /userdata/launcher-qualification.txt && sync /userdata/launcher-qualification.txt' sh "$fixture" >/dev/null 2>&1 || fail write_fixture
@@ -91,6 +127,7 @@ after=$(volume_receipt) || fail volume_receipt_unavailable
 docker rm "$foreign" >/dev/null 2>&1 || fail foreign_fixture_retirement
 run_launcher restart start --name "$name"
 next=$(workload)
+verify_visual "$next" visual_restart
 after=$(volume_receipt) || fail volume_receipt_unavailable
 [[ $next != "$cid" && $after == "$before" ]] || fail restart_identity
 [[ $(docker exec "$next" cat /userdata/launcher-qualification.txt) == "$fixture" ]] || fail retained_bytes

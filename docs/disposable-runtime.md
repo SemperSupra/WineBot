@@ -139,8 +139,13 @@ workloads inside the appropriately qualified outer VM/containment layer.
 
 ## Human and computer vision presentation
 
-`--visual human` selects Wine 144 DPI and grayscale text smoothing. `--visual cv`
-selects 96 DPI with grayscale smoothing. This is the desktop's render geometry.
+`--visual human` requests Wine 144 DPI and grayscale text smoothing. `--visual cv`
+requests 96 DPI with grayscale smoothing. These are launcher settings, not
+measurements of the running desktop. Retained `/config/winebot.env` and
+`/config/winebot.instance.env` are loaded at startup and can override the initial
+Wine configuration. Verify effective registry DPI and X11 dimensions independently
+when reproducible geometry matters; changing browser presentation does not change
+these retained settings or grant control authority.
 
 The dashboard's **Viewer presentation** setting is separate. Human readable fits
 the desktop into available space; Computer vision inspection keeps source pixels
