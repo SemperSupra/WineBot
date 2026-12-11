@@ -44,26 +44,24 @@ for dir in dev proc sys; do
     test -d "/newroot/$dir"
     $b mount -o move "/$dir" "/newroot/$dir"
 done
-stage=switch_root
-echo WB_BOOT_SWITCH_ROOT
-exec $b switch_root /newroot /usr/local/sbin/wb-engine-init
+# Retain the already executing static initramfs PID1. Chroot the worker
+# explicitly instead of execing a script via a renamed BusyBox interpreter.
+stage=worker
+echo WB_BOOT_SUPERVISOR
+if $b chroot /newroot /bin/sh /usr/local/sbin/wb-engine-init worker; then
+    echo WB_ENGINE_WORKER_OK
+else
+    echo WB_BOOT_WORKER_FAILED
+fi
+$b sync
+trap - EXIT
+$b poweroff -f
+echo WB_BOOT_POWEROFF_RETURNED
+while :; do $b sleep 1; done
 """
 
-GUEST_INIT = """#!/usr/local/bin/wb-busybox sh
-# Keep PID 1 independent of the dynamic userspace worker. A worker failure
-# must be observable and must never implicitly terminate init.
-if [ "$$" = 1 ]; then
-    echo WB_BOOT_SUPERVISOR
-    if /bin/sh "$0" worker; then
-        echo WB_ENGINE_WORKER_OK
-    else
-        echo WB_BOOT_WORKER_FAILED
-    fi
-    /usr/local/bin/wb-busybox sync
-    /usr/local/bin/wb-busybox poweroff -f
-    echo WB_BOOT_POWEROFF_RETURNED
-    while :; do /usr/local/bin/wb-busybox sleep 1; done
-fi
+GUEST_INIT = """#!/bin/sh
+# The initramfs supervisor retains PID1; this script is only the worker.
 test "$#" = 1 && test "$1" = worker || exit 2
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -178,7 +176,7 @@ BOOT_MARKERS = {
     "WB_BOOT_WORKER_FAILED", "WB_BOOT_POWEROFF_RETURNED",
     "WB_BOOT_RUN_MOUNTED", "WB_BOOT_CGROUP_MOUNTED", "WB_BOOT_DEVICES_MOUNTED",
     *("WB_BOOT_FAIL stage=" + stage for stage in
-      ("mounts", "modules", "root_disk", "move_mounts", "switch_root")),
+      ("mounts", "modules", "root_disk", "move_mounts", "switch_root", "worker")),
     *("WB_ENGINE_FAIL stage=" + stage for stage in
       ("mount_run", "mount_cgroup", "mount_devices", "mount_effect",
        "userspace", "engine", "container", "retirement")),
@@ -187,13 +185,14 @@ BOOT_MARKERS = {
 
 def failure_diagnostics(raw):
     """Fixed allowlisted labels only; never export guest text or daemon logs."""
-    lines = raw.decode("ascii", errors="replace").splitlines()
+    lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
     markers = sorted(set(lines) & BOOT_MARKERS)
     for label, signature in (
         ("kernel_panic", "Kernel panic - not syncing:"),
         ("init_killed", "Attempted to kill init!"),
         ("init_exec_failure", "Failed to execute"),
         ("root_mount_failure", "Unable to mount root fs"),
+        ("busybox_applet_missing", "applet not found"),
     ):
         if any(signature in line for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
@@ -207,6 +206,8 @@ def failure_diagnostics(raw):
 
 
 def self_test():
+    for script in (EARLY_INIT, GUEST_INIT.encode("utf-8")):
+        subprocess.run(["/bin/sh", "-n"], input=script, check=True, timeout=5)
     good = b"WB_ENGINE_USERSPACE ubuntu=24.04\nWB_ENGINE_DAEMON driver=vfs\nWB_ENGINE_CONTAINER effect=written root_write=refused retired=true\nWB_ENGINE_COMPLETE\nWB_ENGINE_WORKER_OK\n"
     verify_serial(good)
     verify_effect(EFFECT)
@@ -238,7 +239,9 @@ def self_test():
                                 b"Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b\n")
             == ["WB_BOOT_SUPERVISOR", "WB_BOOT_WORKER_FAILED", "WB_BOOT_DIAG kernel_panic",
                 "WB_BOOT_DIAG init_killed", "WB_BOOT_DIAG init_sigsegv"])
-    print("WB_ENGINE_SELF_TEST positive=4 negative=11 scope=synthetic")
+    require(failure_diagnostics(b"wb-busybox: applet not found\r\nWB_BOOT_SUPERVISOR\r\n")
+            == ["WB_BOOT_SUPERVISOR", "WB_BOOT_DIAG busybox_applet_missing"])
+    print("WB_ENGINE_SELF_TEST positive=5 negative=11 scope=synthetic shell_parse=required")
 
 
 def witness(kernel, busybox, release, rootfs):
