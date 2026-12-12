@@ -220,6 +220,14 @@ def failure_diagnostics(raw):
     if "WB_PREFIX_PROGRESS_UNAVAILABLE" in lines or any(len(rows) != 1 for rows in progress.values()):
         markers.append("WB_PREFIX_PROGRESS_UNAVAILABLE")
     markers.extend(sorted(next(iter(rows)) for rows in progress.values() if len(rows) == 1))
+    processes = {}
+    for line in lines:
+        if match := PREFIX_PROCESS.fullmatch(line):
+            processes.setdefault(match["sample"], set()).add(line)
+    markers.extend(
+        next(iter(rows)) if len(rows) == 1 else f"WB_PREFIX_PROCESS sample={sample} unavailable"
+        for sample, rows in sorted(processes.items())
+    )
     return markers
 
 
@@ -289,6 +297,24 @@ PREFIX_PROGRESS = re.compile(
     r"drive_c=[01] system32=[01] system_reg=[01] user_reg=[01] "
     r"cpu_us=(?:[0-9]{1,14}|unknown) throttled_us=(?:[0-9]{1,14}|unknown) "
     r"memory_bytes=(?:[0-9]{1,14}|unknown) oom_kills=(?:[0-9]{1,14}|unknown)"
+)
+PREFIX_PROCESS = re.compile(
+    r"WB_PREFIX_PROCESS sample=(?P<sample>[1-7]) (?:unavailable|"
+    r"init=[0-9]{1,14} "
+    r"server=[0-9]{1,14} "
+    r"other=[0-9]{1,14} "
+    r"init_ticks=[0-9]{1,14} "
+    r"server_ticks=[0-9]{1,14} "
+    r"other_ticks=[0-9]{1,14} "
+    r"init_runnable=[0-9]{1,14} "
+    r"init_sleeping=[0-9]{1,14} "
+    r"init_blocked=[0-9]{1,14} "
+    r"init_other=[0-9]{1,14} "
+    r"init_wait_futex=[0-9]{1,14} "
+    r"init_wait_child=[0-9]{1,14} "
+    r"init_wait_timer=[0-9]{1,14} "
+    r"init_wait_io=[0-9]{1,14} "
+    r"init_wait_unknown=[0-9]{1,14})"
 )
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
     "contract", "lease", "window", "window_verified", "keyboard", "save", "trace",
@@ -566,6 +592,16 @@ def self_test():
     require(failure_diagnostics((sample + "\n" + sample + " private\n").encode()) == [sample])
     require(failure_diagnostics((sample + "\n" + sample.replace("cpu_us=77", "cpu_us=78")).encode())
             == ["WB_PREFIX_PROGRESS_UNAVAILABLE"])
+    process_sample = ("WB_PREFIX_PROCESS sample=1 " + " ".join((
+        "init=1", "server=1", "other=0", "init_ticks=8", "server_ticks=18", "other_ticks=0",
+        "init_runnable=0", "init_sleeping=1", "init_blocked=0", "init_other=0",
+        "init_wait_futex=1", "init_wait_child=0", "init_wait_timer=0",
+        "init_wait_io=0", "init_wait_unknown=0",
+    )))
+    require(failure_diagnostics((process_sample + "\n" + process_sample + " private\n").encode())
+            == [process_sample])
+    require(failure_diagnostics((process_sample + "\n" + process_sample.replace("init=1", "init=2")).encode())
+            == ["WB_PREFIX_PROCESS sample=1 unavailable"])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC observation_deadline\n"
                                 b"WB_SERVICE_DIAGNOSTIC observation_deadline private\n")
             == ["WB_SERVICE_DIAGNOSTIC observation_deadline"])

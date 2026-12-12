@@ -32,6 +32,8 @@ def registry_present(path):
 
 
 def file_milestones(prefix):
+    if not directory_present(prefix):
+        return 0, 0, 0, 0
     drive = prefix / "drive_c"
     windows = drive / "windows"
     drive_present = directory_present(drive)
@@ -79,6 +81,91 @@ def scoped_counters(pid, cid, pin, proc=PROC, cgroups=CGROUP):
         return COUNTERS_UNAVAILABLE
 
 
+PROCESS_LIMIT = 128
+PROCESS_FIELDS = (
+    "init", "server", "other", "init_ticks", "server_ticks", "other_ticks",
+    "init_runnable", "init_sleeping", "init_blocked", "init_other",
+    "init_wait_futex", "init_wait_child", "init_wait_timer", "init_wait_io", "init_wait_unknown",
+)
+INIT_NAMES = {"wineboot", "wineboot.exe"}
+SERVER_NAMES = {"wineserver", "wineserver64"}
+WAIT_CLASSES = {
+    "futex_wait_queue": "futex", "futex_wait": "futex",
+    "do_wait": "child", "kernel_wait4": "child",
+    "hrtimer_nanosleep": "timer", "do_nanosleep": "timer",
+    "io_schedule": "io", "wait_on_page_bit_common": "io",
+}
+
+
+def process_ids(scope):
+    with (scope / "cgroup.procs").open() as stream:
+        raw = stream.read(8193)
+    values = raw.splitlines()
+    if len(raw) > 8192 or not 1 <= len(values) <= PROCESS_LIMIT:
+        raise ValueError("Unbounded process census")
+    if any(not re.fullmatch(r"[1-9][0-9]{0,9}", value) for value in values):
+        raise ValueError("Invalid process identity")
+    ids = sorted(map(int, values))
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate process identity")
+    return ids
+
+
+def process_snapshot(proc, pid, scope, cgroups):
+    process = proc / str(pid)
+    raw = (process / "stat").read_text()
+    prefix, data = raw.rsplit(") ", 1)
+    if not prefix.startswith(f"{pid} ("):
+        raise ValueError("Unexpected process identity")
+    name = prefix[len(f"{pid} ("):]
+    fields = data.split()
+    started = int(numeric(fields[19]))
+    ticks = int(numeric(fields[11])) + int(numeric(fields[12]))
+    membership = (process / "cgroup").read_text().splitlines()
+    if len(membership) != 1 or not membership[0].startswith("0::/"):
+        raise ValueError("Unexpected process membership")
+    if (cgroups / membership[0][4:]).resolve(strict=True) != scope:
+        raise ValueError("Foreign process scope")
+    return started, name, fields[0], ticks
+
+
+def scoped_processes(pid, cid, pin, proc=PROC, cgroups=CGROUP):
+    try:
+        scope, identity = process_scope(pid, cid, proc, cgroups)
+        if not pin.exists() or json.loads(pin.read_text()) != identity:
+            return None
+        ids = process_ids(scope)
+        if pid not in ids:
+            return None
+        values = dict.fromkeys(PROCESS_FIELDS, 0)
+        births = {}
+        for member in ids:
+            started, name, state, ticks = process_snapshot(proc, member, scope, cgroups)
+            births[member] = started
+            group = "init" if name in INIT_NAMES else "server" if name in SERVER_NAMES else "other"
+            values[group] += 1
+            values[f"{group}_ticks"] += ticks
+            if group == "init":
+                state_class = {"R": "runnable", "S": "sleeping", "D": "blocked"}.get(state, "other")
+                values[f"init_{state_class}"] += 1
+                wait_class = "unknown"
+                if state in {"S", "D"}:
+                    try:
+                        wait = (proc / str(member) / "wchan").read_text().strip()
+                        wait_class = WAIT_CLASSES.get(wait, "unknown")
+                    except OSError:
+                        pass
+                values[f"init_wait_{wait_class}"] += 1
+        if process_ids(scope) != ids or process_scope(pid, cid, proc, cgroups) != (scope, identity):
+            return None
+        for member in ids:
+            if process_snapshot(proc, member, scope, cgroups)[0] != births[member]:
+                return None
+        return tuple(numeric(str(values[key])) for key in PROCESS_FIELDS)
+    except (OSError, ValueError, IndexError, KeyError, RuntimeError):
+        return None
+
+
 def main(argv):
     prefix, pin, cid, raw_pid, sample, elapsed = argv
     if not re.fullmatch(r"[0-9a-f]{64}", cid) or not re.fullmatch(r"[1-9][0-9]{0,9}", raw_pid):
@@ -90,6 +177,11 @@ def main(argv):
     print(f"WB_PREFIX_PROGRESS sample={sample} elapsed_s={elapsed} drive_c={drive} system32={system32} "
           f"system_reg={system_reg} user_reg={user_reg} cpu_us={cpu} throttled_us={throttled} "
           f"memory_bytes={memory} oom_kills={oom}", flush=True)
+    processes = scoped_processes(int(raw_pid), cid, Path(pin))
+    details = "unavailable" if processes is None else " ".join(
+        f"{key}={value}" for key, value in zip(PROCESS_FIELDS, processes)
+    )
+    print(f"WB_PREFIX_PROCESS sample={sample} {details}", flush=True)
     return 0
 
 

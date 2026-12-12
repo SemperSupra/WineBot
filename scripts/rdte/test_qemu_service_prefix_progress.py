@@ -63,3 +63,46 @@ class PrefixProgressTests(unittest.TestCase):
         user.unlink()
         os.mkfifo(user)
         self.assertEqual(progress.file_milestones(self.prefix), (1, 1, 1, 0))
+
+    def add_member(self, pid, name, state, start, user_ticks, system_ticks, wait):
+        member = self.proc / str(pid)
+        member.mkdir(exist_ok=True)
+        fields = [state, *(["0"] * 18), str(start)]
+        fields[11] = str(user_ticks)
+        fields[12] = str(system_ticks)
+        (member / "stat").write_text(f"{pid} ({name}) {' '.join(fields)}\n")
+        (member / "cgroup").write_text(f"0::/{self.scope.name}\n")
+        (member / "wchan").write_text(wait)
+
+    def test_scoped_process_classes_without_raw_names_or_waits(self):
+        self.add_member(12, "wineboot.exe", "S", 42, 3, 5, "futex_wait_queue")
+        self.add_member(13, "wineserver", "R", 43, 7, 11, "0")
+        self.add_member(14, "private fixture", "D", 44, 13, 17, "private wait")
+        (self.scope / "cgroup.procs").write_text("14\n12\n13\n")
+        self.counters()
+        observed = progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)
+        expected = (1, 1, 1, 8, 18, 30, 0, 1, 0, 0, 1, 0, 0, 0, 0)
+        self.assertEqual(observed, tuple(map(str, expected)))
+        # A foreign scope must not be classified as this workload.
+        foreign = self.cgroups / "foreign"
+        foreign.mkdir()
+        (self.proc / "14" / "cgroup").write_text("0::/foreign\n")
+        self.assertIsNone(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups))
+
+    def test_process_census_refuses_duplicate_oversize_and_changed_leader(self):
+        self.add_member(12, "wineboot.exe", "D", 42, 3, 5, "private wait")
+        self.counters()
+        for ids in ("12\n12\n", "".join(f"{i}\n" for i in range(1, 130)), "13\n"):
+            (self.scope / "cgroup.procs").write_text(ids)
+            self.assertIsNone(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups))
+        (self.scope / "cgroup.procs").write_text("12\n")
+        self.assertEqual(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)[-1], "1")
+        self.set_process_birth(43)
+        self.assertIsNone(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups))
+
+    def test_prefix_root_symlink_cannot_supply_milestones(self):
+        (self.prefix / "drive_c" / "windows" / "system32").mkdir(parents=True)
+        (self.prefix / "system.reg").write_bytes(progress.REGISTRY_HEADER)
+        alias = self.prefix.parent / "foreign-prefix"
+        alias.symlink_to(self.prefix, target_is_directory=True)
+        self.assertEqual(progress.file_milestones(alias), (0, 0, 0, 0))
