@@ -99,7 +99,12 @@ done
 
 # Reuse the same built objects for actual host-launcher qualification.
 for mode in runtime instrumented; do
-    if timeout -k 15s 20m bash scripts/ci/qualify-candidate-launcher.sh "$mode" "$source_sha" "$(docker image inspect --format '{{.Id}}' "winebot:candidate-$mode")"; then
+    if [[ $mode == runtime ]]; then
+        image=$runtime_id; alternate_image=$instrumented_id
+    else
+        image=$instrumented_id; alternate_image=$runtime_id
+    fi
+    if timeout -k 15s 20m bash scripts/ci/qualify-candidate-launcher.sh "$mode" "$source_sha" "$image" "$alternate_image"; then
         :
     else
         rc=$?

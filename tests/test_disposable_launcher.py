@@ -386,6 +386,36 @@ def test_explicit_persisted_option_conflict_is_rejected_before_provider(launcher
     assert "WineBot ready:" not in second.stdout
 
 
+@pytest.mark.parametrize("local", [False, True], ids=["registry-digest", "local-image"])
+@pytest.mark.parametrize("running", [False, True], ids=["quiesced", "running"])
+def test_saved_pin_survives_refused_image_replacement(launcher, local, running):
+    if local:
+        original = ("--local-image", LOCAL_IMAGE, "--source-revision", SOURCE)
+        alternate = ("--local-image", "sha256:" + "c" * 64, "--source-revision", SOURCE)
+    else:
+        original = ("--image", IMAGE)
+        alternate = ("--image", "ghcr.io/sempersupra/winebot@sha256:" + "1" * 64)
+    assert launcher.run(*original).returncode == 0
+    if not running:
+        assert launcher.run(action="stop").returncode == 0
+    provider, config, calls = launcher.provider(), launcher.config().read_bytes(), launcher.calls()
+
+    refused = launcher.run(*alternate)
+    assert refused.returncode != 0
+    assert "stage=image_change_requires_new_instance" in refused.stderr
+    assert "WineBot ready:" not in refused.stdout
+    if local:
+        refused = launcher.run("--local-image", LOCAL_IMAGE, "--source-revision", "d" * 40)
+        assert refused.returncode != 0
+        assert "stage=source_change_requires_new_instance" in refused.stderr
+    assert launcher.provider() == provider
+    assert launcher.config().read_bytes() == config
+    assert launcher.calls() == calls
+    if not running:
+        assert launcher.run().returncode == 0
+        assert launcher.config().read_bytes() == config
+
+
 def test_second_private_root_cannot_take_over_same_instance(launcher):
     first = launcher.run("--image", IMAGE)
     assert first.returncode == 0, first.stderr

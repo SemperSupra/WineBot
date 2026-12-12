@@ -3,11 +3,14 @@
 set -euo pipefail
 umask 077
 fail() { printf 'WINE11_LAUNCHER mode=%s stage=%s result=fail\n' "$mode" "$1" >&2; exit 1; }
-mode=${1:-unknown}; source_sha=${2:-}; image=${3:-}
+mode=${1:-unknown}; source_sha=${2:-}; image=${3:-}; alternate_image=${4:-}
 [[ ${GITHUB_ACTIONS:-} == true && ${GITHUB_REPOSITORY:-} == SemperSupra/WineBot && ${GITHUB_EVENT_NAME:-} == pull_request ]] || fail runner_required
 [[ $mode == runtime || $mode == instrumented ]] || fail invalid_mode
 [[ $source_sha =~ ^[0-9a-f]{40}$ && $source_sha == "${CANDIDATE_SOURCE_SHA:-}" && $source_sha == "$(git rev-parse HEAD)" ]] || fail source_mismatch
 [[ $image =~ ^sha256:[0-9a-f]{64}$ && ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] || fail invalid_identity
+[[ $alternate_image =~ ^sha256:[0-9a-f]{64}$ && $alternate_image != "$image" ]] || fail invalid_alternate_image
+alternate_identity=$(docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$alternate_image") || fail alternate_image_unavailable
+[[ $alternate_identity == "$alternate_image $source_sha" ]] || fail alternate_image_identity
 # Do not inherit Compose/launcher overrides or secrets from another test.
 while IFS= read -r key; do unset "$key"; done < <(compgen -v | grep '^WINEBOT_' || true)
 work=$(mktemp -d)
@@ -76,6 +79,55 @@ volume_receipt() {
         docker volume inspect --format '{{.Name}} {{.Driver}} {{.Mountpoint}} {{.CreatedAt}}' "$project-$suffix" || return 1
     done
 }
+instance_receipt() {
+    local owner scope
+    local -a containers
+    owner=$(docker ps -aq --no-trunc --filter "name=^/$project-control-") || return 1
+    [[ $owner =~ ^[0-9a-f]{64}$ ]] || return 1
+    [[ $(docker inspect --format '{{.Name}} {{.Image}} {{.State.Running}}' "$owner") == "/$project-control-owner $image false" ]] || return 1
+    printf '%s\n' "$owner"
+    scope=$(inventory "$name") || return 1
+    if [[ -n $scope ]]; then
+        mapfile -t containers <<<"$scope"
+        docker inspect --format '{{.Id}} {{.Image}} {{.State.Running}} {{.State.StartedAt}}' "${containers[@]}" |
+            LC_ALL=C sort || return 1
+    fi
+    sha256sum "$XDG_STATE_HOME/winebot/$name/runtime.env" || return 1
+    volume_receipt
+}
+fixture=winebot-synthetic-launcher-restart-v2
+state_paths=(prefix:/wineprefix home:/home/winebot config:/config userdata:/userdata artifact:/artifacts shared:/winebot-shared)
+fixture_check='
+    expected=$1; shift
+    for role_path; do
+        printf "%s:%s" "$expected" "${role_path%%:*}" |
+            cmp -s - "${role_path#*:}/.winebot-launcher-proof" || exit 1
+    done
+'
+verify_fixture_from_volumes() {
+    local entry role
+    local -a mounts=() paths=()
+    for entry in "${state_paths[@]}"; do
+        role=${entry%%:*}
+        mounts+=(--mount "type=volume,source=$project-$role,target=/observed/$role,readonly,volume-nocopy")
+        paths+=("$role:/observed/$role")
+    done
+    timeout -k 5s 30s docker run --rm --pull=never --network none --read-only \
+        --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 32 --memory 128m "${mounts[@]}" --entrypoint /bin/sh "$image" \
+        -ec "$fixture_check" sh "$fixture" "${paths[@]}" >/dev/null 2>&1 || fail volume_fixture_mismatch
+}
+verify_replacement_refusal() {
+    local stage=$1 previous receipt
+    previous=$(instance_receipt) || fail replacement_receipt_unavailable
+    # The existing launcher requires a separate name for another image or source.
+    deny image_change_requires_new_instance start --name "$name" --local-image "$alternate_image" --source-revision "$source_sha" --mode "$mode"
+    deny source_change_requires_new_instance start --name "$name" --local-image "$image" --source-revision "$wrong_source" --mode "$mode"
+    receipt=$(instance_receipt) || fail replacement_receipt_unavailable
+    [[ $receipt == "$previous" ]] || fail replacement_denial_effect
+    verify_fixture_from_volumes
+    printf 'WINE11_LAUNCHER mode=%s stage=%s result=pass\n' "$mode" "$stage"
+}
 # Observe the actual Wine registry and X server, not the launcher environment.
 registry_dword() {
     LC_ALL=C awk -v key="$1" -v wanted="$2" '
@@ -110,12 +162,23 @@ verify_visual() {
 cid=$(workload)
 verify_visual "$cid" visual_start
 before=$(volume_receipt) || fail volume_receipt_unavailable
-fixture=winebot-synthetic-launcher-restart-v1
-docker exec "$cid" sh -c 'printf "%s" "$1" > /userdata/launcher-qualification.txt && sync /userdata/launcher-qualification.txt' sh "$fixture" >/dev/null 2>&1 || fail write_fixture
+docker exec "$cid" sh -ec '
+    fixture=$1; shift
+    for role_path; do
+        proof="${role_path#*:}/.winebot-launcher-proof"
+        test ! -e "$proof" && test ! -L "$proof" || exit 1
+        printf "%s:%s" "$fixture" "${role_path%%:*}" > "$proof"
+        sync "$proof"
+    done
+' sh "$fixture" "${state_paths[@]}" >/dev/null 2>&1 || fail write_fixture
+verify_replacement_refusal replacement_denied_running
+[[ $(workload) == "$cid" ]] || fail replacement_workload_changed
 run_launcher stop stop --name "$name"
 require_empty_project "$name"
 after=$(volume_receipt) || fail volume_receipt_unavailable
 [[ $after == "$before" ]] || fail stop_retention
+verify_replacement_refusal replacement_denied_stopped
+require_empty_project "$name"
 # Create only a never-started synthetic foreign volume user. Do not terminate it through the launcher.
 foreign=$(docker create --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount "type=volume,source=$project-userdata,target=/probe,readonly" --entrypoint /bin/true "$image" 2>"$work/foreign.log") || fail foreign_fixture
 [[ $foreign =~ ^[0-9a-f]{64}$ ]] || fail foreign_identity
@@ -130,10 +193,11 @@ next=$(workload)
 verify_visual "$next" visual_restart
 after=$(volume_receipt) || fail volume_receipt_unavailable
 [[ $next != "$cid" && $after == "$before" ]] || fail restart_identity
-[[ $(docker exec "$next" cat /userdata/launcher-qualification.txt) == "$fixture" ]] || fail retained_bytes
+docker exec "$next" sh -ec "$fixture_check" sh "$fixture" "${state_paths[@]}" >/dev/null 2>&1 || fail retained_bytes
 run_launcher final_stop stop --name "$name"
 require_empty_project "$name"
 after=$(volume_receipt) || fail volume_receipt_unavailable
 [[ $after == "$before" ]] || fail final_retention
+verify_fixture_from_volumes
 # Keep synthetic external volumes and private control receipts until disposable runner retirement.
 printf 'WINE11_LAUNCHER mode=%s stage=offline_lifecycle result=pass\n' "$mode"
