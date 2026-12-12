@@ -209,7 +209,7 @@ def failure_diagnostics(raw):
         if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
                for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
-    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | COMMAND_DIAGNOSTICS)))
+    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS)))
     return markers
 
 
@@ -228,7 +228,16 @@ COMMAND_DIAGNOSTICS = {
         "complete", "container_returned", "effect_check", "retirement")),
     *("WB_CMD_EXIT " + reason for reason in (
         "timeout", "docker_error", "exec_error", "killed", "other", "oom",
-        "prefix_timeout_term", "prefix_timeout_kill", "guest_oom_delta", "guest_oom_unknown")),
+        "prefix_timeout_term", "prefix_timeout_kill", "guest_oom_delta", "guest_oom_unknown",
+        "guest_oom_no_delta")),
+}
+SIGNAL_DIAGNOSTICS = {
+    *("WB_SIGNAL_TRACE " + label for label in (
+        "control_pass", "unavailable", "collect_failed", "no_signal", "no_wine_target",
+        "loss_unknown", "loss_observed", "loss_zero_reported")),
+    *("WB_SIGNAL_TRACE first_" + target + "_from_" + sender
+      for target in ("any", "wine")
+      for sender in ("timeout", "wine", "runtime", "kernel", "other")),
 }
 WINE_EFFECT = b"winebot-v2d\r\n"
 
@@ -303,7 +312,14 @@ def self_test():
             == ["WB_CMD_EXIT guest_oom_delta", "WB_CMD_EXIT prefix_timeout_kill",
                 "WB_CMD_EXIT prefix_timeout_term"])
     require(failure_diagnostics(b"WB_CMD_EXIT guest_oom_unknown extra\n") == [])
-    print("WB_ENGINE_SELF_TEST positive=10 negative=18 scope=synthetic shell_parse=required")
+    require(failure_diagnostics(b"WB_SIGNAL_TRACE control_pass\r\n"
+                                b"WB_SIGNAL_TRACE first_wine_from_runtime\r\n"
+                                b"WB_SIGNAL_TRACE loss_zero_reported\r\n")
+            == ["WB_SIGNAL_TRACE control_pass", "WB_SIGNAL_TRACE first_wine_from_runtime",
+                "WB_SIGNAL_TRACE loss_zero_reported"])
+    require(failure_diagnostics(b"WB_SIGNAL_TRACE first_wine_from_secret\n"
+                                b"WB_SIGNAL_TRACE control_pass extra\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=11 negative=19 scope=synthetic shell_parse=required")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None):

@@ -166,6 +166,74 @@ jobs:
           mkdir -p /var/lib/wb-wine-state/home /var/lib/wb-wine-state/prefix
           chown -R 1000:1000 /var/lib/wb-wine-state
           test ! -e /effect/wine-receipt
+          # Scoped, bounded guest signal witness. No raw trace is projected.
+          sigtrace=/sys/kernel/tracing/instances/wb-wine-sigkill
+          trace_active=0
+          trace_prepare() {
+            if ! mountpoint -q /sys/kernel/tracing; then
+              mount -t tracefs tracefs /sys/kernel/tracing || return 1
+            fi
+            mkdir "$sigtrace" || return 1
+            echo 0 > "$sigtrace/tracing_on" &&
+              echo 64 > "$sigtrace/buffer_size_kb" &&
+              echo global > "$sigtrace/trace_clock" &&
+              echo 'sig == 9' > "$sigtrace/events/signal/signal_generate/filter" &&
+              echo 1 > "$sigtrace/events/signal/signal_generate/enable" &&
+              : > "$sigtrace/trace" &&
+              echo 1 > "$sigtrace/tracing_on" || return 1
+            sleep 60 &
+            control=$!
+            sleep 1
+            kill -KILL "$control" || return 1
+            wait "$control" 2>/dev/null || :
+            echo 0 > "$sigtrace/tracing_on" || return 1
+            grep -Eq 'signal_generate: sig=9 .*comm=sleep ' "$sigtrace/trace" || return 1
+            : > "$sigtrace/trace" &&
+              echo 1 > "$sigtrace/tracing_on" || return 1
+            echo WB_SIGNAL_TRACE control_pass
+          }
+          trace_collect() {
+            test "$trace_active" = 1 || return 0
+            echo 0 > "$sigtrace/tracing_on" || return 1
+            # Comm classes are hints, not process identity or causal attribution.
+            awk '
+              /signal_generate: sig=9 / {
+                sender=$0; sub(/^[[:space:]]+/, "", sender)
+                sub(/-[0-9]+[[:space:]].*$/, "", sender)
+                target=$0; sub(/^.* comm=/, "", target)
+                sub(/ pid=[0-9]+.*$/, "", target)
+                kind="other"
+                if (sender ~ /^timeout$/) kind="timeout"
+                else if (sender ~ /^(wine|wineserver)/) kind="wine"
+                else if (sender ~ /^(docker|containerd|runc)/) kind="runtime"
+                else if (sender ~ /^(kworker|kthreadd|kswapd|oom_reaper)/) kind="kernel"
+                if (!any++) print "WB_SIGNAL_TRACE first_any_from_" kind
+                if (target ~ /^(wine|wineserver|services\.exe|explorer\.exe|rpcss\.exe|cmd\.exe)/ && !wine++)
+                  print "WB_SIGNAL_TRACE first_wine_from_" kind
+              }
+              END {
+                if (!any) print "WB_SIGNAL_TRACE no_signal"
+                if (!wine) print "WB_SIGNAL_TRACE no_wine_target"
+              }
+            ' "$sigtrace/trace" || return 1
+            awk -F: '
+              $1 ~ /^[[:space:]]*(overrun|dropped events)$/ {
+                seen++; if (($2+0)>0) lost=1
+              }
+              END {
+                if (!seen) print "WB_SIGNAL_TRACE loss_unknown"
+                else if (lost) print "WB_SIGNAL_TRACE loss_observed"
+                else print "WB_SIGNAL_TRACE loss_zero_reported"
+              }
+            ' "$sigtrace"/per_cpu/cpu*/stats || echo WB_SIGNAL_TRACE loss_unknown
+            echo 0 > "$sigtrace/events/signal/signal_generate/enable" || return 1
+          }
+          if trace_prepare; then
+            trace_active=1
+          else
+            if test -w "$sigtrace/tracing_on"; then echo 0 > "$sigtrace/tracing_on" || :; fi
+            echo WB_SIGNAL_TRACE unavailable
+          fi
           oom_before=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
           if docker run --name wb-wine-command --pull=never --network none --read-only \
             --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
@@ -199,9 +267,10 @@ jobs:
               timeout 30s wineserver -w
               echo WB_CMD_STAGE complete
             ' >/run/wb-wine-command.log 2>&1; then
-            :
+            trace_collect || echo WB_SIGNAL_TRACE collect_failed
           else
             rc=$?
+            trace_collect || echo WB_SIGNAL_TRACE collect_failed
             # Project only exact fixed markers and classified status; no raw output.
             grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' /run/wb-wine-command.log || :
             # Classify only exact GNU timeout diagnostics; never project raw text.
@@ -213,7 +282,11 @@ jobs:
             fi
             oom_after=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
             if test -n "$oom_before" && test -n "$oom_after"; then
-              if test "$oom_after" -gt "$oom_before"; then echo WB_CMD_EXIT guest_oom_delta; fi
+              if test "$oom_after" -gt "$oom_before"; then
+                echo WB_CMD_EXIT guest_oom_delta
+              else
+                echo WB_CMD_EXIT guest_oom_no_delta
+              fi
             else
               echo WB_CMD_EXIT guest_oom_unknown
             fi
