@@ -61,7 +61,15 @@ if [ "${INIT_PREFIX:-1}" = "1" ] && [ ! -f "$WINEPREFIX/system.reg" ]; then
         # A missing Wine 11 prefix needs creation, not an update of an
         # already initialized prefix. Keep the mature/legacy paths unchanged.
         WINEBOT_STARTUP_STAGE="wine/prefix-init"
-        if timeout -k 5s 90s env WINEDLLOVERRIDES=mscoree,mshtml= wineboot -i >/dev/null 2>&1; then
+        # Capture only the watchdog's messages. Restore the inherited locale
+        # for Wine and close both Wine output streams before exec.
+        if [[ -v LC_ALL ]]; then
+            prefix_locale=("LC_ALL=$LC_ALL")
+        else
+            prefix_locale=(-u LC_ALL)
+        fi
+        if prefix_watchdog_log=$(LC_ALL=C timeout --verbose -k 5s 90s env "${prefix_locale[@]}" \
+            WINEDLLOVERRIDES=mscoree,mshtml= /bin/sh -c 'exec wineboot -i >/dev/null 2>&1' 2>&1); then
             WINEBOT_STARTUP_STAGE="wine"
         else
             prefix_init_rc=$?
@@ -74,6 +82,22 @@ if [ "${INIT_PREFIX:-1}" = "1" ] && [ ! -f "$WINEPREFIX/system.reg" ]; then
             esac
             printf 'WINE_PREFIX_DIAGNOSTIC stage=init_failed\n' >&2
             printf 'WINE_PREFIX_DIAGNOSTIC stage=init_status branch=wine11 class=%s\n' "$prefix_init_status" >&2
+            # GNU timeout reports the signal it sends separately from the
+            # monitored status (a child can itself return 124).
+            prefix_watchdog_signal=none
+            while IFS= read -r prefix_watchdog_line; do
+                case "$prefix_watchdog_line" in
+                    "timeout: sending signal TERM to command 'env'")
+                        printf 'WINE_PREFIX_DIAGNOSTIC stage=init_watchdog branch=wine11 signal=term\n' >&2
+                        prefix_watchdog_signal=reported ;;
+                    "timeout: sending signal KILL to command 'env'")
+                        printf 'WINE_PREFIX_DIAGNOSTIC stage=init_watchdog branch=wine11 signal=kill\n' >&2
+                        prefix_watchdog_signal=reported ;;
+                esac
+            done <<< "$prefix_watchdog_log"
+            if [[ "$prefix_watchdog_signal" == none ]]; then
+                printf 'WINE_PREFIX_DIAGNOSTIC stage=init_watchdog branch=wine11 signal=none\n' >&2
+            fi
             exit 1
         fi
     elif [ -d "/opt/winebot/prefix-template" ] && [ -f "/opt/winebot/prefix-template/system.reg" ]; then
