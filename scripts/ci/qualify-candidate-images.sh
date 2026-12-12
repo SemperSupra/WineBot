@@ -309,7 +309,7 @@ EOF
         [[ -n $recording_cid && $recording_cid != "$cid" ]] || fail recording_fixture_identity
         [ "$(docker inspect --format '{{.Image}} {{.HostConfig.ReadonlyRootfs}} {{.Config.User}}' "$recording_cid")" = \
           "$instrumented_id true 1000:1000" ] || fail recording_fixture_custody
-        [ "$(resource_snapshot "$recording_cid")" = "$resource_before" ] || fail recording_fixture_resources
+        recording_resources=$(resource_snapshot "$recording_cid") || fail recording_fixture_resources
         if ! timeout -k 5s 160s docker exec -i "$recording_cid" python3 - exercise "$source_sha" \
             < tests/qualification/candidate_recording_probe.py >"$work/recording-api.log" 2>&1; then
             sed -nE '/^WINE11_CANDIDATE_RECORDING mode=instrumented phase=[a-z_]+ result=fail$/p' "$work/recording-api.log"
@@ -329,6 +329,8 @@ EOF
         fi
         grep -Fxq 'WINE11_CANDIDATE_RECORDING mode=instrumented result=pass' "$work/recording-media.log" ||
             fail recording_fixture_result_missing
+        [ "$(resource_snapshot "$recording_cid")" = "$recording_resources" ] ||
+            fail recording_fixture_resource_events
         printf 'WINE11_CANDIDATE_RECORDING mode=instrumented result=pass\n'
     fi
     "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || fail teardown
