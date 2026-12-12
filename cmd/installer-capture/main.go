@@ -355,6 +355,8 @@ func run(argv []string) error {
   sort.Slice(expected.Entries, func(i,j int) bool { return expected.Entries[i].Path < expected.Entries[j].Path })
   if !reflect.DeepEqual(expected, actual) { return errors.New("postcondition mismatch") }
   return nil
+ case "verify-static-subset":
+  return runStaticSubset(argv[1:])
  case "summary":
   // Count only fixed footprint classes, never export raw filenames from real
   // manifests to public stdout or CI artifacts.
