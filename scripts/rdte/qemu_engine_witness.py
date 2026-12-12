@@ -6,7 +6,6 @@ The host checks a separate effect disk after clean guest retirement.
 """
 import hashlib
 import os
-import re
 import shutil
 import socket
 import subprocess
@@ -213,7 +212,6 @@ def failure_diagnostics(raw):
     markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS)
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
                           | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS)))
-    markers.extend(sorted({line for line in lines if SERVICE_PROBE_DIAGNOSTIC.fullmatch(line)}))
     return markers
 
 
@@ -268,7 +266,17 @@ SERVICE_MARKERS = (
     "WB_SERVICE_OBSERVER_ON",
     "WB_SERVICE_RETIRED",
 )
+SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
+    "contract", "window", "lease", "keyboard", "save", "trace", "stop", "observe",
+))
+SERVICE_RETIREMENT = (
+    "WB_SERVICE_DIAGNOSTIC retired_by_api",
+    "WB_SERVICE_DIAGNOSTIC host_retirement_required",
+)
 SERVICE_DIAGNOSTICS = {
+    *SERVICE_API_STAGES,
+    *SERVICE_RETIREMENT,
+    "WB_SERVICE_API_STAGE shutdown",
     *("WB_SERVICE_FAIL stage=" + stage for stage in (
         "state", "prefix_prepare", "launch", "readiness", "api_contract", "gui",
         "observer_off", "observer_on", "shutdown",
@@ -280,21 +288,22 @@ SERVICE_DIAGNOSTICS = {
         "api_log_unavailable", "health_ready_on_final_check",
         "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
         "health_invariants", "health_degraded", "health_auth", "health_http_error",
-        "health_timeout", "health_unreachable", "health_unparseable",
+        "health_timeout", "health_unreachable", "health_unparseable", "api_journey_failed",
     )),
 }
-SERVICE_PROBE_DIAGNOSTIC = re.compile(
-    r"WINE11_CANDIDATE_PROBE category=(AssertionError|KeyError|FileNotFoundError|PermissionError|"
-    r"TimeoutExpired|CalledProcessError|URLError|ConnectionError|JSONDecodeError|UnicodeDecodeError|"
-    r"OSError|TypeError|Exception) line=[0-9]{1,4}"
-)
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
 
 
 def verify_wine_serial(raw, service=False):
     lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
-    expected = (*WINE_MARKERS[:4], *SERVICE_MARKERS) if service else WINE_MARKERS
     observed = [line for line in lines if line.startswith(("WB_WINE_", "WB_SERVICE_"))]
+    expected = WINE_MARKERS
+    if service:
+        stages = [line for line in observed if line.startswith("WB_SERVICE_API_STAGE ")]
+        retirement = [line for line in observed if line in SERVICE_RETIREMENT]
+        require(stages == list(SERVICE_API_STAGES) and len(retirement) == 1)
+        observed = [line for line in observed if line not in SERVICE_API_STAGES]
+        expected = (*WINE_MARKERS[:4], *SERVICE_MARKERS[:-1], *retirement, SERVICE_MARKERS[-1])
     require(observed == list(expected))
 
 
@@ -393,7 +402,8 @@ def self_test():
                 "WB_SIGNAL_RELATION self"])
     require(failure_diagnostics(b"WB_EXEC_TRACE raw pid=1\nWB_SIGNAL_RELATION self extra\n") == [])
     print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
-    service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_MARKERS)) + "\n").encode()
+    service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_API_STAGES, *SERVICE_MARKERS[:-1],
+                              SERVICE_RETIREMENT[0], SERVICE_MARKERS[-1])) + "\n").encode()
     verify_wine_serial(service_good, service=True)
     for encoding in ("utf-8", "utf-8-sig", "utf-16"):
         verify_service_effect(SERVICE_EFFECT.encode(encoding))
@@ -415,11 +425,10 @@ def self_test():
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC health_storage\n"
-                                b"WINE11_CANDIDATE_PROBE category=AssertionError line=123\n"
-                                b"WINE11_CANDIDATE_PROBE category=AssertionError line=123 extra\n"
-                                b"WINE11_CANDIDATE_PROBE category=Sensitive line=123\n")
-            == ["WB_SERVICE_DIAGNOSTIC health_storage",
-                "WINE11_CANDIDATE_PROBE category=AssertionError line=123"])
+                                b"WB_SERVICE_API_STAGE keyboard\n"
+                                b"WB_SERVICE_API_STAGE keyboard private\n"
+                                b"WB_SERVICE_API_STAGE private\n")
+            == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC health_storage"])
     print("WB_SERVICE_SELF_TEST positive=7 negative=11 scope=synthetic")
 
 

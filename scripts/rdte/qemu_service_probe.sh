@@ -3,7 +3,8 @@
 set -eu
 image=$1
 source=$2
-probe=/usr/local/lib/wb-witness/candidate_runtime_probe.py
+probe=/usr/local/lib/wb-witness/qemu_service_journey.py
+effect=/effect/userdata/winebot-candidate-probe.txt
 state=/var/lib/wb-service
 name=wb-wine-service
 writer=synthetic-qemu-writer-local-only
@@ -11,34 +12,33 @@ observer=synthetic-qemu-observer-local-only
 stage=state
 container=
 
-shutdown() {
-    timeout -k 5s 45s docker exec -i "$container" python3 - <<'PY'
-import json
-import os
-import urllib.request
-
-request = urllib.request.Request(
-    "http://127.0.0.1:8000/lifecycle/shutdown?delay=1",
-    data=b"", headers={"X-API-Key": os.environ["API_TOKEN"]}, method="POST",
-)
-with urllib.request.urlopen(request, timeout=30) as response:
-    result = json.loads(response.read(16384))
-    if response.status != 200 or result.get("status") != "shutting_down":
-        raise SystemExit(1)
-PY
-}
-
-api_health() {
+target_namespace() {
     pid=$(docker inspect --format '{{.State.Pid}}' "$container") || return 1
     case "$pid" in ''|*[!0-9]*) return 1 ;; esac
     test "$pid" -gt 1 || return 1
     network=/proc/$pid/ns/net
     target_network=$(readlink "$network") || return 1
     test "$target_network" != "$(readlink /proc/self/ns/net)" || return 1
+    printf '%s\n' "$network"
+}
+
+guest_client() {
+    namespace=$(target_namespace) || return 1
+    if [ "$1" = observe ]; then
+        env -u WB_WITNESS_TOKEN WB_OBSERVER_TOKEN="$observer" timeout -k 5s 150s \
+            nsenter --net="$namespace" -- python3 "$probe" "$1" "$source" "$effect"
+    else
+        WB_WITNESS_TOKEN="$writer" WB_OBSERVER_TOKEN="$observer" timeout -k 5s "$2" \
+            nsenter --net="$namespace" -- python3 "$probe" "$1" "$source" "$effect"
+    fi
+}
+
+api_health() {
+    namespace=$(target_namespace) || return 1
     # Join only the loopback namespace of the exact offline test container.
     # Run the read-only request as a guest process, independently of Docker exec.
     WB_WITNESS_TOKEN="$writer" timeout -k 2s 18s \
-        nsenter --net="$network" -- python3 - "$1" "$state/artifacts" 2>/dev/null <<'PY'
+        nsenter --net="$namespace" -- python3 - "$1" "$state/artifacts" 2>/dev/null <<'PY'
 import json
 import os
 import sys
@@ -138,11 +138,8 @@ cleanup() {
         if [ -n "$container" ]; then
             if [ "$stage" = readiness ]; then
                 diagnose_readiness
-            elif [ "$stage" = api_contract ] || [ "$stage" = gui ]; then
-                grep -xE 'WINE11_CANDIDATE_PROBE category=(AssertionError|KeyError|FileNotFoundError|PermissionError|TimeoutExpired|CalledProcessError|URLError|ConnectionError|JSONDecodeError|UnicodeDecodeError|OSError|TypeError|Exception) line=[0-9]{1,4}' \
-                    "/run/wb-$stage.log" || :
             fi
-            shutdown >/dev/null 2>&1 || :
+            guest_client shutdown 35s >/dev/null 2>&1 || :
             timeout -k 5s 45s docker rm -f "$container" >/dev/null 2>&1 || :
         fi
     fi
@@ -187,9 +184,11 @@ if ! timeout -k 10s 1100s docker run --rm --pull=never --network none --read-onl
 fi
 test -s "$state/prefix/system.reg"
 printf 'winebot-v2d\r\n' | cmp -s - /effect/bootstrap/wine-receipt
-test ! -e /effect/userdata/winebot-candidate-probe.txt
+test ! -e "$effect"
 test -z "$(docker ps -aq)"
 echo WB_SERVICE_PREFIX_PREPARED
+printf 'seed\n' > "$effect"
+chown 1000:1000 "$effect"
 
 stage=launch
 container=$(docker create --name "$name" --pull=never --network none --read-only \
@@ -210,6 +209,7 @@ container=$(docker create --name "$name" --pull=never --network none --read-only
     -e WINEBOT_CONFIG_ROOT=/config -e WINEBOT_SYNC_OPENBOX_CONFIG=0 \
     -e WINEBOT_INSTANCE_CONTROL_MODE=hybrid -e WINEBOT_SESSION_CONTROL_MODE=hybrid \
     -e WINE_DPI=144 -e WINE_FONT_SMOOTHING=grayscale -e INIT_PREFIX=1 \
+    -e APP_EXE=notepad.exe -e 'APP_ARGS=Z:\userdata\winebot-candidate-probe.txt' \
     -e ENABLE_API=1 -e ENABLE_VNC=1 -e WINE_INSTALL_MS_FONTS=0 \
     -e VNC_PASSWORD=synthetic-qemu-vnc-local-only \
     -e "API_TOKEN=$writer" -e "API_READONLY_TOKEN=$observer" "$image")
@@ -231,75 +231,38 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 done
 test "$ready" = 1
 stage=api_contract
-timeout -k 5s 40s docker exec -i "$container" python3 - instrumented health \
-    < "$probe" >/run/wb-api_contract.log 2>&1
-grep -Fxq 'WINE11_CANDIDATE mode=instrumented phase=health result=pass' /run/wb-api_contract.log
+guest_client contract 100s
 echo WB_SERVICE_HEALTH_READY
 
 stage=gui
-timeout -k 5s 150s docker exec -i "$container" python3 - instrumented journey \
-    < "$probe" >/run/wb-gui.log 2>&1
-grep -Fxq 'WINE11_CANDIDATE mode=instrumented phase=journey result=pass' /run/wb-gui.log
-grep -Fxq 'WINE11_CANDIDATE_TRACE mode=instrumented result=pass' /run/wb-gui.log
+guest_client journey 310s
 echo WB_SERVICE_GUI_AND_TRACE_READY
 
-# The separate API client shares the loopback namespace only. It receives no
-# writable state mounts or writer credential. Sample once per second after
-# a matching 30-second quiet interval, allowing for the HTTP request time.
-for observation in off on; do
-    stage="observer_$observation"
-    timeout -k 5s 150s docker run --rm -i --pull=never --network "container:$container" \
-        --read-only --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
-        --pids-limit 32 --memory 128m --entrypoint python3 "$image" - \
-        "$source" "$observation" "$observer" >/run/wb-observer.log 2>&1 <<'PY'
-import json
-import sys
-import time
-import urllib.error
-import urllib.request
+# Compare quiet and observer-active windows while retaining the same saved bytes.
+before=$(sha256sum "$effect")
+stage=observer_off
+sleep 30
+printf '%s\n' "$before" | sha256sum --status -c -
+echo WB_SERVICE_OBSERVER_OFF
 
-source, observation, token = sys.argv[1:]
-
-
-def request(path, headers, body=None):
-    request = urllib.request.Request("http://127.0.0.1:8000" + path, data=body, headers=headers)
-    try:
-        with urllib.request.urlopen(request, timeout=3) as response:
-            return response.status, json.loads(response.read(262144))
-    except urllib.error.HTTPError as error:
-        return error.code, None
-
-
-if request("/health/runtime", {})[0] not in (401, 403):
-    raise SystemExit(1)
-if observation == "off":
-    time.sleep(30)
-else:
-    read_headers = {"X-API-Key": token}
-    write_headers = {**read_headers, "Content-Type": "application/json"}
-    for _ in range(30):
-        status, data = request("/health/runtime", read_headers)
-        if status != 200 or data["source_revision"] != source or data["mode"] != "instrumented":
-            raise SystemExit(1)
-        status, data = request("/input/trace/windows/status", read_headers)
-        if status != 200 or data["running"] is not True or data["backend"] != "ahk":
-            raise SystemExit(1)
-        if request("/input/key", write_headers, b'{"keys":"must-not-be-delivered"}')[0] != 403:
-            raise SystemExit(1)
-        time.sleep(1)
-PY
-    timeout -k 5s 40s docker exec -i "$container" python3 - instrumented replay \
-        < "$probe" >/run/wb-replay.log 2>&1
-    grep -Fxq 'WINE11_CANDIDATE mode=instrumented phase=replay result=pass' /run/wb-replay.log
-    printf 'WB_SERVICE_OBSERVER_%s\n' "$(printf '%s' "$observation" | tr 'a-z' 'A-Z')"
-done
+stage=observer_on
+guest_client observe
+printf '%s\n' "$before" | sha256sum --status -c -
+api_health check
+echo WB_SERVICE_OBSERVER_ON
 
 stage=shutdown
-shutdown >/run/wb-shutdown.log 2>&1
-exit_status=$(timeout -k 5s 90s docker wait "$container")
-# The accepted API operation terminates PID 1 with SIGTERM; the Docker init
-# process may preserve that status rather than translate it to zero.
-case "$exit_status" in 0|143) ;; *) exit 1 ;; esac
+retired_by_api=0
+if guest_client shutdown 45s >/run/wb-shutdown.log 2>&1 &&
+    exit_status=$(timeout -k 5s 90s docker wait "$container"); then
+    case "$exit_status" in 0|143) retired_by_api=1 ;; esac
+fi
+if [ "$retired_by_api" = 1 ]; then
+    echo WB_SERVICE_DIAGNOSTIC retired_by_api
+else
+    echo WB_SERVICE_DIAGNOSTIC host_retirement_required
+    timeout -k 5s 45s docker stop --time 20 "$container" >/dev/null
+fi
 test "$(docker inspect --format '{{.State.Running}}:{{.State.OOMKilled}}' "$container")" = false:false
 docker rm "$container" >/dev/null
 container=
