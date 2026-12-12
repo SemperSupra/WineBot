@@ -68,6 +68,7 @@ jobs:
           payload="$(dirname "${payloads[0]}")"
           test "$payload" != "$extracted"
           test -z "$(find "$payload" ! -type f ! -type d -print -quit)"
+          test "$(find "$payload" -type f -printf . | wc -c)" -gt 1
           test ! -e apps/installer-rdte/replay-payload
           cp -a -- "$payload" apps/installer-rdte/replay-payload
           rm -rf -- "$extracted"
@@ -179,6 +180,8 @@ jobs:
           work="$(mktemp -d /tmp/installer67.XXXXXX)"
           trap 'rm -rf "$work"' EXIT
           capture=/apps/installer-rdte/capture
+          static=/apps/installer-rdte/replay-payload
+          "$capture" snapshot -root "$static" -out "$work/static-payload.json"
           printf 'persistent-user-file-v1\n' >/userdata/rdte-installer-sentinel
           quiet() { timeout 30 wineserver -k; timeout 30 wineserver -w; }
           timeout 180 wineboot -u
@@ -210,26 +213,13 @@ jobs:
           exe="$WINEPREFIX/drive_c/Program Files/Notepad++/notepad++.exe"
           test -s "$exe"
           sha256sum "$exe" | cut -d ' ' -f1 >"$work/original-exe.sha256"
-          # Independent static MSI payload must match the original installation
-          # file-for-file before first application launch. This is a subset
-          # oracle, not a claim about extra installed files or registry actions.
-          static=/apps/installer-rdte/replay-payload
-          installed="$(dirname "$exe")"
-          matched=0
-          while IFS= read -r -d '' item; do
-            rel="${item#"$static"/}"
-            test "$rel" != "$item" && test -n "$rel"
-            if ! test -f "$installed/$rel" || test -L "$installed/$rel"; then
-              echo 'INSTALLER_R73_LOCAL=static_file_missing_or_not_regular'
-              exit 1
-            fi
-            if ! cmp -s -- "$item" "$installed/$rel"; then
-              echo 'INSTALLER_R73_LOCAL=static_file_byte_mismatch'
-              exit 1
-            fi
-            matched=$((matched + 1))
-          done < <(find "$static" -type f -print0)
-          test "$matched" -gt 1
+          # Match the independent recipe against the quiesced installation before
+          # first launch, including directory types and file bytes.
+          if ! "$capture" verify-static-subset -actual "$work/after.json" \
+            -manifest "$work/static-payload.json" -prefix 'drive_c/Program Files/Notepad++'; then
+            echo 'INSTALLER_R73_LOCAL=static_payload_postcondition_mismatch'
+            exit 1
+          fi
           echo 'INSTALLER_R73_LOCAL=original_static_file_subset_parity'
           printf 'installer-before\n' >/userdata/rdte-installer-document.txt
           doc="$(winepath -w /userdata/rdte-installer-document.txt)"
@@ -286,10 +276,7 @@ jobs:
             quiet
             dest="$WINEPREFIX/drive_c/Program Files/Notepad++"
             test ! -e "$dest"
-            test -d /apps/installer-rdte/replay-payload
-            test -z "$(find /apps/installer-rdte/replay-payload ! -type f ! -type d -print -quit)"
-            "$capture" snapshot -root /apps/installer-rdte/replay-payload -out "$work/static-payload.json"
-            cp -a -- /apps/installer-rdte/replay-payload "$dest"
+            cp -a -- "$static" "$dest"
             "$capture" verify -root "$dest" -manifest "$work/static-payload.json"
             replay_exe="$dest/notepad++.exe"
             test -s "$replay_exe"
@@ -341,8 +328,7 @@ jobs:
           echo 'INSTALLER_R67_LOCAL=install_save_capture_uninstall_pass'
           CELL
           then
-            if grep -Fxq 'INSTALLER_R73_LOCAL=static_file_missing_or_not_regular' "$RUNNER_TEMP/installer67-local.log"; then fail static_file_missing_or_not_regular; fi
-            if grep -Fxq 'INSTALLER_R73_LOCAL=static_file_byte_mismatch' "$RUNNER_TEMP/installer67-local.log"; then fail static_file_byte_mismatch; fi
+            if grep -Fxq 'INSTALLER_R73_LOCAL=static_payload_postcondition_mismatch' "$RUNNER_TEMP/installer67-local.log"; then fail static_payload_postcondition_mismatch; fi
             fail original_installer_or_postcondition
           fi
           grep -Fxq 'INSTALLER_R67_LOCAL=install_save_capture_uninstall_pass' "$RUNNER_TEMP/installer67-local.log" || fail receipt_missing

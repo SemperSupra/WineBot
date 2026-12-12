@@ -31,6 +31,15 @@ installer, application-launcher, or a privilege boundary.
 5. Compare application-level postconditions with the original installer and
    reconstructed install. Only then propose a versioned, declarative recipe.
 
+For a static payload recipe, snapshot the independently extracted application
+tree and compare it with the original installation using `verify-static-subset
+-actual PRIVATE_AFTER.json -manifest PRIVATE_STATIC_PAYLOAD.json -prefix
+'drive_c/Program Files/Application'`. Every recipe directory and every regular
+file must match, including path, file size and SHA-256. Application-directory
+ancestors must be directories. Extra installed entries may coexist with the
+verified subset. Use `verify` against the same static manifest to require an
+exact replayed application tree before first launch.
+
 Outputs are always local, no-overwrite, owner-only (0600) JSON. Output may
 contain sensitive **relative file paths, registry key paths, value names and
 hashes**; keep it in private custody. Public GitHub Actions uses tiny invented
