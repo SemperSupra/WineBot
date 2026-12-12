@@ -96,14 +96,14 @@ jobs:
       - name: Checkout pinned integrated WineBot source for offline guest transfer
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: fbbc57072d4f36d24864f9d8755a8aa6eb6bf9e1
+          ref: f08cc0593c841e0e5a7dd09f716cc62acbc0e395
           path: winebot-candidate-source
           persist-credentials: false
       - name: Build exact-source instrumented candidate and prepare read-only transfer
         shell: bash
         env:
           DOCKER_BUILD_RECORD_UPLOAD: 'false'
-          CANDIDATE_SOURCE: fbbc57072d4f36d24864f9d8755a8aa6eb6bf9e1
+          CANDIDATE_SOURCE: f08cc0593c841e0e5a7dd09f716cc62acbc0e395
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
@@ -543,7 +543,15 @@ jobs:
           rc=0
           timeout --kill-after=10s 2250s python3 scripts/rdte/qemu_engine_witness.py \
             "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
-            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service || rc=$?
+            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service |
+            tee "$stage/service-witness.log" || rc=$?
           sha256sum --status -c "$stage/contrast-inputs.sha256"
           echo WB_SERVICE_INPUTS_UNCHANGED
-          exit "$rc"
+          if test "$rc" != 0; then exit "$rc"; fi
+          # Keep the host fallback available to contain a failed shutdown and recover
+          # the saved bytes. The release acceptance requires actual API retirement.
+          if ! grep -Fxq 'WB_SERVICE_DIAGNOSTIC retired_by_api' "$stage/service-witness.log"; then
+            echo 'WB_API_RETIREMENT result=fail reason=retirement_not_observed'
+            exit 1
+          fi
+          echo 'WB_API_RETIREMENT result=pass'
