@@ -1,0 +1,109 @@
+"""Synthetic QEMU journey oracle: sampled key state is not causal delivery proof."""
+
+import re
+
+
+def trace_evidence(events, *, session, title, start_ms, end_ms, expected_keys, expected_vks):
+    """Require a fresh scoped expected-VK pair and exact separate API receipts.
+
+    Call with events from the explicitly requested session's Windows trace endpoint.
+    API receipts do not carry a native session ID; the endpoint scope is required.
+    """
+    if (not isinstance(events, list) or not isinstance(session, str) or not session
+            or not isinstance(title, str) or not title
+            or type(start_ms) is not int or type(end_ms) is not int
+            or not 0 <= start_ms <= end_ms or not isinstance(expected_keys, dict)
+            or not expected_keys or any(not isinstance(k, str) or not re.fullmatch(r"[0-9a-f]{32}", k)
+                                        or not isinstance(v, str) or not v for k, v in expected_keys.items())
+            or not isinstance(expected_vks, (set, frozenset)) or not expected_vks
+            or any(not isinstance(v, str) or not re.fullmatch(r"vk[0-9A-F]{2}", v)
+                   or v == "vk00" for v in expected_vks)):
+        return False
+    requested = set(expected_keys)
+    receipts = set()
+    down = {}
+    paired = False
+    for event in events:
+        if not isinstance(event, dict):
+            return False
+        ts = event.get("timestamp_epoch_ms")
+        if type(ts) is not int or not start_ms <= ts <= end_ms:
+            continue
+        if event.get("source") != "windows":
+            continue
+        if event.get("event") == "key_sent":
+            tid = event.get("trace_id")
+            if isinstance(tid, str) and tid in requested:
+                if (tid in receipts or event.get("keys") != expected_keys[tid]
+                        or event.get("origin") != "agent" or event.get("backend") != "ahk"
+                        or event.get("session_id", session) != session):
+                    return False
+                receipts.add(tid)
+        if (event.get("tool") != "ahk_hook" or event.get("session_id") != session
+                or event.get("window_title") != title or event.get("origin") != "unknown"):
+            continue
+        vk = event.get("vk")
+        if not isinstance(vk, str) or vk not in expected_vks:
+            continue
+        if event.get("event") == "keydown":
+            if vk in down:
+                return False
+            down[vk] = ts
+        elif event.get("event") == "keyup" and vk in down:
+            if down.pop(vk) > ts:
+                return False
+            paired = True
+    return paired and receipts == requested
+
+
+def self_test():
+    ids = ["a" * 32, "b" * 32]
+    keys = {ids[0]: "ctrl+a", ids[1]: "ctrl+s"}
+    options = dict(session="s", title="fixture - Notepad", start_ms=100, end_ms=200,
+                   expected_keys=keys, expected_vks={"vk41", "vk53"})
+    down = dict(source="windows", tool="ahk_hook", session_id="s", window_title=options["title"],
+                origin="unknown", event="keydown", vk="vk41", timestamp_epoch_ms=110)
+    up = dict(down, event="keyup", timestamp_epoch_ms=120)
+    receipts = [dict(source="windows", event="key_sent", origin="agent", backend="ahk",
+                     trace_id=x, keys=keys[x], timestamp_epoch_ms=130) for x in ids]
+    cases = [
+        ([down, up, *receipts], {}, True),
+        ([down, dict(up, timestamp_epoch_ms=110), *receipts], {}, True),
+        ([dict(down, timestamp_epoch_ms=99), up, *receipts], {}, False),
+        ([down, dict(up, timestamp_epoch_ms=201), *receipts], {}, False),
+        ([down, dict(up, session_id="other"), *receipts], {}, False),
+        ([down, dict(up, window_title="other fixture - Notepad"), *receipts], {}, False),
+        ([down, dict(up, vk="vk53"), *receipts], {}, False),
+        ([up, down, *receipts], {}, False),
+        ([down, dict(up, timestamp_epoch_ms=105), *receipts], {}, False),
+        ([down, up, receipts[0]], {}, False),
+        ([down, up, *receipts, receipts[0]], {}, False),
+        ([down, up, receipts[0], dict(receipts[1], backend="xdotool")], {}, False),
+        ([down, up, receipts[0], dict(receipts[1], origin="unknown")], {}, False),
+        ([down, up, receipts[0], dict(receipts[1], trace_id=[])], {}, False),
+        ([down, dict(up, timestamp_epoch_ms=True), *receipts], {}, False),
+        ([down, up, *receipts, None], {}, False),
+        ([down, up, *receipts], {"expected_keys": {}}, False),
+        ([down, up, *receipts], {"expected_keys": {ids[0]: True}}, False),
+        ([down, up, *receipts], {"start_ms": True}, False),
+        ([down, up, *receipts], {"end_ms": 99}, False),
+        ([down, up, receipts[0], dict(receipts[1], keys="ctrl+x")], {}, False),
+        ([down, up, receipts[0], dict(receipts[1], session_id="other")], {}, False),
+        ([down, up, *receipts, dict(receipts[1], backend="xdotool")], {}, False),
+        ([dict(down, vk="vk42"), dict(up, vk="vk42"), *receipts], {}, False),
+        ([down, down, up, *receipts], {}, False),
+        ([down, dict(up, origin="agent"), *receipts], {}, False),
+        ([down, up, *receipts], {"expected_vks": set()}, False),
+        ([down, up, *receipts], {"expected_vks": {"vk00"}}, False),
+        ([down, up, *receipts], {"expected_vks": ["vk41"]}, False),
+        ([dict(down, vk="vk53"), dict(up, vk="vk53"), *receipts], {}, True),
+    ]
+    for i, (events, overrides, expected) in enumerate(cases):
+        actual = trace_evidence(events, **(options | overrides))
+        if actual is not expected:
+            raise RuntimeError(f"synthetic trace control {i} failed")
+    print(f"PASS: {len(cases)} synthetic trace controls")
+
+
+if __name__ == "__main__":
+    self_test()

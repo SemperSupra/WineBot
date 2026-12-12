@@ -10,6 +10,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+if __package__:
+    from .qemu_service_trace_witness import trace_evidence
+else:
+    from qemu_service_trace_witness import trace_evidence
+
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -173,9 +178,15 @@ def journey(writer, observer, effect):
 
     stage("keyboard")
     time.sleep(0.2)
+    start_ms = time.time_ns() // 1_000_000
+    receipts = {}
     for keys in ("ctrl+a", TEXT, "ctrl+s"):
         result = expect("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
-        require(result["backend"] == "ahk")
+        trace_id = result.get("trace_id")
+        require(result.get("status") == "sent" and result.get("keys") == keys
+                and result.get("backend") == "ahk" and isinstance(trace_id, str)
+                and re.fullmatch(r"[0-9a-f]{32}", trace_id) and trace_id not in receipts)
+        receipts[trace_id] = keys
         time.sleep(0.2)
     stage("save")
     wait_for(lambda: saved_text(effect) == TEXT, 25)
@@ -183,10 +194,13 @@ def journey(writer, observer, effect):
     stage("trace")
 
     def captured_input():
-        events = expect("/input/events?source=windows&limit=200", observer)["events"]
-        kinds = {event.get("event") for event in events if event.get("tool") == "ahk_hook"
-                 and TITLE in event.get("window_title", "")}
-        return {"keydown", "keyup"} <= kinds
+        events = expect(f"/input/events?source=windows&limit=200&session_id={active[0]}"
+                        f"&since_epoch_ms={start_ms}", observer)["events"]
+        # The guest wall-clock and Wine FILETIME share an epoch; fail closed if
+        # their actual sampled timestamps or session fields do not agree.
+        return trace_evidence(events, session=active[0], title=title,
+                              start_ms=start_ms, end_ms=time.time_ns() // 1_000_000,
+                              expected_keys=receipts, expected_vks={"vk41", "vk53"})
 
     wait_for(captured_input, 20)
     stage("stop")

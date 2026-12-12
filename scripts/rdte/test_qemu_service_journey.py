@@ -27,17 +27,26 @@ class EditorJourneyTests(unittest.TestCase):
         effect.read_bytes.side_effect = [b"seed\n", probe.TEXT.encode(), probe.TEXT.encode()]
         reply = responses((200, {"status": "ok", "stdout": title + "\r\n"}))
         reply.extend([
-            *((200, {"backend": "ahk"}) for _ in range(3)),
+            *((200, {"backend": "ahk", "status": "sent", "keys": keys,
+                      "trace_id": f"{i:032x}"})
+              for i, keys in enumerate(("ctrl+a", probe.TEXT, "ctrl+s"), 1)),
             (200, {"events": [
-                {"tool": "ahk_hook", "window_title": title, "event": event}
+                {"tool": "ahk_hook", "window_title": title, "event": event,
+                 "session_id": "synthetic-session", "source": "windows",
+                 "origin": "unknown", "vk": "vk41", "timestamp_epoch_ms": 1000}
                 for event in ("keydown", "keyup")
+            ] + [
+                {"event": "key_sent", "source": "windows", "origin": "agent",
+                 "backend": "ahk", "keys": keys, "trace_id": f"{i:032x}",
+                 "timestamp_epoch_ms": 1000}
+                for i, keys in enumerate(("ctrl+a", probe.TEXT, "ctrl+s"), 1)
             ]}),
             (200, {}),
             (423, None),
         ])
         with patch.object(probe, "request", side_effect=reply) as request, patch.object(
             probe.time, "sleep"
-        ), redirect_stdout(io.StringIO()) as output:
+        ), patch.object(probe.time, "time_ns", return_value=1_000_000_000), redirect_stdout(io.StringIO()) as output:
             probe.journey("writer", "observer", effect)
 
         calls = request.call_args_list
@@ -51,6 +60,8 @@ class EditorJourneyTests(unittest.TestCase):
             {"keys": key, "window_title": title, "backend": "ahk"}
             for key in ("ctrl+a", probe.TEXT, "ctrl+s")
         ])
+        self.assertEqual(calls[7].args[0],
+                         "/input/events?source=windows&limit=200&session_id=synthetic-session&since_epoch_ms=1000")
         self.assertEqual(output.getvalue().splitlines()[:4], [
             "WB_SERVICE_API_STAGE lease", "WB_SERVICE_API_STAGE window",
             "WB_SERVICE_API_STAGE window_verified", "WB_SERVICE_API_STAGE keyboard",
