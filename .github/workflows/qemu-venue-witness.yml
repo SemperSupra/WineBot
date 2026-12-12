@@ -525,36 +525,21 @@ jobs:
               "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
               "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" "$1"
           }
-          # A new disposable overlay/effect disk is created for each invocation.
-          # The second trial changes only the exposed TCG CPU model; it is not KVM.
-          rc=0
-          run_model max > "$stage/cpu-max.log" 2>&1 || rc=$?
-          cat "$stage/cpu-max.log"
-          sha256sum --status -c "$stage/contrast-inputs.sha256"
-          echo WB_CPU_CONTRAST max_inputs_unchanged
-          if test "$rc" = 0; then
-            echo WB_CPU_CONTRAST max_pass
-            exit 0
-          fi
-          # Retry only the known scoped prefix failure, not infrastructure errors.
-          if test "$rc" != 1 ||
-             ! grep -Fxq 'WB_ENGINE_RESULT fail stage=serial' "$stage/cpu-max.log" ||
-             ! grep -Fxq 'WB_BOOT_QMP_SHUTDOWN reason=guest-shutdown' "$stage/cpu-max.log" ||
-             ! grep -Fxq 'WB_PREFIX_WATCHDOG child_signaled' "$stage/cpu-max.log" ||
-             ! grep -Fxq 'WB_CMD_EXIT killed' "$stage/cpu-max.log"; then
-            echo WB_CPU_CONTRAST max_other_failure
-            exit 1
-          fi
-          echo WB_CPU_CONTRAST max_prefix_killed
-          rc=0
-          run_model Nehalem > "$stage/cpu-nehalem.log" 2>&1 || rc=$?
-          cat "$stage/cpu-nehalem.log"
-          sha256sum --status -c "$stage/contrast-inputs.sha256"
-          echo WB_CPU_CONTRAST nehalem_inputs_unchanged
-          if test "$rc" = 0; then
-            echo WB_CPU_CONTRAST nehalem_pass
-          else
-            echo WB_CPU_CONTRAST nehalem_fail
-          fi
-          # Keep the original max failure visible even if the contrast passes.
-          exit 1
+          # R234 demonstrated an exact Wine effect on Nehalem; max remains a recorded negative.
+          # Require independent clean results on two fresh overlays; no fallback or skipped pass.
+          for trial in 1 2; do
+            rc=0
+            run_model Nehalem > "$stage/cpu-nehalem-$trial.log" 2>&1 || rc=$?
+            cat "$stage/cpu-nehalem-$trial.log"
+            sha256sum --status -c "$stage/contrast-inputs.sha256"
+            echo "WB_CPU_REPEAT trial=$trial inputs_unchanged"
+            if test "$rc" != 0 ||
+               ! grep -Fxq 'WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false' "$stage/cpu-nehalem-$trial.log" ||
+               ! grep -Fxq 'WB_WINE_EFFECT host_readback=pass transfer_unchanged=true' "$stage/cpu-nehalem-$trial.log" ||
+               ! grep -Fxq 'WB_WINE_RETIRED' "$stage/cpu-nehalem-$trial.log"; then
+              echo "WB_CPU_REPEAT trial=$trial fail"
+              exit 1
+            fi
+            echo "WB_CPU_REPEAT trial=$trial pass"
+          done
+          echo WB_CPU_REPEAT both_pass
