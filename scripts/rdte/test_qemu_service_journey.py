@@ -8,45 +8,79 @@ from unittest.mock import Mock, patch
 
 from scripts.rdte import qemu_service_journey as probe
 
-CONTROL = "/sessions/synthetic-session"
+SESSION = "synthetic-session"
+CONTROL = f"/sessions/{SESSION}"
+SESSION_DIR = f"/artifacts/sessions/{SESSION}"
+KEYS = ("ctrl+a", probe.TEXT, "ctrl+s")
 
 
 def responses(window):
     return [
-        (200, {"sessions": [{"active": True, "session_id": "synthetic-session"}]}),
+        (200, {"sessions": [{"active": True, "session_id": SESSION}]}),
         (200, {"token": "challenge"}),
         (200, {}),
         window,
     ]
 
 
+def key_reply(index, keys):
+    return (200, {"backend": "ahk", "status": "sent", "keys": keys, "trace_id": f"{index:032x}"})
+
+
+def events_reply(title, receipts, sample_ms, api_ms, vk):
+    return (200, {"events": [
+        {"tool": "ahk_hook", "window_title": title, "event": event,
+         "session_id": SESSION, "source": "windows", "origin": "unknown",
+         "vk": vk, "timestamp_epoch_ms": sample_ms}
+        for event in ("keydown", "keyup")
+    ] + [
+        {"event": "key_sent", "source": "windows", "origin": "agent",
+         "backend": "ahk", "keys": keys, "trace_id": f"{index:032x}", "timestamp_epoch_ms": api_ms}
+        for index, keys in receipts
+    ]})
+
+
+def sampler_replies():
+    initial = {"session_dir": SESSION_DIR, "pid": 30, "running": True, "state": "running", "backend": "ahk"}
+    stopped = (200, initial | {"running": False, "state": "stopped"})
+    return [
+        (200, initial), (403, None), (200, initial),
+        (200, {"status": "stopped", "session_dir": SESSION_DIR}),
+        stopped, (403, None), stopped,
+        (200, {"status": "started", "pid": 31, "backend": "ahk", "session_dir": SESSION_DIR}),
+        (200, initial | {"pid": 31}),
+    ]
+
+
+def pointer_reply(sample_ms, session=SESSION):
+    return (200, {"events": [
+        {"tool": "ahk_hook", "event": "mouse_move", "session_id": session,
+         "source": "windows", "origin": "unknown", "timestamp_epoch_ms": sample_ms},
+    ]})
+
+
 class EditorJourneyTests(unittest.TestCase):
     def test_native_window_receipt_drives_targeted_keys(self):
         title = f"{probe.TITLE} - Notepad"
         effect = Mock()
-        effect.read_bytes.side_effect = [b"seed\n", probe.TEXT.encode(), probe.TEXT.encode()]
+        effect.read_bytes.side_effect = [b"seed\n", *([probe.TEXT.encode()] * 5)]
         reply = responses((200, {"status": "ok", "stdout": title + "\r\n"}))
         reply.extend([
-            *((200, {"backend": "ahk", "status": "sent", "keys": keys,
-                      "trace_id": f"{i:032x}"})
-              for i, keys in enumerate(("ctrl+a", probe.TEXT, "ctrl+s"), 1)),
-            (200, {"events": [
-                {"tool": "ahk_hook", "window_title": title, "event": event,
-                 "session_id": "synthetic-session", "source": "windows",
-                 "origin": "unknown", "vk": "vk41", "timestamp_epoch_ms": 1000}
-                for event in ("keydown", "keyup")
-            ] + [
-                {"event": "key_sent", "source": "windows", "origin": "agent",
-                 "backend": "ahk", "keys": keys, "trace_id": f"{i:032x}",
-                 "timestamp_epoch_ms": 1000}
-                for i, keys in enumerate(("ctrl+a", probe.TEXT, "ctrl+s"), 1)
-            ]}),
+            *(key_reply(i, keys) for i, keys in enumerate(KEYS, 1)),
+            events_reply(title, enumerate(KEYS, 1), 1000, 1000, "vk41"),
+            *sampler_replies(),
+            pointer_reply(2000),
+            key_reply(4, "ctrl+s"),
+            events_reply(title, [(4, "ctrl+s")], 3000, 3000, "vk53"),
             (200, {}),
             (423, None),
         ])
-        with patch.object(probe, "request", side_effect=reply) as request, patch.object(
-            probe.time, "sleep"
-        ), patch.object(probe.time, "time_ns", return_value=1_000_000_000), redirect_stdout(io.StringIO()) as output:
+        with (
+            patch.object(probe, "request", side_effect=reply) as request,
+            patch.object(probe.time, "sleep"),
+            patch.object(probe.time, "time_ns", side_effect=[10**9] * 2 + [2 * 10**9] * 2 + [3 * 10**9] * 2),
+            redirect_stdout(io.StringIO()) as output,
+        ):
             probe.journey("writer", "observer", effect)
 
         calls = request.call_args_list
@@ -58,14 +92,76 @@ class EditorJourneyTests(unittest.TestCase):
         self.assertNotRegex(calls[3].args[2]["script"], r"(?mi)^\s*Run(?:Wait)?\s*,")
         self.assertEqual([call.args[2] for call in calls[4:7]], [
             {"keys": key, "window_title": title, "backend": "ahk"}
-            for key in ("ctrl+a", probe.TEXT, "ctrl+s")
+            for key in KEYS
         ])
         self.assertEqual(calls[7].args[0],
                          "/input/events?source=windows&limit=200&session_id=synthetic-session&since_epoch_ms=1000")
+        self.assertEqual([(call.args[0].rsplit("/", 1)[-1], call.args[1]) for call in calls[8:17]], [
+            (f"status?session_id={SESSION}", "observer"), ("stop", "observer"),
+            (f"status?session_id={SESSION}", "observer"), ("stop", "writer"),
+            (f"status?session_id={SESSION}", "observer"), ("start", "observer"),
+            (f"status?session_id={SESSION}", "observer"), ("start", "writer"),
+            (f"status?session_id={SESSION}", "observer"),
+        ])
+        self.assertEqual(calls[17].args[0],
+                         "/input/events?source=windows&limit=200&session_id=synthetic-session&since_epoch_ms=2000")
+        self.assertEqual(calls[18].args[2], {"keys": "ctrl+s", "window_title": title, "backend": "ahk"})
+        self.assertEqual(calls[19].args[0],
+                         "/input/events?source=windows&limit=200&session_id=synthetic-session&since_epoch_ms=3000")
+        self.assertEqual(calls[20].args[0], CONTROL + "/user_intent")
         self.assertEqual(output.getvalue().splitlines()[:4], [
             "WB_SERVICE_API_STAGE lease", "WB_SERVICE_API_STAGE window",
             "WB_SERVICE_API_STAGE window_verified", "WB_SERVICE_API_STAGE keyboard",
         ])
+        self.assertEqual(output.getvalue().splitlines()[-6:], [
+            "WB_SERVICE_API_STAGE sampler_lifecycle", "WB_SERVICE_API_STAGE sampler_lifecycle_verified",
+            "WB_SERVICE_API_STAGE sampler_ready", "WB_SERVICE_API_STAGE sampler_event",
+            "WB_SERVICE_API_STAGE sampler_event_verified",
+            "WB_SERVICE_API_STAGE stop",
+        ])
+
+    def test_sampler_restart_requires_fresh_event_and_preserves_saved_bytes(self):
+        title = f"{probe.TITLE} - Notepad"
+        saved = probe.TEXT.encode()
+
+        def verify_once(predicate, _seconds):
+            if not predicate():
+                raise TimeoutError("synthetic event missing")
+
+        for sample_ms, last_bytes, error in ((2000, saved, TimeoutError), (3000, b"changed", ValueError)):
+            with self.subTest(sample_ms=sample_ms):
+                effect = Mock()
+                effect.read_bytes.side_effect = [saved, saved, last_bytes]
+                reply = sampler_replies() + [
+                    pointer_reply(2000), key_reply(4, "ctrl+s"),
+                    events_reply(title, [(4, "ctrl+s")], sample_ms, 3000, "vk53"),
+                ]
+                with (
+                    patch.object(probe, "request", side_effect=reply),
+                    patch.object(probe.time, "sleep"),
+                    patch.object(probe.time, "time_ns", side_effect=[2 * 10**9] * 2 + [3 * 10**9] * 2),
+                    patch.object(probe, "wait_for", side_effect=verify_once),
+                    redirect_stdout(io.StringIO()) as output,
+                    self.assertRaises(error),
+                ):
+                    probe.verify_sampler_restart("writer", "observer", SESSION, title, effect, 1000, {})
+                self.assertNotIn("sampler_event_verified", output.getvalue())
+                self.assertNotIn("changed", output.getvalue())
+
+    def test_sampler_readiness_rejects_stale_and_other_session_events(self):
+        def verify_once(predicate, _seconds):
+            if not predicate():
+                raise TimeoutError("synthetic event missing")
+
+        for reply in (pointer_reply(1000), pointer_reply(2000, "other-session"), pointer_reply(3000)):
+            with (
+                self.subTest(reply=reply),
+                patch.object(probe, "request", return_value=reply),
+                patch.object(probe.time, "time_ns", return_value=2 * 10**9),
+                patch.object(probe, "wait_for", side_effect=verify_once),
+                self.assertRaises(TimeoutError),
+            ):
+                probe.wait_for_sampler_ready("observer", SESSION, 2000)
 
     def test_failed_or_unexpected_window_never_sends_input(self):
         for window, reason in (

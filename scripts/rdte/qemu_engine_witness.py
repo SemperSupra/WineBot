@@ -267,7 +267,9 @@ SERVICE_MARKERS = (
     "WB_SERVICE_RETIRED",
 )
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
-    "contract", "lease", "window", "window_verified", "keyboard", "save", "trace", "stop", "observe",
+    "contract", "lease", "window", "window_verified", "keyboard", "save", "trace",
+    "sampler_lifecycle", "sampler_lifecycle_verified", "sampler_ready", "sampler_event", "sampler_event_verified",
+    "stop", "observe",
 ))
 SERVICE_RETIREMENT = (
     "WB_SERVICE_DIAGNOSTIC retired_by_api",
@@ -296,6 +298,10 @@ SERVICE_DIAGNOSTICS = {
         "editor_api_server_error", "editor_api_unexpected_status", "editor_client_timeout",
         "editor_client_transport_failed", "editor_process_signaled", "editor_process_nonzero",
         "editor_process_timeout", "editor_process_unavailable", "editor_process_failure_unknown",
+        "sampler_session_invalid", "sampler_poll_budget_invalid", "sampler_status_unavailable",
+        "sampler_initial_state_invalid", "sampler_stop_refused", "sampler_restart_refused",
+        "sampler_observer_stop_unprotected", "sampler_observer_start_unprotected",
+        "sampler_transition_unverified",
     )),
 }
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
@@ -415,6 +421,8 @@ def self_test():
     for encoding in ("utf-8", "utf-8-sig", "utf-16"):
         verify_service_effect(SERVICE_EFFECT.encode(encoding))
     for bad in (service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b""),
+                service_good.replace(b"WB_SERVICE_API_STAGE sampler_ready\n", b""),
+                service_good.replace(b"WB_SERVICE_API_STAGE sampler_event_verified\n", b""),
                 service_good + b"WB_SERVICE_FAIL stage=shutdown\n",
                 service_good + b"WB_SERVICE_RETIRED\n", wine_good):
         try:
@@ -436,7 +444,7 @@ def self_test():
                                 b"WB_SERVICE_API_STAGE keyboard private\n"
                                 b"WB_SERVICE_API_STAGE private\n")
             == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC editor_process_timeout"])
-    print("WB_SERVICE_SELF_TEST positive=7 negative=11 scope=synthetic")
+    print("WB_SERVICE_SELF_TEST positive=7 negative=13 scope=synthetic")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=False):

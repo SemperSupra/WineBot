@@ -11,8 +11,10 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
+    from .qemu_service_sampler_witness import SamplerWitnessError, witness
     from .qemu_service_trace_witness import trace_evidence
 else:
+    from qemu_service_sampler_witness import SamplerWitnessError, witness
     from qemu_service_trace_witness import trace_evidence
 
 TITLE = "winebot-candidate-probe.txt"
@@ -161,13 +163,90 @@ def verify_editor_window(writer):
     return title.strip()
 
 
+def send_key(writer, title, keys):
+    result = expect("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
+    trace_id = result.get("trace_id")
+    require(result.get("status") == "sent" and result.get("keys") == keys
+            and result.get("backend") == "ahk" and isinstance(trace_id, str)
+            and re.fullmatch(r"[0-9a-f]{32}", trace_id))
+    time.sleep(0.2)
+    return trace_id
+
+
+def windows_events(observer, session, start_ms):
+    path = f"/input/events?source=windows&limit=200&session_id={session}&since_epoch_ms={start_ms}"
+    status, data = request(path, observer, timeout=5)
+    require(status == 200 and isinstance(data, dict) and isinstance(data.get("events"), list))
+    return data["events"]
+
+
+def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks):
+    def captured_input():
+        events = windows_events(observer, session, start_ms)
+        # The guest wall-clock and Wine FILETIME share an epoch. Require the
+        # sampled timestamps and session fields to agree with the new input.
+        return trace_evidence(events, session=session, title=title, start_ms=start_ms,
+                              end_ms=time.time_ns() // 1_000_000,
+                              expected_keys=receipts, expected_vks=vks)
+
+    wait_for(captured_input, 20)
+
+
+def wait_for_sampler_ready(observer, session, restart_ms):
+    def captured_pointer():
+        events = windows_events(observer, session, restart_ms)
+        end_ms = time.time_ns() // 1_000_000
+        # AHK's first timer callback samples the initial pointer position.
+        return any(isinstance(event, dict) and event.get("session_id") == session
+                   and event.get("source") == "windows" and event.get("origin") == "unknown"
+                   and event.get("tool") == "ahk_hook" and event.get("event") == "mouse_move"
+                   and type(event.get("timestamp_epoch_ms")) is int
+                   and restart_ms <= event["timestamp_epoch_ms"] <= end_ms for event in events)
+
+    wait_for(captured_pointer, 12)
+
+
+def verify_sampler_restart(writer, observer, session, title, effect, previous_start_ms, receipts):
+    require(writer and observer and writer != observer)
+    stage("sampler_lifecycle")
+    saved = effect.read_bytes()
+
+    def call(role, method, path, body):
+        require(role in ("writer", "observer") and method == ("GET" if body is None else "POST"))
+        return request(path, writer if role == "writer" else observer, body,
+                       timeout=5 if method == "GET" else 30)
+
+    try:
+        restart_ms = witness(call, session, sleep=time.sleep)
+    except SamplerWitnessError as error:
+        print(f"WB_SERVICE_DIAGNOSTIC {error}", flush=True)
+        raise
+    stage("sampler_lifecycle_verified")
+    require(restart_ms > previous_start_ms and effect.read_bytes() == saved)
+    wait_for_sampler_ready(observer, session, restart_ms)
+    stage("sampler_ready")
+    time.sleep(0.2)
+
+    stage("sampler_event")
+    fresh_start_ms = time.time_ns() // 1_000_000
+    require(fresh_start_ms > restart_ms)
+    trace_id = send_key(writer, title, "ctrl+s")
+    require(trace_id not in receipts)
+    wait_for_sampled_input(observer, session, title, fresh_start_ms, {trace_id: "ctrl+s"}, {"vk53"})
+    require(effect.read_bytes() == saved)
+    stage("sampler_event_verified")
+
+
 def journey(writer, observer, effect):
     require(saved_text(effect) == "seed\n")
     stage("lease")
     sessions = expect("/sessions", writer)["sessions"]
     active = [session["session_id"] for session in sessions if session["active"] is True]
-    require(len(active) == 1 and re.fullmatch(r"[a-zA-Z0-9._-]+", active[0]))
-    control = f"/sessions/{active[0]}"
+    require(len(active) == 1 and isinstance(active[0], str)
+            and re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", active[0])
+            and active[0] != "." and ".." not in active[0])
+    session = active[0]
+    control = f"/sessions/{session}"
     token = expect(control + "/control/challenge", writer, {})["token"]
     time.sleep(0.2)
     expect(control + "/control/grant", writer, {
@@ -181,28 +260,15 @@ def journey(writer, observer, effect):
     start_ms = time.time_ns() // 1_000_000
     receipts = {}
     for keys in ("ctrl+a", TEXT, "ctrl+s"):
-        result = expect("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
-        trace_id = result.get("trace_id")
-        require(result.get("status") == "sent" and result.get("keys") == keys
-                and result.get("backend") == "ahk" and isinstance(trace_id, str)
-                and re.fullmatch(r"[0-9a-f]{32}", trace_id) and trace_id not in receipts)
+        trace_id = send_key(writer, title, keys)
+        require(trace_id not in receipts)
         receipts[trace_id] = keys
-        time.sleep(0.2)
     stage("save")
     wait_for(lambda: saved_text(effect) == TEXT, 25)
 
     stage("trace")
-
-    def captured_input():
-        events = expect(f"/input/events?source=windows&limit=200&session_id={active[0]}"
-                        f"&since_epoch_ms={start_ms}", observer)["events"]
-        # The guest wall-clock and Wine FILETIME share an epoch; fail closed if
-        # their actual sampled timestamps or session fields do not agree.
-        return trace_evidence(events, session=active[0], title=title,
-                              start_ms=start_ms, end_ms=time.time_ns() // 1_000_000,
-                              expected_keys=receipts, expected_vks={"vk41", "vk53"})
-
-    wait_for(captured_input, 20)
+    wait_for_sampled_input(observer, session, title, start_ms, receipts, {"vk41", "vk53"})
+    verify_sampler_restart(writer, observer, session, title, effect, start_ms, receipts)
     stage("stop")
     expect(control + "/user_intent", writer, {"intent": "STOP_NOW"})
     require(request("/input/key", writer, {"keys": "must-not-be-delivered"})[0] == 423)
