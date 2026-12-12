@@ -133,7 +133,9 @@ def target_windows():
     windows = listing["windows"]
     assert isinstance(windows, list) and type(listing["count"]) is int and listing["count"] == len(windows)
     assert all(isinstance(item, dict) and isinstance(item.get("title"), str)
-               and isinstance(item.get("id"), str) and item["id"].isdigit() for item in windows)
+               and isinstance(item.get("id"), str) and item["id"].isascii()
+               and item["id"].isdecimal() for item in windows)
+    assert len({item["id"] for item in windows}) == len(windows)
     return windows
 
 
