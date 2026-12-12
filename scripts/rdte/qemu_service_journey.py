@@ -297,6 +297,40 @@ def journey(writer, observer, effect):
     require(saved_text(effect) == TEXT)
 
 
+def observe(writer, observer, source, effect):
+    """Bounded same-session/PID read-only liveness, not loss or causal evidence."""
+    stage("observe")
+    require(writer is None and isinstance(observer, str) and bool(observer))
+    before = effect.read_bytes()
+    require(saved_text(effect) == TEXT)
+    route = "/input/trace/windows/status"
+    initial = expect(route, observer)
+    directory = initial.get("session_dir")
+    require(isinstance(directory, str))
+    match = re.fullmatch(r"/artifacts/sessions/([A-Za-z0-9._-]{1,128})", directory)
+    require(match is not None and match[1] != "." and ".." not in match[1])
+    session = match[1]
+    pid = initial.get("pid")
+    require(type(pid) is int and 1 < pid < 2**31)
+
+    def verify(trace):
+        require(trace.get("session_dir") == directory and trace.get("running") is True
+                and trace.get("state") == "running" and trace.get("backend") == "ahk"
+                and type(trace.get("pid")) is int and trace["pid"] == pid)
+
+    verify(initial)
+    started = time.monotonic()
+    for index in range(25):
+        if index:
+            time.sleep(5)
+        discovery(observer, source)
+        verify(expect(route, observer))
+        verify(expect(f"{route}?session_id={session}", observer))
+        require(request("/input/key", observer, {"keys": "must-not-be-delivered"})[0] == 403)
+        require(effect.read_bytes() == before)
+    require(time.monotonic() - started >= 120 and saved_text(effect) == TEXT)
+
+
 def run(phase, source, effect):
     writer = os.environ.get("WB_WITNESS_TOKEN")
     observer = os.environ.get("WB_OBSERVER_TOKEN")
@@ -308,16 +342,7 @@ def run(phase, source, effect):
     elif phase == "journey":
         journey(writer, observer, effect)
     elif phase == "observe":
-        stage("observe")
-        require(writer is None)
-        before = effect.read_bytes()
-        for _ in range(30):
-            discovery(observer, source)
-            trace = expect("/input/trace/windows/status", observer)
-            require(trace["running"] is True and trace["backend"] == "ahk")
-            require(request("/input/key", observer, {"keys": "must-not-be-delivered"})[0] == 403)
-            time.sleep(1)
-        require(effect.read_bytes() == before and saved_text(effect) == TEXT)
+        observe(writer, observer, source, effect)
     elif phase == "shutdown":
         stage("shutdown")
         try:

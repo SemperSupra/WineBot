@@ -294,5 +294,54 @@ class EditorJourneyTests(unittest.TestCase):
                 self.assertNotIn("PRIVATE", output.getvalue())
 
 
+class ObserverLivenessTests(unittest.TestCase):
+    def exercise(self, *, change=None, refused=True, changed_bytes=False, elapsed=120, writer=None):
+        effect = Mock()
+        data = probe.TEXT.encode()
+        effect.read_bytes.side_effect = lambda: data
+        initial = {"session_dir": SESSION_DIR, "pid": 31, "state": "running",
+                   "running": True, "backend": "ahk"}
+        trace_reads = 0
+
+        def request(path, token, body=None, **kwargs):
+            nonlocal trace_reads
+            self.assertEqual(token, "observer")
+            if path == "/health/runtime":
+                return 200, {"contract": "winebot.runtime/1", "mode": "instrumented",
+                             "source_revision": "source", "release_channel": "candidate"}
+            if path in ("/input/trace/windows/status", f"/input/trace/windows/status?session_id={SESSION}"):
+                trace_reads += 1
+                return 200, initial | (change if change and trace_reads == 3 else {})
+            self.assertEqual(path, "/input/key")
+            if changed_bytes:
+                effect.read_bytes.side_effect = lambda: b"changed"
+            return (403 if refused else 200), None
+
+        with (
+            patch.object(probe, "request", side_effect=request) as calls,
+            patch.object(probe.time, "sleep") as sleep,
+            patch.object(probe.time, "monotonic", side_effect=[0, elapsed]),
+            redirect_stdout(io.StringIO()),
+        ):
+            probe.observe(writer, "observer", "source", effect)
+        self.assertEqual(trace_reads, 51)
+        self.assertEqual(sleep.call_count, 24)
+        self.assertEqual(calls.call_count, 101)
+
+    def test_scoped_sustained_observer(self):
+        self.exercise()
+
+    def test_refuses_pid_replacement_session_switch_and_stopped_sampler(self):
+        for change in ({"pid": 32}, {"pid": True}, {"session_dir": "/artifacts/sessions/foreign"},
+                       {"running": False}, {"state": "stopped"}, {"backend": "other"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.exercise(change=change)
+
+    def test_refuses_effect_change_unprotected_writer_and_short_window(self):
+        for options in ({"refused": False}, {"changed_bytes": True}, {"elapsed": 119}, {"writer": "writer"}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.exercise(**options)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ target_namespace() {
 guest_client() {
     namespace=$(target_namespace) || return 1
     if [ "$1" = observe ]; then
-        env -u WB_WITNESS_TOKEN WB_OBSERVER_TOKEN="$observer" timeout -k 5s 150s \
+        env -u WB_WITNESS_TOKEN WB_OBSERVER_TOKEN="$observer" timeout -k 5s 300s \
             nsenter --net="$namespace" -- python3 "$probe" "$1" "$source" "$effect"
     else
         WB_WITNESS_TOKEN="$writer" WB_OBSERVER_TOKEN="$observer" timeout -k 5s "$2" \
@@ -238,7 +238,8 @@ stage=gui
 guest_client journey 310s
 echo WB_SERVICE_GUI_AND_TRACE_READY
 
-# Compare quiet and observer-active windows while retaining the same saved bytes.
+# Compare quiet and observer-active windows; the latter includes a bounded
+# 120-second same-session/PID read-only liveness check, not loss measurement.
 before=$(sha256sum "$effect")
 stage=observer_off
 sleep 30
