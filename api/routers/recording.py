@@ -16,10 +16,14 @@ from api.core.models import (
     RecordingStartResponse,
 )
 from api.core.operations import (
+    bind_operation_session,
     complete_operation,
     create_operation,
+    current_operation_id,
     fail_operation,
     heartbeat_operation,
+    operation_step,
+    watch_operation,
 )
 from api.core.recorder import (
     recorder_lock,
@@ -50,6 +54,15 @@ from api.utils.files import (
 from api.utils.process import ProcessCapacityError, manage_process, run_async_command
 
 router = APIRouter(prefix="/recording", tags=["recording"])
+
+
+async def _watch_recording_stop(operation_id: str, session_dir: str) -> None:
+    def finalized():
+        return (not recorder_running(session_dir)
+                and not os.path.exists(os.path.join(session_dir, "recorder.pid"))
+                and not os.path.exists(os.path.join(session_dir, "recorder.finalization.json")))
+
+    await watch_operation(operation_id, max(5, config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS * 4), finalized)
 
 DEFAULT_SESSION_ROOT = "/artifacts/sessions"
 
@@ -139,6 +152,8 @@ async def start_recording(data: RecordingStartModel | None = Body(default=None))
     )
     recording_timeline_id: str | None = None
     async with recorder_lock:
+        await heartbeat_operation(operation_id, "prepare_recording", "recorder lock acquired", 15,
+                                  event="dispatched")
         if data is None:
             data = RecordingStartModel()
         current_session = read_session_dir()
@@ -218,6 +233,7 @@ async def start_recording(data: RecordingStartModel | None = Body(default=None))
         write_session_state(session_dir, "active")
 
         assert isinstance(session_dir, str)
+        await bind_operation_session(operation_id, session_dir)
         display = data.display or os.getenv("DISPLAY", ":99")
         screen = data.resolution or os.getenv("SCREEN", "1920x1080")
         resolution = parse_resolution(str(screen))
@@ -315,6 +331,8 @@ async def stop_recording_endpoint():
         "recording_stop", session_dir=read_session_dir(), metadata={}
     )
     async with recorder_lock:
+        await heartbeat_operation(operation_id, "prepare_stop", "recorder lock acquired", 15,
+                                  event="dispatched")
         session_dir = read_session_dir()
         recording_timeline_id = (
             ensure_recording_timeline_id(session_dir) if session_dir else None
@@ -374,6 +392,8 @@ async def stop_recording_endpoint():
             maximum=max(1, int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS)),
         )
         result = await run_async_command(cmd, timeout=stop_cmd_timeout_sec)
+        await heartbeat_operation(operation_id, "verify_recorder_stop", "verifying recorder process and state", 75,
+                                  event="reconciliation_started")
         if not result["ok"]:
             error_text = str(result.get("stderr") or result.get("error") or "").strip()
             lower_error = error_text.lower()
@@ -417,7 +437,7 @@ async def stop_recording_endpoint():
                 write_recording_artifact_manifest(
                     session_dir, generated_by_action="stop_requested"
                 )
-                await complete_operation(operation_id, result=payload)
+                await _watch_recording_stop(operation_id, session_dir)
                 return payload
 
             failure_grace_sec = _int_env(
@@ -518,7 +538,7 @@ async def stop_recording_endpoint():
             write_recording_artifact_manifest(
                 session_dir, generated_by_action="stop_requested"
             )
-            await complete_operation(operation_id, result=result)
+            await _watch_recording_stop(operation_id, session_dir)
             return result
 
         retention_report = enforce_recording_retention(session_dir)
@@ -560,6 +580,7 @@ async def pause_recording():
         )
 
     async with recorder_lock:
+        await operation_step("pause_recorder", 20, event="dispatched")
         session_dir = read_session_dir()
         recording_timeline_id = (
             ensure_recording_timeline_id(session_dir) if session_dir else None
@@ -698,6 +719,7 @@ async def resume_recording():
         )
 
     async with recorder_lock:
+        await operation_step("resume_recorder", 20, event="dispatched")
         session_dir = read_session_dir()
         recording_timeline_id = (
             ensure_recording_timeline_id(session_dir) if session_dir else None
@@ -802,6 +824,12 @@ async def resume_recording():
             result["result"] = "accepted"
             result["converged"] = False
             result["warning"] = "Resume requested; recorder state convergence pending."
+            if operation_id := current_operation_id():
+                await watch_operation(
+                    operation_id, max(1, config.WINEBOT_TIMEOUT_RECORDING_CONTROL_SECONDS),
+                    lambda: recorder_running(session_dir)
+                    and recorder_state(session_dir) == RecorderState.RECORDING.value,
+                )
         emit_operation_timing(
             session_dir,
             feature="recording",

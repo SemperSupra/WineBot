@@ -171,6 +171,9 @@ def append_lifecycle_event(
     if extra:
         event["extra"] = extra
     try:
+        from api.core.operations import operation_correlation
+
+        event.update(operation_correlation())
         os.makedirs(os.path.join(session_dir, "logs"), exist_ok=True)
         with open(lifecycle_log_path(session_dir), "a") as f:
             f.write(json.dumps(event) + "\n")

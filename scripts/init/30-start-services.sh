@@ -83,7 +83,8 @@ if [ "${ENABLE_API:-0}" = "1" ]; then
     export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
     export PYTHONPATH="${PYTHONPATH:-}:/"
     API_PORT="${API_PORT:-8000}"
-    uvicorn api.server:app --host 0.0.0.0 --port "$API_PORT" > "$SESSION_DIR/logs/api.log" 2>&1 &
+    uvicorn api.server:app --host 0.0.0.0 --port "$API_PORT" \
+        --log-level "${WINEBOT_LOG_LEVEL,,}" --no-access-log > "$SESSION_DIR/logs/api.log" 2>&1 &
 fi
 
 # Supervisor

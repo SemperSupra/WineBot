@@ -1,26 +1,66 @@
+"""Correlated API operation status and bounded local event history."""
 import asyncio
+import copy
 import os
+import re
+import socket
 import time
 import uuid
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
+from subprocess import Popen
 from typing import Any
 
+from api.core.operation_journal import journal
+from api.core.versioning import EVENT_SCHEMA_VERSION
+from api.utils.config import config
+from api.utils.logging import logger
 
-def _env_int(name: str, default: int, minimum: int = 1) -> int:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw)
-    except Exception:
-        return default
-    return max(minimum, value)
-
-
-_OPERATION_MAX_ENTRIES = _env_int("WINEBOT_MAX_OPERATION_RECORDS", 500, minimum=10)
-_OPERATION_TTL_SECONDS = _env_int("WINEBOT_OPERATION_RECORD_TTL_SECONDS", 86400, minimum=60)
-
+_OPERATION_ID = re.compile(r"op-[0-9a-f]{12}")
+_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+_HOSTNAME = socket.gethostname()
+_RUNTIME_ID = _HOSTNAME[:12] if re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{64})", _HOSTNAME) else None
+_EVENT_LIMIT = 200
 _lock = asyncio.Lock()
 _ops: dict[str, dict[str, Any]] = {}
+_detached: dict[str, Popen] = {}
+_observations: dict[str, tuple[float, Callable[[], bool]]] = {}
+_heartbeats_due: dict[str, float] = {}
+
+# Fixed route names keep user paths and query strings out of the event stream.
+TRACKED_ROUTES = {
+    "/apps/run": "app_run",
+    "/run/ahk": "run_ahk",
+    "/run/autoit": "run_autoit",
+    "/run/python": "run_python",
+    "/recording/start": "recording_start",
+    "/recording/stop": "recording_stop",
+    "/recording/pause": "recording_pause",
+    "/recording/resume": "recording_resume",
+    "/sessions/suspend": "session_suspend",
+    "/sessions/resume": "session_resume",
+    "/lifecycle/shutdown": "lifecycle_shutdown",
+    "/lifecycle/cancel": "lifecycle_cancel",
+    "/lifecycle/reset_workspace": "workspace_reset",
+}
+
+
+@dataclass
+class OperationRequest:
+    kind: str
+    request_id: str
+    work_id: str
+    operation_id: str | None = None
+    claimed: bool = False
+    deferred: bool = False
+
+
+request_operation: ContextVar[OperationRequest | None] = ContextVar("request_operation", default=None)
+
+
+def correlation_id(value: str | None) -> str | None:
+    return value if value and _LABEL.fullmatch(value) else None
 
 
 def _now_iso() -> str:
@@ -28,27 +68,94 @@ def _now_iso() -> str:
 
 
 def _now_epoch_ms() -> int:
-    return int(time.time() * 1000)
+    return time.time_ns() // 1_000_000
 
 
-def _prune_locked(now_ms: int) -> None:
-    cutoff = now_ms - (_OPERATION_TTL_SECONDS * 1000)
-    stale = [
-        op_id
-        for op_id, item in _ops.items()
-        if int(item.get("updated_epoch_ms", 0)) < cutoff
-    ]
-    for op_id in stale:
-        _ops.pop(op_id, None)
-    if len(_ops) <= _OPERATION_MAX_ENTRIES:
+def _touch(item: dict[str, Any], *, heartbeat: bool = True) -> None:
+    stamp, epoch_ms = _now_iso(), _now_epoch_ms()
+    item.update(updated_at=stamp, updated_epoch_ms=epoch_ms)
+    if heartbeat:
+        item.update(heartbeat_at=stamp, heartbeat_epoch_ms=epoch_ms)
+        _heartbeats_due[item["operation_id"]] = time.monotonic() + config.WINEBOT_OPERATION_HEARTBEAT_SECONDS
+
+
+def _event(item: dict[str, Any], event: str, phase: str, *, status_code: int | None = None) -> None:
+    if config.WINEBOT_OPERATION_EVENT_LEVEL == "summary" and event in {"heartbeat", "phase"}:
         return
-    # Evict oldest by updated time.
-    ordered = sorted(
-        _ops.items(), key=lambda pair: int(pair[1].get("updated_epoch_ms", 0))
-    )
-    excess = len(_ops) - _OPERATION_MAX_ENTRIES
-    for op_id, _ in ordered[:excess]:
+    item["last_event_sequence"] += 1
+    entry = {
+        "sequence": item["last_event_sequence"],
+        "timestamp": _now_iso(),
+        "timestamp_epoch_ms": _now_epoch_ms(),
+        "event": event,
+        "phase": phase,
+        "status": item["status"],
+        "progress": item["progress"],
+        "session_id": item["session_id"],
+    }
+    if status_code is not None:
+        entry["http_status"] = status_code
+    events = item["events"]
+    events.append(entry)
+    if len(events) > _EVENT_LIMIT:
+        # Keep admission and phase evidence when old repetitive heartbeats can be dropped.
+        removable = next((i for i, old in enumerate(events[:-1]) if old["event"] == "heartbeat"), 0)
+        events.pop(removable)
+        item["dropped_events"] += 1
+    if config.WINEBOT_OPERATION_EVENT_LEVEL == "debug":
+        logger.info("operation id=%s kind=%s work_id=%s event=%s phase=%s status=%s sequence=%s",
+                    item["operation_id"], item["kind"], item["work_id"], event, phase,
+                    entry["status"], entry["sequence"])
+
+
+async def _prune_locked() -> None:
+    cutoff = _now_epoch_ms() - max(60, config.WINEBOT_OPERATION_RECORD_TTL_SECONDS) * 1000
+    completed = sorted((item["updated_epoch_ms"], op_id) for op_id, item in _ops.items()
+                       if item["status"] != "running")
+    excess = max(0, len(_ops) - max(10, config.WINEBOT_MAX_OPERATION_RECORDS))
+    for index, (updated_ms, op_id) in enumerate(completed):
+        if index >= excess and updated_ms >= cutoff:
+            break
         _ops.pop(op_id, None)
+        await asyncio.to_thread(journal.remove, op_id)
+
+
+async def _new_operation(kind: str, session_dir: str | None, context: OperationRequest | None) -> str:
+    op_id = f"op-{uuid.uuid4().hex[:12]}"
+    async with _lock:
+        item = {
+            "operation_id": op_id,
+            "kind": kind,
+            "status": "running",
+            "session_dir": session_dir,
+            "session_id": correlation_id(os.path.basename(os.path.normpath(session_dir))) if session_dir else None,
+            "request_id": context.request_id if context else None,
+            "runtime_id": _RUNTIME_ID,
+            "work_id": context.work_id if context else op_id,
+            "parent_operation_id": context.operation_id if context else None,
+            "created_at": _now_iso(),
+            "progress": 0,
+            "phase": "admission",
+            "message": "started",
+            "error": "",
+            "result": {},
+            "phases": [],
+            "events": [],
+            "last_event_sequence": 0,
+            "dropped_events": 0,
+        }
+        _touch(item)
+        _event(item, "admitted", "admission")
+        _ops[op_id] = item
+        await asyncio.to_thread(journal.write, item)
+        await _prune_locked()
+    return op_id
+
+
+async def admit_request(session_dir: str | None) -> None:
+    context = request_operation.get()
+    if context is not None and context.operation_id is None:
+        context.operation_id = await _new_operation(context.kind, session_dir, context)
 
 
 async def create_operation(
@@ -56,29 +163,15 @@ async def create_operation(
     session_dir: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> str:
-    operation_id = f"op-{uuid.uuid4().hex[:12]}"
-    now_ms = _now_epoch_ms()
-    item: dict[str, Any] = {
-        "operation_id": operation_id,
-        "kind": kind,
-        "status": "running",
-        "session_dir": session_dir,
-        "created_at": _now_iso(),
-        "updated_at": _now_iso(),
-        "updated_epoch_ms": now_ms,
-        "heartbeat_at": _now_iso(),
-        "heartbeat_epoch_ms": now_ms,
-        "progress": 0,
-        "message": "started",
-        "error": "",
-        "result": {},
-        "phases": [],
-    }
+    context = request_operation.get()
+    if context and context.kind == kind and context.operation_id and not context.claimed:
+        operation_id = context.operation_id
+        context.claimed = True
+    else:
+        operation_id = await _new_operation(kind, session_dir, context)
     if metadata:
-        item["metadata"] = dict(metadata)
-    async with _lock:
-        _prune_locked(now_ms)
-        _ops[operation_id] = item
+        async with _lock:
+            _ops[operation_id]["metadata"] = dict(metadata)
     return operation_id
 
 
@@ -88,87 +181,213 @@ async def heartbeat_operation(
     message: str,
     progress: int,
     extra: dict[str, Any] | None = None,
+    *,
+    event: str = "phase",
 ) -> None:
-    now_ms = _now_epoch_ms()
     progress = max(0, min(100, int(progress)))
     async with _lock:
         item = _ops.get(operation_id)
-        if not item:
+        if not item or item["status"] != "running":
             return
-        item["updated_at"] = _now_iso()
-        item["updated_epoch_ms"] = now_ms
-        item["heartbeat_at"] = item["updated_at"]
-        item["heartbeat_epoch_ms"] = now_ms
-        item["progress"] = progress
-        item["message"] = message
+        _touch(item)
+        item.update(progress=progress, message=message, phase=phase)
         phase_entry: dict[str, Any] = {
-            "phase": phase,
-            "status": "running",
-            "message": message,
-            "timestamp": item["updated_at"],
-            "progress": progress,
+            "phase": phase, "status": "running", "message": message,
+            "timestamp": item["updated_at"], "progress": progress,
         }
         if extra:
             phase_entry["extra"] = dict(extra)
-        phases = item.setdefault("phases", [])
+        phases = item["phases"]
         phases.append(phase_entry)
-        if len(phases) > 200:
-            del phases[:-200]
+        if len(phases) > _EVENT_LIMIT:
+            del phases[:-_EVENT_LIMIT]
+        _event(item, event, phase)
+        await asyncio.to_thread(journal.write, item)
 
 
-async def complete_operation(
-    operation_id: str, result: dict[str, Any] | None = None
-) -> None:
-    now_ms = _now_epoch_ms()
+async def operation_step(phase: str, progress: int, *, event: str = "phase") -> None:
+    context = request_operation.get()
+    if context and context.operation_id:
+        await heartbeat_operation(context.operation_id, phase, phase.replace("_", " "), progress, event=event)
+
+
+def current_operation_id() -> str | None:
+    context = request_operation.get()
+    return context.operation_id if context else None
+
+
+def operation_correlation() -> dict[str, str]:
+    context = request_operation.get()
+    if not context or not context.operation_id:
+        return {}
+    return {"operation_id": context.operation_id, "work_id": context.work_id, "request_id": context.request_id}
+
+
+async def bind_operation_session(operation_id: str | None, session_dir: str) -> None:
     async with _lock:
-        item = _ops.get(operation_id)
-        if not item:
-            return
-        item["status"] = "succeeded"
+        item = _ops.get(operation_id) if operation_id else None
+        if item and item["status"] == "running":
+            item["session_id"] = correlation_id(os.path.basename(os.path.normpath(session_dir)))
+
+
+def defer_request_operation(operation_id: str) -> None:
+    context = request_operation.get()
+    if context and context.operation_id == operation_id:
+        context.deferred = True
+
+
+async def watch_detached_operation(process: Popen) -> None:
+    context = request_operation.get()
+    if context and context.operation_id:
+        async with _lock:
+            _detached[context.operation_id] = process
+            context.deferred = True
+
+
+async def watch_operation(operation_id: str, timeout: int, converged: Callable[[], bool]) -> None:
+    defer_request_operation(operation_id)
+    await heartbeat_operation(operation_id, "reconciliation", "awaiting observed outcome", 85,
+                              event="reconciliation_started")
+    async with _lock:
+        if operation_id in _ops and _ops[operation_id]["status"] == "running":
+            _observations[operation_id] = (time.monotonic() + timeout, converged)
+
+
+async def _finish_locked(item, status, event, *, status_code=None, error="", result=None) -> None:
+    item["status"] = status
+    item["message"] = "completed" if status == "succeeded" else event
+    item["error"] = error
+    if status == "succeeded":
         item["progress"] = 100
-        item["updated_at"] = _now_iso()
-        item["updated_epoch_ms"] = now_ms
-        item["heartbeat_at"] = item["updated_at"]
-        item["heartbeat_epoch_ms"] = now_ms
-        item["message"] = "completed"
-        if result is not None:
-            item["result"] = result
+    if result is not None:
+        item["result"] = result
+    _touch(item)
+    _event(item, event, item["phase"], status_code=status_code)
+    _detached.pop(item["operation_id"], None)
+    _observations.pop(item["operation_id"], None)
+    _heartbeats_due.pop(item["operation_id"], None)
+    await asyncio.to_thread(journal.write, item)
 
 
-async def fail_operation(
-    operation_id: str, error: str, result: dict[str, Any] | None = None
-) -> None:
-    now_ms = _now_epoch_ms()
+async def complete_operation(operation_id: str, result: dict[str, Any] | None = None) -> None:
     async with _lock:
         item = _ops.get(operation_id)
-        if not item:
-            return
-        item["status"] = "failed"
-        item["updated_at"] = _now_iso()
-        item["updated_epoch_ms"] = now_ms
-        item["heartbeat_at"] = item["updated_at"]
-        item["heartbeat_epoch_ms"] = now_ms
-        item["message"] = "failed"
-        item["error"] = (error or "").strip()
-        if result is not None:
-            item["result"] = result
+        if item and item["status"] == "running":
+            event = "cancelled" if result and result.get("status") == "cancelled" else "completed"
+            await _finish_locked(item, "succeeded", event, result=result)
+
+
+async def fail_operation(operation_id: str, error: str, result: dict[str, Any] | None = None) -> None:
+    async with _lock:
+        item = _ops.get(operation_id)
+        if item and item["status"] == "running":
+            await _finish_locked(item, "failed", "failed", error=(error or "").strip(), result=result)
+
+
+async def finish_request(context: OperationRequest | None, status_code: int) -> None:
+    if context is None:
+        return
+    if not context.operation_id:
+        logger.info("operation request id=%s kind=%s admission_http_status=%s",
+                    context.request_id, context.kind, status_code)
+        return
+    if context.deferred:
+        return
+    async with _lock:
+        item = _ops.get(context.operation_id)
+        if item and item["status"] == "running":
+            if status_code < 400:
+                await _finish_locked(item, "succeeded", "completed", status_code=status_code)
+            else:
+                event = "rejected" if item["phase"] == "admission" and status_code < 500 else "failed"
+                await _finish_locked(item, "failed", event, status_code=status_code, error=f"HTTP {status_code}")
+
+
+async def reconcile_operation(operation_id: str | None, event: str) -> None:
+    if not operation_id or not _OPERATION_ID.fullmatch(operation_id):
+        return
+    async with _lock:
+        item = _ops.get(operation_id)
+        if item:
+            _touch(item, heartbeat=False)
+            _event(item, event, "reconciliation")
+            await asyncio.to_thread(journal.write, item)
+
+
+async def restore_operations() -> None:
+    async with _lock:
+        for item in await asyncio.to_thread(journal.load):
+            op_id = item["operation_id"]
+            if op_id in _ops:
+                continue
+            _ops[op_id] = item
+            if item["status"] == "running":
+                await _finish_locked(item, "failed", "interrupted", error="API process restarted")
+        await _prune_locked()
+
+
+async def operation_heartbeat_task() -> None:
+    """Observe registered work and detached child exit without guessing progress."""
+    while True:
+        seconds = config.WINEBOT_OPERATION_HEARTBEAT_SECONDS
+        async with _lock:
+            for op_id, proc in list(_detached.items()):
+                code = proc.poll()
+                if code is not None:
+                    await _finish_locked(_ops[op_id], "succeeded" if code == 0 else "failed",
+                                         "completed" if code == 0 else "failed",
+                                         result={"exit_code": code})
+            for op_id, (deadline, converged) in list(_observations.items()):
+                try:
+                    done = await asyncio.to_thread(converged)
+                except OSError:
+                    done = False
+                if done:
+                    await _finish_locked(_ops[op_id], "succeeded", "reconciled")
+                elif time.monotonic() >= deadline:
+                    await _finish_locked(_ops[op_id], "failed", "reconciliation_timeout",
+                                         error="Outcome did not converge before the observation deadline")
+            if seconds:
+                now = time.monotonic()
+                for op_id in list(_heartbeats_due):
+                    item = _ops[op_id]
+                    if _heartbeats_due[op_id] <= now:
+                        _touch(item)
+                        _event(item, "heartbeat", item["phase"])
+                        await asyncio.to_thread(journal.write, item)
+        await asyncio.sleep(min(1, seconds) if seconds else 1)
+
+
+def _status(item: dict[str, Any]) -> dict[str, Any]:
+    return copy.deepcopy({key: value for key, value in item.items() if key != "events"})
 
 
 async def get_operation(operation_id: str) -> dict[str, Any] | None:
     async with _lock:
         item = _ops.get(operation_id)
+        return _status(item) if item else None
+
+
+async def get_operation_events(operation_id: str, after: int, limit: int) -> dict[str, Any] | None:
+    async with _lock:
+        item = _ops.get(operation_id)
         if not item:
             return None
-        return dict(item)
+        return {
+            "schema_version": EVENT_SCHEMA_VERSION,
+            "operation_id": operation_id,
+            "work_id": item["work_id"],
+            "request_id": item["request_id"],
+            "runtime_id": item["runtime_id"],
+            "last_event_sequence": item["last_event_sequence"],
+            "dropped_events": item["dropped_events"],
+            "events": [dict(event) for event in item["events"] if event["sequence"] > after][:limit],
+        }
 
 
-async def list_operations(limit: int = 50) -> list[dict[str, Any]]:
+async def list_operations(limit: int = 50, work_id: str | None = None) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), 500))
     async with _lock:
-        items = sorted(
-            _ops.values(),
-            key=lambda item: int(item.get("updated_epoch_ms", 0)),
-            reverse=True,
-        )
-        return [dict(item) for item in items[:limit]]
-
+        items = sorted((item for item in _ops.values() if work_id is None or item["work_id"] == work_id),
+                       key=lambda item: item["updated_epoch_ms"], reverse=True)
+        return [_status(item) for item in items[:limit]]

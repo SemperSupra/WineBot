@@ -253,6 +253,9 @@ api_request() {
   if [ -n "$API_TOKEN" ]; then
     headers+=(-H "X-API-Key: $API_TOKEN")
   fi
+  if [[ ${WINEBOT_WORK_ID:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$ ]]; then
+    headers+=(-H "X-WineBot-Work-ID: $WINEBOT_WORK_ID")
+  fi
   if [ -n "$body" ]; then
     headers+=(-H "Content-Type: application/json")
     response="$(curl -sS "${headers[@]}" -X "$method" "$url" -d "$body" -w '\n__HTTP_STATUS__:%{http_code}__')"

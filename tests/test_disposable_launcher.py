@@ -658,6 +658,37 @@ def test_clean_stop_preserves_owner_and_volumes_for_saved_name_restart(launcher)
     assert len(up_calls(launcher)) == 2
 
 
+def test_launcher_correlates_admission_heartbeat_and_reconciliation(launcher):
+    entered, release = launcher.root / "event-up-entered", launcher.root / "event-up-release"
+    starting = launcher.run("--image", IMAGE, background=True, overrides={
+        "WB_TEST_UP_ENTERED": str(entered), "WB_TEST_UP_RELEASE": str(release),
+        "WINEBOT_OPERATION_HEARTBEAT_SECONDS": "1", "WINEBOT_WORK_ID": "dispatch-fixture",
+    })
+    try:
+        deadline = time.monotonic() + 15
+        while not entered.exists():
+            assert starting.poll() is None, starting.communicate()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        time.sleep(1.25)
+        release.touch()
+        _, stderr = starting.communicate(timeout=15)
+        assert starting.returncode == 0, stderr
+        events = [json.loads(line) for line in stderr.splitlines() if line.startswith('{"timestamp":')]
+        assert {event["work_id"] for event in events} == {"dispatch-fixture"}
+        assert len({event["operation_id"] for event in events}) == 1
+        stages = [event["event"] for event in events]
+        assert stages.index("received") < stages.index("admitted") < stages.index("dispatched")
+        heartbeat = next(event for event in events if event["event"] == "heartbeat")
+        assert heartbeat["phase"] == "compose_start"
+        assert stages.index("heartbeat") < stages.index("reconciled") < stages.index("completed")
+        assert len(events[-1]["runtime_id"]) == 12
+    finally:
+        release.touch()
+        if starting.poll() is None:
+            starting.communicate(timeout=15)
+
+
 def test_stop_during_start_latches_then_kills_late_scoped_workload(launcher):
     entered, release = launcher.root / "up-entered", launcher.root / "up-release"
     starting = launcher.run("--image", IMAGE, background=True, overrides={

@@ -26,10 +26,65 @@ This host launcher serializes local administration; it is not a guest-accessible
 security authority or a claim of hostile-workload isolation.
 EOF
 }
-fail() { printf 'WINEBOT_RUNTIME stage=%s\n' "$1" >&2; exit 2; }
+launcher_event() {
+  [[ $action == start || $action == stop ]] || return 0
+  [[ $launcher_event_level != summary || $1 != phase ]] || return 0
+  if [[ $1 == phase || $1 == dispatched || $1 == reconciliation_started ]]; then launcher_phase=$2; fi
+  printf '{"timestamp":"%s","component":"launcher","operation_id":"%s","work_id":"%s","action":"%s","event":"%s","phase":"%s","runtime_id":"%s"}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$launcher_id" "$launcher_work_id" "$action" "$1" "$2" "${launcher_runtime_id:-}" >&2 || true
+}
+record_launcher_exit() {
+  if [[ $1 != 0 && $launcher_terminal == 0 ]]; then launcher_event failed "$launcher_phase"; fi
+}
+fail() {
+  launcher_terminal=1
+  launcher_event failed "$1"
+  printf 'WINEBOT_RUNTIME stage=%s\n' "$1" >&2
+  exit 2
+}
+observed_wait() {
+  local phase=$1; shift
+  local watcher='' rc=0 owner=$BASHPID
+  if [[ $launcher_event_level != summary && $launcher_heartbeat != 0 ]]; then
+    (
+      trap - EXIT
+      tick=''
+      trap 'if [[ -n $tick ]]; then kill "$tick" 2>/dev/null || true; wait "$tick" 2>/dev/null || true; fi; exit 0' TERM
+      while kill -0 "$owner" 2>/dev/null; do
+        sleep "$launcher_heartbeat" &
+        tick=$!
+        wait "$tick" || exit 0
+        tick=''
+        kill -0 "$owner" 2>/dev/null || exit 0
+        launcher_event heartbeat "$phase"
+      done
+    ) &
+    watcher=$!
+  fi
+  "$@" || rc=$?
+  if [[ -n $watcher ]]; then
+    kill "$watcher" 2>/dev/null || true
+    wait "$watcher" 2>/dev/null || true
+  fi
+  return "$rc"
+}
 [[ ${1:-} != --help && ${1:-} != -h ]] || { usage; exit 0; }
 action=${1:-}; shift || true
 case "$action" in start|stop|status|credentials) ;; *) usage >&2; exit 2 ;; esac
+launcher_id="launcher-$BASHPID-${EPOCHREALTIME//./}"
+launcher_work_id=${WINEBOT_WORK_ID:-$launcher_id}
+[[ $launcher_work_id =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$ ]] || launcher_work_id=$launcher_id
+launcher_event_level=${WINEBOT_OPERATION_EVENT_LEVEL:-standard}
+launcher_heartbeat=${WINEBOT_OPERATION_HEARTBEAT_SECONDS:-5}
+launcher_phase=admission
+launcher_terminal=0
+if [[ $action == start || $action == stop ]]; then
+  trap 'record_launcher_exit "$?"' EXIT
+  [[ $launcher_event_level =~ ^(summary|standard|debug)$ ]] || fail invalid_operation_event_level
+  [[ $launcher_heartbeat =~ ^[0-9]{1,4}$ ]] && (( 10#$launcher_heartbeat <= 3600 )) || fail invalid_operation_heartbeat
+  launcher_heartbeat=$((10#$launcher_heartbeat))
+  launcher_event received admission
+fi
 name=desktop
 image=${WINEBOT_RUNTIME_IMAGE:-}
 mode=${WINEBOT_RUNTIME_MODE:-runtime}
@@ -260,6 +315,7 @@ terminate_project() {
       "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
       *) termination_failed=1; continue ;;
     esac
+    if [[ $identity == *' winebot' ]]; then launcher_runtime_id=${cid:0:12}; fi
     running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
     if [[ $running != false ]]; then
       if [[ $running == true && $identity == *' winebot' ]]; then
@@ -303,6 +359,7 @@ verify_started_project() {
     esac
     [[ -z ${seen[$service]:-} ]] || return 1
     seen[$service]=1
+    if [[ $service == winebot ]]; then launcher_runtime_id=${cid:0:12}; fi
   done <<<"$inventory"
   [[ ${seen[winebot]:-} == 1 && ${seen[ingress]:-} == 1 && ${seen[state-init]:-} == 1 ]]
 }
@@ -313,7 +370,8 @@ if [[ $action == start ]]; then
     actual_identity=$(provider image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null) || fail local_image_unavailable
     [[ $actual_identity == "$WINEBOT_RUNTIME_IMAGE $WINEBOT_LOCAL_SOURCE_REVISION" ]] || fail local_image_identity_mismatch
   else
-    timeout -k 5s 300s docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
+    launcher_event phase image_pull
+    observed_wait image_pull timeout -k 5s 300s docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
   fi
   actual_mode=$(provider image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
   [[ $actual_mode == "$WINEBOT_RUNTIME_MODE" ]] || fail image_mode_mismatch
@@ -337,6 +395,7 @@ if [[ $action == start ]]; then
   [[ $scope_image_id == "$resolved_image_id" ]] || fail owner_image_identity_mismatch
   operation_id=$(create_marker operation) || fail operation_reserved_or_unknown
   [[ $operation_id =~ ^[0-9a-f]{64}$ ]] || fail operation_reservation_unknown
+  if [[ $launcher_event_level == debug ]]; then launcher_event phase reservation_verified; fi
   release_operation=1
   finish_operation() {
     local rc=$?
@@ -346,6 +405,7 @@ if [[ $action == start ]]; then
     else
       block_admission
     fi
+    record_launcher_exit "$rc"
     exit "$rc"
   }
   trap finish_operation EXIT
@@ -386,6 +446,7 @@ if [[ $action == start ]]; then
     admitted_cids[$cid]=1
   done <<<"$existing"
   declare -A mounts=()
+  launcher_event phase volume_preflight
   for variable in WINEBOT_PREFIX_VOLUME WINEBOT_HOME_VOLUME WINEBOT_CONFIG_VOLUME WINEBOT_USERDATA_VOLUME WINEBOT_ARTIFACT_VOLUME WINEBOT_SHARED_VOLUME; do
     admission_open || fail admission_blocked
     volume=${!variable}
@@ -414,31 +475,38 @@ if [[ $action == start ]]; then
   release_operation=0
   up_options=()
   if [[ $local_image == 1 ]]; then up_options=(--pull never --no-build); fi
-  if ! "${compose[@]}" up "${up_options[@]}" -d --wait --wait-timeout 360; then
+  launcher_event admitted admission
+  launcher_event dispatched compose_start
+  if ! observed_wait compose_start "${compose[@]}" up "${up_options[@]}" -d --wait --wait-timeout 360; then
     block_admission
     require_reservations
-    terminate_project || true
+    launcher_event reconciliation_started failed_start_cleanup
+    observed_wait failed_start_cleanup terminate_project || true
     fail runtime_start_failed
   fi
   require_reservations
   if ! admission_open; then
     block_admission
-    terminate_project || true
+    launcher_event reconciliation_started interrupted_start_cleanup
+    observed_wait interrupted_start_cleanup terminate_project || true
     fail start_interrupted_restart_blocked
   fi
   if ! verify_started_project; then
     block_admission
     fail started_scope_unknown_restart_blocked
   fi
+  launcher_event reconciled ready_scope
   require_reservations
   if ! admission_open; then
     block_admission
-    terminate_project || true
+    launcher_event reconciliation_started interrupted_start_cleanup
+    observed_wait interrupted_start_cleanup terminate_project || true
     fail start_interrupted_restart_blocked
   fi
   release_operation=1
   provider rm "$operation_id" >/dev/null 2>&1 || { release_operation=0; fail operation_release_unknown; }
   trap - EXIT
+  launcher_event completed running
   printf 'WineBot ready: http://127.0.0.1:%s/ui\n' "$WINEBOT_API_PORT"
   printf 'Credential file: %s\n' "$env_file"
 elif [[ $action == stop ]]; then
@@ -464,7 +532,9 @@ elif [[ $action == stop ]]; then
   stop_reservation_id=$marker_id
   start_active=$local_start_active
   if load_marker operation; then start_active=1; else [[ $? == 1 ]] || start_active=1; fi
-  terminate_project || true
+  launcher_event admitted stop_scope
+  launcher_event dispatched stop_request
+  observed_wait stop_request terminate_project || true
   if load_marker operation; then start_active=1; else [[ $? == 1 ]] || start_active=1; fi
   if [[ $termination_failed != 0 ]]; then
     block_admission
@@ -491,6 +561,8 @@ elif [[ $action == stop ]]; then
   fi
   provider rm "$stop_reservation_id" >/dev/null 2>&1 || { block_admission; fail stop_release_unknown; }
   rmdir "$private_stop" || { block_admission; fail stop_release_unknown; }
+  launcher_event reconciled stopped_scope
+  launcher_event completed stopped
   echo 'WineBot stopped; all external state volumes retained.'
 else
   require_owner || fail control_owner_unavailable

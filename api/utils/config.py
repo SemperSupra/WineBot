@@ -1,5 +1,6 @@
 import os
 import sys
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -62,6 +63,8 @@ class WineBotConfig(BaseModel):
     WINEBOT_LOG_FOLLOW_ACQUIRE_TIMEOUT_SECONDS: float = 0.05
     WINEBOT_MAX_OPERATION_RECORDS: int = 500
     WINEBOT_OPERATION_RECORD_TTL_SECONDS: int = 86400
+    WINEBOT_OPERATION_HEARTBEAT_SECONDS: int = Field(default=5, ge=0, le=3600)
+    WINEBOT_OPERATION_EVENT_LEVEL: Literal["summary", "standard", "debug"] = "standard"
     WINEBOT_RESOURCE_MONITOR_INTERVAL_SECONDS: int = 5
     WINEBOT_SESSION_CLEANUP_INTERVAL_SECONDS: int = 60
     WINEBOT_SHUTDOWN_GUARD_TTL_SECONDS: int = 120
@@ -230,6 +233,10 @@ def validate_config() -> WineBotConfig:
             "WINEBOT_OPERATION_RECORD_TTL_SECONDS": _parse_int(
                 "WINEBOT_OPERATION_RECORD_TTL_SECONDS", 86400
             ),
+            "WINEBOT_OPERATION_HEARTBEAT_SECONDS": _parse_int(
+                "WINEBOT_OPERATION_HEARTBEAT_SECONDS", 5
+            ),
+            "WINEBOT_OPERATION_EVENT_LEVEL": os.getenv("WINEBOT_OPERATION_EVENT_LEVEL", "standard"),
             "WINEBOT_RESOURCE_MONITOR_INTERVAL_SECONDS": _parse_int(
                 "WINEBOT_RESOURCE_MONITOR_INTERVAL_SECONDS", 5
             ),

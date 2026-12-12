@@ -19,7 +19,8 @@ from .subtitles import SubtitleGenerator
 
 # Configure logging
 logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    level=getattr(logging, os.getenv("WINEBOT_LOG_LEVEL", "INFO").upper(), logging.INFO),
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("winebot-recorder")
 FFMPEG_PID_FILE = "ffmpeg.pid"
@@ -98,7 +99,7 @@ def _redact_value(value: Any) -> Any:
         return None
     if isinstance(value, bool):
         return value
-    if isinstance(value, (int, float)):
+    if isinstance(value, int | float):
         return value
     return "<redacted>"
 

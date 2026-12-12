@@ -6,9 +6,10 @@ import signal
 import subprocess
 import threading
 import time
+from contextvars import copy_context
 from typing import Any
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Query
 
 from api.core.broker import broker
 from api.core.constants import (
@@ -19,12 +20,18 @@ from api.core.constants import (
 )
 from api.core.models import ControlPolicyMode, SessionResumeModel, SessionSuspendModel
 from api.core.operations import (
+    bind_operation_session,
     complete_operation,
+    correlation_id,
     create_operation,
+    current_operation_id,
+    defer_request_operation,
     fail_operation,
     get_operation,
+    get_operation_events,
     heartbeat_operation,
     list_operations,
+    operation_step,
 )
 from api.core.recorder import stop_recording
 from api.core.telemetry import emit_operation_timing
@@ -255,10 +262,25 @@ def _tracked_process_status(name: str, pattern: str, exact: bool = True) -> dict
     }
 
 
-def _shutdown_process(
-    session_dir: str | None, delay: float, sig: int = signal.SIGTERM
-) -> None:
+async def _mark_power_off_dispatched(operation_id: str, delay: float) -> None:
+    await heartbeat_operation(operation_id, "signal_dispatch", "dispatching power off", 95,
+                              event="reconciled")
+    await complete_operation(operation_id, result={"status": "powering_off", "delay_seconds": delay})
+
+
+def _shutdown_process(session_dir: str | None, delay: float, sig: int = signal.SIGTERM,
+                      loop: asyncio.AbstractEventLoop | None = None) -> None:
     time.sleep(delay)
+    if loop and (operation_id := current_operation_id()):
+        commit = _mark_power_off_dispatched(operation_id, delay)
+        try:
+            receipt = asyncio.run_coroutine_threadsafe(commit, loop)
+        except RuntimeError:
+            commit.close()
+        else:
+            # A stalled API loop or journal must not prevent an explicit power-off.
+            with contextlib.suppress(Exception):
+                receipt.result(timeout=0.5)
     append_lifecycle_event(
         session_dir,
         "shutdown_signal",
@@ -287,9 +309,12 @@ def schedule_shutdown(session_dir: str | None, delay: float, sig: int) -> None:
         source="api",
         extra={"signal": sig, "delay": delay},
     )
-    thread = threading.Thread(
-        target=_shutdown_process, args=(session_dir, delay, sig), daemon=True
-    )
+    loop = None
+    if sig == getattr(signal, "SIGKILL", None) and current_operation_id():
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+    thread = threading.Thread(target=copy_context().run,
+                              args=(_shutdown_process, session_dir, delay, sig, loop), daemon=True)
     thread.start()
 
 
@@ -419,12 +444,25 @@ def lifecycle_events(limit: int = 100):
     return {"events": events}
 
 
+async def _run_teardown_step(step, session_dir):
+    # Keep health queries and heartbeat ticks live while preserving teardown ownership
+    # until any bounded child command has returned, including after cancellation.
+    task = asyncio.create_task(asyncio.to_thread(step, session_dir))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await task
+        raise
+
+
 async def atomic_shutdown(session_dir: str | None, wine_shutdown: bool = True) -> dict[str, Any]:
     """Coordinated shutdown ensuring data persistence."""
     results: dict[str, Any] = {}
 
     # 1. Stop Recorder first (most critical for data)
     if session_dir and recorder_running(session_dir):
+        await operation_step("recorder_shutdown", 45)
         append_lifecycle_event(session_dir, "shutdown_recorder_start", "Stopping recorder for cleanup")
         try:
             await stop_recording()
@@ -434,10 +472,12 @@ async def atomic_shutdown(session_dir: str | None, wine_shutdown: bool = True) -
 
     # 2. Shutdown Wine
     if wine_shutdown:
-        results["wine"] = graceful_wine_shutdown(session_dir)
+        await operation_step("wine_shutdown", 50)
+        results["wine"] = await _run_teardown_step(graceful_wine_shutdown, session_dir)
 
     # 3. Shutdown UI Components
-    results["components"] = graceful_component_shutdown(session_dir)
+    await operation_step("component_shutdown", 65)
+    results["components"] = await _run_teardown_step(graceful_component_shutdown, session_dir)
     failed_steps = []
     for group_name in ("wine", "components"):
         group = results.get(group_name)
@@ -530,7 +570,7 @@ async def operation_status(operation_id: str):
 
 
 @router.get("/operations")
-async def operations_list(limit: int = 50):
+async def operations_list(limit: int = 50, work_id: str | None = None):
     if limit < 1:
         raise HTTPException(status_code=400, detail="limit must be >= 1")
     if limit > config.WINEBOT_MAX_SESSIONS_QUERY:
@@ -538,8 +578,19 @@ async def operations_list(limit: int = 50):
             status_code=400,
             detail=f"limit must be <= {config.WINEBOT_MAX_SESSIONS_QUERY}",
         )
-    items = await list_operations(limit=limit)
+    if work_id is not None and correlation_id(work_id) is None:
+        raise HTTPException(status_code=422, detail="Invalid work correlation ID")
+    items = await list_operations(limit=limit, work_id=work_id)
     return {"operations": items}
+
+
+@router.get("/operations/{operation_id}/events")
+async def operation_events(operation_id: str, after: int = Query(0, ge=0),
+                           limit: int = Query(100, ge=1, le=200)):
+    events = await get_operation_events(operation_id, after, limit)
+    if events is None:
+        raise HTTPException(status_code=404, detail="Operation not found")
+    return events
 
 
 async def _reset_failed_shutdown(generation: int) -> None:
@@ -582,9 +633,13 @@ async def _commit_graceful_shutdown(
         )
         results = await atomic_shutdown(session_dir, wine_shutdown=wine_shutdown)
         if not bool(results.get("ok", True)):
+            await heartbeat_operation(operation_id, "reconciliation", "teardown failed", 90,
+                                      event="reconciliation_started")
             await _reset_failed_shutdown(generation)
             await fail_operation(operation_id, error="atomic shutdown failed", result=results)
             return
+        await heartbeat_operation(operation_id, "signal_dispatch", "teardown verified", 95,
+                                  event="reconciled")
         await complete_operation(operation_id, result={"status": "shutting_down", "results": results})
         schedule_shutdown(session_dir, 0.0, signal.SIGTERM)
     except asyncio.CancelledError:
@@ -669,6 +724,7 @@ async def lifecycle_shutdown(
             phase="power_off_prepare",
             message="preparing immediate power off",
             progress=50,
+            event="dispatched",
         )
         write_instance_state("powering_off", reason="api_lifecycle_shutdown_power_off")
         append_lifecycle_event(
@@ -682,11 +738,12 @@ async def lifecycle_shutdown(
             source="api",
             extra=tail_kill,
         )
+        await heartbeat_operation(operation_id, "power_off_wait", "power off signal scheduled", 75)
         schedule_shutdown(session_dir, max(0.0, delay), signal.SIGKILL)
-        await complete_operation(
-            operation_id,
-            result={"status": "powering_off", "delay_seconds": delay},
-        )
+        if current_operation_id() == operation_id:
+            defer_request_operation(operation_id)
+        else:
+            await complete_operation(operation_id, result={"status": "powering_off", "delay_seconds": delay})
         emit_operation_timing(
             session_dir,
             feature="lifecycle",
@@ -702,17 +759,19 @@ async def lifecycle_shutdown(
 
     # Return before teardown: /lifecycle/cancel must be able to keep all
     # running components alive throughout the advertised grace window.
-    _pending_shutdown_task = asyncio.create_task(
-        _commit_graceful_shutdown(
-            operation_id, session_dir, delay, wine_shutdown, generation
-        )
-    )
-    await heartbeat_operation(
-        operation_id,
-        phase="grace_period",
-        message="cancellable shutdown pending",
-        progress=10,
-    )
+    defer_request_operation(operation_id)
+    async with shutdown_transition_lock:
+        if generation == _shutdown_generation:
+            await heartbeat_operation(
+                operation_id,
+                phase="grace_period",
+                message="cancellable shutdown pending",
+                progress=10,
+                event="dispatched",
+            )
+            _pending_shutdown_task = asyncio.create_task(
+                _commit_graceful_shutdown(operation_id, session_dir, delay, wine_shutdown, generation)
+            )
 
     shutdown_payload: dict[str, Any] = {
         "status": "shutting_down",
@@ -758,6 +817,7 @@ async def lifecycle_cancel():
         if task is not None:
             task.cancel()
     if operation_id is not None:
+        await operation_step("cancel_pending_shutdown", 80, event="dispatched")
         await complete_operation(operation_id, result={"status": "cancelled"})
     return {"status": "cancelled"}
 
@@ -765,6 +825,7 @@ async def lifecycle_cancel():
 @router.post("/lifecycle/reset_workspace")
 async def reset_workspace():
     """Force Wine desktop to be maximized and undecorated."""
+    await operation_step("reset_workspace", 25, event="dispatched")
     # Start explorer if missing
     if not find_processes("explorer"):
         subprocess.Popen(
@@ -776,7 +837,8 @@ async def reset_workspace():
         await asyncio.sleep(3)
 
     # Force geometry update (mostly for windowed mode now)
-    safe_command(
+    await asyncio.to_thread(
+        safe_command,
         ["xdotool", "search", "--class", "explorer", "windowmove", "0", "0"],
         timeout=config.WINEBOT_TIMEOUT_LIFECYCLE_COMPONENT_SECONDS,
     )
@@ -863,6 +925,7 @@ async def suspend_session(
             "suspend",
             session_mode,
         )
+        await operation_step("suspend_session", 20, event="dispatched")
 
         if (
             data.stop_recording
@@ -878,7 +941,8 @@ async def suspend_session(
                 )
         wine_shutdown_result: dict[str, Any] | None = None
         if data.shutdown_wine:
-            wine_shutdown_result = graceful_wine_shutdown(session_dir)
+            await operation_step("wine_shutdown", 50)
+            wine_shutdown_result = await _run_teardown_step(graceful_wine_shutdown, session_dir)
             failing_steps = [
                 name for name, result in wine_shutdown_result.items() if not result.get("ok")
             ]
@@ -993,6 +1057,8 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
                 pass
 
         # HARDENING: Force shutdown of current session before resume
+        await heartbeat_operation(operation_id, "prepare_handover", "session handover dispatched", 25,
+                                  event="dispatched")
         if current_session and current_session != target_dir:
             append_lifecycle_event(current_session, "handover_start", f"Handing over to {target_dir}")
             await heartbeat_operation(
@@ -1066,6 +1132,7 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
             os.environ["WINEBOT_USER_DIR"] = user_dir
             _link_profile_checked(user_dir)
             write_session_state(target_dir, SESSION_STATE_ACTIVE)
+            await bind_operation_session(operation_id, target_dir)
             append_lifecycle_event(
                 target_dir, "session_resumed", "Session resumed via API", source="api"
             )
@@ -1088,6 +1155,8 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
             )
             # Commit the prior owner out of ACTIVE before removing the durable
             # intent. If this write is interrupted, startup replay can finish.
+            await heartbeat_operation(operation_id, "commit_handover", "committing session ownership", 90,
+                                      event="reconciliation_started")
             if current_session and current_session != target_dir:
                 if previous_current_state in (None, SESSION_STATE_ACTIVE):
                     write_session_state(current_session, SESSION_STATE_SUSPENDED)
@@ -1098,6 +1167,8 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
                 _clear_transition_marker(current_session)
             _clear_transition_marker(target_dir)
         except Exception as exc:
+            await heartbeat_operation(operation_id, "rollback_handover", "restoring session ownership", 90,
+                                      event="reconciliation_started")
             _restore_resume_state(
                 previous_session_dir=current_session,
                 target_dir=target_dir,
@@ -1146,5 +1217,7 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
             metric_name="lifecycle.session_resume.latency",
             tags={"status": status},
         )
+        await heartbeat_operation(operation_id, "handover_complete", "session ownership committed", 95,
+                                  event="reconciled")
         await complete_operation(operation_id, result=payload)
         return payload

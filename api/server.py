@@ -21,9 +21,24 @@ from api.core import runtime_modes
 from api.core.broker import broker
 from api.core.config_guard import validate_current_environment
 from api.core.discovery import discovery_manager
-from api.core.handover_recovery import reconcile_active_handover
+from api.core.handover_recovery import active_handover_operation_id, reconcile_active_handover
 from api.core.models import ControlPolicyMode
 from api.core.monitor import inactivity_monitor_task
+from api.core.operations import (
+    TRACKED_ROUTES,
+    OperationRequest,
+    admit_request,
+    complete_operation,
+    correlation_id,
+    create_operation,
+    fail_operation,
+    finish_request,
+    operation_heartbeat_task,
+    operation_step,
+    reconcile_operation,
+    request_operation,
+    restore_operations,
+)
 from api.core.session_context import reset_current_session_dir, set_current_session_dir
 from api.core.versioning import (
     API_VERSION,
@@ -87,13 +102,13 @@ async def resource_monitor_task():
         await asyncio.sleep(monitor_interval)
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+async def _prepare_runtime():
     validation_errors = validate_current_environment() + runtime_modes.validation_errors()
     if validation_errors:
         joined = "; ".join(validation_errors)
         raise RuntimeError(f"Configuration admission rejected: {joined}")
 
+    await operation_step("initialize_runtime", 20, event="dispatched")
     write_instance_state("running", reason="api_lifespan_start")
     session_dir = read_session_dir()
     append_lifecycle_event(
@@ -121,7 +136,15 @@ async def lifespan(_app: FastAPI):
         profile_link = os.path.join(
             os.getenv("WINEPREFIX", "/wineprefix"), "drive_c", "users", "winebot"
         )
-        reconcile_active_handover(session_dir, profile_link)
+        await operation_step("reconcile_handover", 60, event="reconciliation_started")
+        interrupted_id = active_handover_operation_id(session_dir)
+        await reconcile_operation(interrupted_id, "reconciliation_started")
+        try:
+            await asyncio.to_thread(reconcile_active_handover, session_dir, profile_link)
+        except Exception:
+            await reconcile_operation(interrupted_id, "reconciliation_failed")
+            raise
+        await reconcile_operation(interrupted_id, "reconciled")
 
     # Start Discovery
     try:
@@ -129,6 +152,32 @@ async def lifespan(_app: FastAPI):
         discovery_manager.start(session_id)
     except Exception as e:
         logger.warning(f"Discovery initialization failed: {e}")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await restore_operations()
+    startup_request_id = str(uuid.uuid4())
+    startup = OperationRequest(
+        "instance_start", startup_request_id,
+        correlation_id(os.getenv("WINEBOT_STARTUP_WORK_ID")) or startup_request_id,
+    )
+    startup_token = request_operation.set(startup)
+    operation_monitor = asyncio.create_task(operation_heartbeat_task())
+    try:
+        await admit_request(read_session_dir())
+        startup_id = await create_operation(startup.kind)
+        await _prepare_runtime()
+        await operation_step("runtime_ready", 95, event="reconciled")
+        await complete_operation(startup_id)
+    except BaseException:
+        if startup.operation_id:
+            await fail_operation(startup.operation_id, error="Runtime startup failed")
+        operation_monitor.cancel()
+        await asyncio.gather(operation_monitor, return_exceptions=True)
+        raise
+    finally:
+        request_operation.reset(startup_token)
 
     # Start background monitor
     monitor = asyncio.create_task(resource_monitor_task())
@@ -140,6 +189,8 @@ async def lifespan(_app: FastAPI):
         write_instance_state("stopping", reason="api_lifespan_stop")
         monitor.cancel()
         inactivity_monitor.cancel()
+        operation_monitor.cancel()
+        await asyncio.gather(monitor, inactivity_monitor, operation_monitor, return_exceptions=True)
         discovery_manager.stop()
         session_dir = read_session_dir()
         append_lifecycle_event(
@@ -166,6 +217,7 @@ app = FastAPI(
 
 @app.middleware("http")
 async def add_security_and_version_headers(request: Request, call_next):
+    request_id = str(uuid.uuid4())
     active_session_dir = read_session_dir()
     session_token = set_current_session_dir(active_session_dir)
     if active_session_dir and not os.getenv("PYTEST_CURRENT_TEST"):
@@ -197,8 +249,10 @@ async def add_security_and_version_headers(request: Request, call_next):
         try:
             if float(min_version) > float(API_VERSION):
                 from fastapi.responses import JSONResponse
+                reset_current_session_dir(session_token)
                 return JSONResponse(
                     status_code=426,
+                    headers={"X-Request-ID": request_id},
                     content={
                         "detail": "Upgrade Required",
                         "current_api_version": API_VERSION,
@@ -208,10 +262,21 @@ async def add_security_and_version_headers(request: Request, call_next):
         except ValueError:
             pass
 
+    kind = TRACKED_ROUTES.get(request.url.path) if request.method == "POST" else None
+    # Accept an external work correlation key without using it for authorization.
+    work_id = correlation_id(request.headers.get("X-WineBot-Work-ID")) or request_id
+    operation = OperationRequest(kind, request_id, work_id) if kind else None
+    operation_token = request_operation.set(operation)
+    status_code = 500
     try:
         response = await call_next(request)
+        status_code = response.status_code
     finally:
-        reset_current_session_dir(session_token)
+        try:
+            await finish_request(operation, status_code)
+        finally:
+            request_operation.reset(operation_token)
+            reset_current_session_dir(session_token)
     # Version Headers
     response.headers["X-WineBot-API-Version"] = API_VERSION
     response.headers["X-WineBot-Build-Version"] = VERSION
@@ -219,7 +284,10 @@ async def add_security_and_version_headers(request: Request, call_next):
     response.headers["X-WineBot-Event-Schema-Version"] = EVENT_SCHEMA_VERSION
 
     # Request ID — UUID for every response (required by conformance contracts)
-    response.headers["X-Request-ID"] = str(uuid.uuid4())
+    response.headers["X-Request-ID"] = request_id
+    if operation and operation.operation_id:
+        response.headers["X-WineBot-Operation-ID"] = operation.operation_id
+        response.headers["X-WineBot-Work-ID"] = operation.work_id
 
     # Security Hardening Headers
     response.headers["X-Frame-Options"] = "DENY"
@@ -270,6 +338,8 @@ async def verify_token_logic(request: Request, api_key: str = Security(api_key_h
                 raise HTTPException(status_code=403, detail="Read-only API token cannot mutate")
         elif not expected_token or not provided_token or not hmac.compare_digest(provided_token.encode("utf-8"), expected_token.encode("utf-8")):
             raise HTTPException(status_code=401, detail="Invalid or missing API Token")
+    if request_operation.get() is not None:
+        await admit_request(read_session_dir())
     if runtime_modes.requires_instrumentation(path, request.method) and not runtime_modes.instrumented():
         raise HTTPException(status_code=409, detail="Instrumentation requires WINEBOT_RUNTIME_MODE=instrumented")
     return api_key

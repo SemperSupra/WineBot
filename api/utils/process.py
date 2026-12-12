@@ -193,8 +193,10 @@ def _emit_command_telemetry(
         payload["tags"]["exit_code"] = exit_code
     try:
         # Reuse bounded writer path to enforce global log size caps.
+        from api.core.operations import operation_correlation
         from api.utils.files import append_trace_event
 
+        payload.update(operation_correlation())
         append_trace_event(path, payload)
     except Exception:
         pass
