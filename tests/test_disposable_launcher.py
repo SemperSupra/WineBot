@@ -255,6 +255,8 @@ if args[:1] == ['compose']:
         if os.environ.get('WB_TEST_STARTED_SCOPE') == 'not-running':
             data['containers'][cid]['running'] = False
         replace_reservation('after')
+        if os.environ.get('WB_TEST_UP_FAIL_AFTER_START') == '1':
+            done(42)
         done()
     if 'down' in args:
         data['containers'] = {
@@ -687,6 +689,39 @@ def test_launcher_correlates_admission_heartbeat_and_reconciliation(launcher):
         release.touch()
         if starting.poll() is None:
             starting.communicate(timeout=15)
+
+
+def test_failed_alternate_start_stays_blocked_and_original_can_restart(launcher):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    config = launcher.config().read_bytes()
+    assert launcher.run(action="stop").returncode == 0
+    original = launcher.provider()
+    alternate = "ghcr.io/sempersupra/winebot@sha256:" + "1" * 64
+
+    failed = launcher.run(
+        "--name", "replacement", "--image", alternate,
+        overrides={"WB_TEST_UP_FAIL_AFTER_START": "1"},
+    )
+    assert failed.returncode != 0
+    assert "stage=runtime_start_failed" in failed.stderr
+    after = launcher.provider()
+    assert all(after["containers"][cid] == item for cid, item in original["containers"].items())
+    assert all(after["volumes"][name] == item for name, item in original["volumes"].items())
+    assert all(not item["running"] for item in after["containers"].values())
+    assert all(
+        item["labels"].get("com.docker.compose.project") != "winebot-replacement"
+        for item in after["containers"].values()
+    )
+    assert (launcher.config().parent.parent / "replacement/admission.blocked").is_dir()
+    prior_up = up_calls(launcher)
+    refused = launcher.run("--name", "replacement")
+    assert refused.returncode != 0 and "stage=admission_blocked" in refused.stderr
+    assert up_calls(launcher) == prior_up
+
+    restarted = launcher.run()
+    assert restarted.returncode == 0, restarted.stderr
+    assert launcher.config().read_bytes() == config
+    assert all(launcher.provider()["volumes"][name] == item for name, item in original["volumes"].items())
 
 
 def test_stop_during_start_latches_then_kills_late_scoped_workload(launcher):
