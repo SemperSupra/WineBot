@@ -161,6 +161,16 @@ if args[:1] == ['inspect']:
         done(1)
     template = args[args.index('--format') + 1]
     labels = item['labels']
+    if template == '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}}':
+        scope = item.get('scope')
+        if scope is None:
+            done(97)
+        done(output=' '.join(scope['identity']))
+    if template == '{{range .Mounts}}{{printf "%s|%s|%s|%t\\n" .Type .Name .Destination .RW}}{{end}}':
+        scope = item.get('scope')
+        if scope is None or os.environ.get('WB_TEST_STARTED_SCOPE') == 'scope-inspect-failed':
+            done(42)
+        done(output='\n'.join('|'.join(row) for row in scope['mounts']))
     if 'io.winebot.control.owner' in template:
         done(output=' '.join([
             labels.get('io.winebot.control.owner', ''),
@@ -237,6 +247,55 @@ if args[:1] == ['compose']:
                          dict(labels, **{'com.docker.compose.service': service}),
                          running=service == 'ingress')
         scope_fault = os.environ.get('WB_TEST_STARTED_SCOPE')
+        targets = {
+            'PREFIX': '/wineprefix', 'HOME': '/home/winebot', 'CONFIG': '/config',
+            'USERDATA': '/userdata', 'ARTIFACT': '/artifacts', 'SHARED': '/winebot-shared',
+        }
+        init_targets = {
+            'PREFIX': '/state/prefix', 'HOME': '/state/home', 'CONFIG': '/state/config',
+            'USERDATA': '/state/userdata', 'ARTIFACT': '/state/artifacts', 'SHARED': '/state/shared',
+        }
+        scopes = {}
+        for item in data['containers'].values():
+            if item['labels'].get('com.docker.compose.project') != project:
+                continue
+            service = item['labels'].get('com.docker.compose.service')
+            mapping = targets if service == 'winebot' else init_targets if service == 'state-init' else {}
+            scope = {
+                'identity': ['0:0' if service == 'state-init' else '1000:1000', 'true', 'false'],
+                'mounts': [['volume', config['WINEBOT_' + suffix + '_VOLUME'], destination, 'true']
+                           for suffix, destination in mapping.items()],
+            }
+            if service == 'winebot':
+                scope['mounts'].append(['tmpfs', '', '/tmp', 'true'])
+            item['scope'] = scope
+            scopes[service] = scope
+        runtime_scope = scopes['winebot']
+        mounts = runtime_scope['mounts']
+        if scope_fault == 'wrong-volume':
+            mounts[0][1] = 'foreign-prefix'
+        elif scope_fault == 'missing-mount':
+            mounts.pop(0)
+        elif scope_fault == 'wrong-target':
+            mounts[0][2] = '/wrong-prefix'
+        elif scope_fault == 'readonly-volume':
+            mounts[0][3] = 'false'
+        elif scope_fault == 'duplicate-target':
+            mounts.append(list(mounts[0]))
+        elif scope_fault == 'foreign-bind':
+            mounts.append(['bind', '', '/var/run/docker.sock', 'true'])
+        elif scope_fault == 'unexpected-tmpfs':
+            mounts.append(['tmpfs', '', '/userdata-other', 'true'])
+        elif scope_fault == 'ingress-mount':
+            scopes['ingress']['mounts'].append(list(mounts[0]))
+        elif scope_fault == 'init-wrong-volume':
+            scopes['state-init']['mounts'][0][1] = 'foreign-prefix'
+        elif scope_fault == 'root-user':
+            runtime_scope['identity'][0] = '0:0'
+        elif scope_fault == 'mutable-root':
+            runtime_scope['identity'][1] = 'false'
+        elif scope_fault == 'privileged-runtime':
+            runtime_scope['identity'][2] = 'true'
         if scope_fault in ('missing-ingress', 'missing-init', 'failed-init', 'unhealthy-ingress'):
             service = 'ingress' if scope_fault.endswith('ingress') else 'state-init'
             target = next(key for key, item in data['containers'].items()
@@ -787,6 +846,10 @@ def test_start_refuses_replaced_reservation(launcher, kind, phase):
 @pytest.mark.parametrize("mismatch", [
     "wrong-actual-image", "duplicate-service", "not-running", "missing-ingress",
     "missing-init", "failed-init", "unhealthy-ingress",
+    "wrong-volume", "missing-mount", "wrong-target", "readonly-volume",
+    "duplicate-target", "foreign-bind", "unexpected-tmpfs", "ingress-mount",
+    "init-wrong-volume", "root-user", "mutable-root", "privileged-runtime",
+    "scope-inspect-failed",
 ])
 def test_unverified_started_scope_does_not_grant_ready_or_retry(launcher, mismatch):
     result = launcher.run("--image", IMAGE, overrides={"WB_TEST_STARTED_SCOPE": mismatch})
