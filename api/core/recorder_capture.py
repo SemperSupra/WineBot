@@ -1,7 +1,9 @@
 """Recorder ownership and per-capture state shared by the recorder and API."""
 
 import json
+import os
 import re
+import stat
 from dataclasses import asdict, dataclass
 from functools import cache
 from pathlib import Path
@@ -50,9 +52,10 @@ def _process_birth(pid: int) -> tuple[str, int] | None:
 
 def _read(path: Path) -> dict:
     try:
-        if path.is_symlink():
-            return {}
-        with path.open("rb") as stream:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return {}
             payload = stream.read(1025)
         if len(payload) <= 1024:
             record = json.loads(payload)
@@ -85,7 +88,8 @@ def current_capture(session_dir: str) -> RecorderCapture | None:
         return published if published.pid == pid and published.alive() else None
     # A running recorder from an earlier version only publishes its PID.
     # Use process birth identity to distinguish a replacement even if it reuses that PID.
-    if not (Path(session_dir) / _CURRENT).exists() and (birth := _process_birth(pid)):
+    current = Path(session_dir) / _CURRENT
+    if not current.exists() and not current.is_symlink() and (birth := _process_birth(pid)):
         return RecorderCapture(pid, *birth)
     return None
 

@@ -1,5 +1,8 @@
 import json
+import os
 import signal
+import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
 
@@ -50,6 +53,21 @@ def test_targeted_stop_dispatches_without_forcing_or_recovering(tmp_path, monkey
     monkeypatch.setattr(recorder.time, "sleep", forbidden)
     recorder.cmd_stop(SimpleNamespace(session_dir=str(tmp_path), expected_recorder="admitted-capture"))
     assert signals == [signal.SIGTERM]
+
+
+def test_nonregular_capture_receipt_does_not_block_operation_observation(tmp_path):
+    pytest.importorskip("fcntl")
+    os.mkfifo(tmp_path / "recorder.capture.json")
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; from api.core.recorder_capture import published_capture; "
+            "assert published_capture(sys.argv[1]) is None",
+            str(tmp_path),
+        ],
+        check=True,
+        timeout=4,
+    )
 
 
 class TestRecorderModels(unittest.TestCase):
