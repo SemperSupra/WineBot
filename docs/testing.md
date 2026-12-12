@@ -120,7 +120,7 @@ Useful environment knobs:
 
 ## Recording Lifecycle Validation
 
-Use `scripts/recording-smoke-test.sh` to validate full recording lifecycle behavior and artifact correctness:
+Run `scripts/internal/recording-smoke-test.sh` inside an instrumented session with `WINEBOT_RECORD=1` to validate the recording lifecycle and generated artifacts.
 
 - API lifecycle transitions: `start`, `pause`, `resume`, `stop`, and idempotent repeats.
 - Segment rollover behavior and part concatenation after pause/resume.
