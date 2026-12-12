@@ -189,11 +189,18 @@ if [ "${WINEBOT_INPUT_SELF_TEST:-0}" = "1" ]; then
 fi
 
 # Keep container alive or run app
+api_shutdown_committed() {
+    python3 - >/dev/null 2>&1 <<'PY'
+from api.utils.files import read_instance_state
+
+state = read_instance_state()["state"]
+raise SystemExit(0 if state in {"shutting_down", "powering_off"} else 1)
+PY
+}
+
 if [ $# -eq 0 ]; then
     if [ -n "${APP_EXE:-}" ]; then
         echo "--> Launching application: ${APP_EXE} ${APP_ARGS:-}"
-        # A foreground workload can exit nonzero when the API stops Wine.
-        # Keep persistent instances alive until their own shutdown completes.
         EXIT_CODE=0
         if [[ "$APP_EXE" == *.exe ]] || [[ "$APP_EXE" == *.bat ]] || [[ "$APP_EXE" == *.msi ]] || [[ "$APP_EXE" == *\\* ]]; then
             wine "$APP_EXE" ${APP_ARGS:-} || EXIT_CODE=$?
@@ -201,22 +208,27 @@ if [ $# -eq 0 ]; then
             "$APP_EXE" ${APP_ARGS:-} || EXIT_CODE=$?
         fi
         if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
-            # The API owns this state when enabled, including any shutdown in progress.
-            if [ "${ENABLE_API:-0}" != "1" ]; then
+            if [ "$EXIT_CODE" -ne 0 ]; then
+                # The API can stop Wine while the foreground workload is still running.
+                if [ "${ENABLE_API:-0}" != "1" ] || ! api_shutdown_committed; then
+                    exit "$EXIT_CODE"
+                fi
+            elif [ "${ENABLE_API:-0}" != "1" ]; then
                 write_instance_state "running" "persistent_mode_app_completed"
             fi
             tail -f /dev/null
+        else
+            write_instance_state "completed" "oneshot_mode_app_completed"
+            exit "$EXIT_CODE"
         fi
-        write_instance_state "completed" "oneshot_mode_app_completed"
-        exit "$EXIT_CODE"
-    fi
-    if [ "$WINEBOT_INSTANCE_MODE" = "oneshot" ]; then
+    elif [ "$WINEBOT_INSTANCE_MODE" = "oneshot" ]; then
         echo "ERROR: oneshot mode requires APP_EXE (or explicit command arguments)." >&2
         write_instance_state "failed" "oneshot_missing_workload"
         exit 2
+    else
+        write_instance_state "running" "persistent_mode_keepalive"
+        tail -f /dev/null
     fi
-    write_instance_state "running" "persistent_mode_keepalive"
-    tail -f /dev/null
 else
     "$@"
     EXIT_CODE=$?

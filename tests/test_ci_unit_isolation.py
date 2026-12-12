@@ -1,5 +1,8 @@
 """Source-level regression for isolated unit CI and safe startup diagnostics."""
 
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,6 +41,59 @@ class CIUnitIsolationTests(unittest.TestCase):
             self.assertIn(marker, source)
         self.assertLess(source.index('WINEBOT_STARTUP_STAGE="services"'),
                         source.index("trap - EXIT"))
+
+    def test_persistent_app_exit_preserves_api_shutdown_ownership(self):
+        source = (ROOT / "docker/entrypoint.sh").read_text(encoding="utf-8")
+        workload = source.split("# Keep container alive or run app\n", 1)[1]
+        harness = """
+set -e
+write_instance_state() { printf 'state=%s:%s\\n' "$1" "$2"; }
+tail() { printf 'keepalive\\n'; }
+wine() { return "$TEST_EXIT"; }
+native_fixture() { return "$TEST_EXIT"; }
+""" + workload
+        cases = (
+            ("native_fixture", "persistent", "0", "shutting_down", 7, 7, ""),
+            ("fixture.exe", "persistent", "1", "running", 8, 8, ""),
+            ("native_fixture", "persistent", "1", "failed", 9, 9, ""),
+            ("fixture.exe", "persistent", "1", "unknown", 10, 10, ""),
+            ("fixture.exe", "persistent", "1", "shutting_down", 11, 0, "keepalive\n"),
+            ("native_fixture", "persistent", "1", "powering_off", 12, 0, "keepalive\n"),
+            ("fixture.exe", "persistent", "1", "running", 0, 0, "keepalive\n"),
+            (
+                "native_fixture", "persistent", "0", "running", 0, 0,
+                "state=running:persistent_mode_app_completed\nkeepalive\n",
+            ),
+            (
+                "fixture.exe", "oneshot", "0", "running", 5, 5,
+                "state=completed:oneshot_mode_app_completed\n",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / "api" / "utils" / "files.py"
+            module.parent.mkdir(parents=True)
+            module.write_text(
+                "import os\ndef read_instance_state():\n"
+                "    return {'state': os.environ['TEST_STATE']}\n",
+                encoding="utf-8",
+            )
+            for app, mode, enabled, state, exit_code, expected, observation in cases:
+                with self.subTest(app=app, mode=mode, enabled=enabled, state=state, exit=exit_code):
+                    result = subprocess.run(
+                        ["bash", "-s"], input=harness, text=True, capture_output=True,
+                        cwd=directory, timeout=5, check=False,
+                        env={
+                            "PATH": os.defpath,
+                            "APP_EXE": app,
+                            "WINEBOT_INSTANCE_MODE": mode,
+                            "ENABLE_API": enabled,
+                            "TEST_STATE": state,
+                            "TEST_EXIT": str(exit_code),
+                        },
+                    )
+                    self.assertEqual(result.returncode, expected)
+                    lines = result.stdout.splitlines(keepends=True)
+                    self.assertEqual("".join(lines[1:]), observation)
 
     def test_classifier_redacts_untrusted_log_contents(self):
         import subprocess

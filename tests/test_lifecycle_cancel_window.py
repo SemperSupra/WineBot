@@ -5,7 +5,7 @@ No test sends a real process signal or stops live Wine services.
 
 import asyncio
 from contextlib import ExitStack
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 
@@ -131,6 +131,46 @@ def test_default_graceful_shutdown_advertises_real_cancel_window():
             assert await lifecycle.lifecycle_cancel() == {"status": "cancelled"}
             atomic.assert_not_awaited()
             signal.assert_not_called()
+        _reset_synthetic_transition()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("failure", "instance_state"),
+    [
+        ({"ok": False}, "shutting_down"),
+        (RuntimeError("synthetic teardown failure"), "shutting_down"),
+        ({"ok": False}, "stopping"),
+    ],
+)
+def test_failed_shutdown_releases_owned_commit_marker_and_allows_retry(failure, instance_state):
+    async def scenario():
+        _reset_synthetic_transition()
+        with ExitStack() as stack:
+            atomic, signal, _ = _mock_shutdown_side_effects(stack)
+            stack.enter_context(
+                patch.object(lifecycle, "read_instance_state", return_value={"state": instance_state})
+            )
+            atomic.side_effect = [failure, {"ok": True}]
+
+            await lifecycle.lifecycle_shutdown(delay=0)
+            assert lifecycle._pending_shutdown_task is not None
+            await lifecycle._pending_shutdown_task
+            writes = [call("shutting_down", reason="api_lifecycle_shutdown")]
+            if instance_state == "shutting_down":
+                writes.append(call("failed", reason="api_lifecycle_shutdown_failed"))
+            assert lifecycle.write_instance_state.call_args_list == writes
+            lifecycle.fail_operation.assert_awaited_once()
+            signal.assert_not_called()
+
+            await lifecycle.lifecycle_shutdown(delay=0)
+            assert lifecycle._pending_shutdown_task is not None
+            await lifecycle._pending_shutdown_task
+            assert lifecycle.write_instance_state.call_args == call(
+                "shutting_down", reason="api_lifecycle_shutdown"
+            )
+            signal.assert_called_once()
         _reset_synthetic_transition()
 
     asyncio.run(scenario())

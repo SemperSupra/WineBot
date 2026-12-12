@@ -542,6 +542,20 @@ async def operations_list(limit: int = 50):
     return {"operations": items}
 
 
+async def _reset_failed_shutdown(generation: int) -> None:
+    global _shutdown_in_progress, _shutdown_mode
+    async with shutdown_transition_lock:
+        if generation != _shutdown_generation:
+            return
+        if _shutdown_mode == "committing" and read_instance_state()["state"] == "shutting_down":
+            # Teardown may have stopped components. Release the commit marker without
+            # claiming the instance is running normally.
+            with contextlib.suppress(OSError):
+                write_instance_state("failed", reason="api_lifecycle_shutdown_failed")
+        _shutdown_in_progress = False
+        _shutdown_mode = ""
+
+
 async def _commit_graceful_shutdown(
     operation_id: str,
     session_dir: str | None,
@@ -550,7 +564,7 @@ async def _commit_graceful_shutdown(
     generation: int,
 ) -> None:
     """Wait for the cancellable grace period before touching running components."""
-    global _shutdown_in_progress, _shutdown_mode, _pending_shutdown_task
+    global _shutdown_mode, _pending_shutdown_task
     try:
         await asyncio.sleep(delay)
         # The cancellation decision and transition to non-cancellable teardown
@@ -568,11 +582,8 @@ async def _commit_graceful_shutdown(
         )
         results = await atomic_shutdown(session_dir, wine_shutdown=wine_shutdown)
         if not bool(results.get("ok", True)):
+            await _reset_failed_shutdown(generation)
             await fail_operation(operation_id, error="atomic shutdown failed", result=results)
-            async with shutdown_transition_lock:
-                if generation == _shutdown_generation:
-                    _shutdown_in_progress = False
-                    _shutdown_mode = ""
             return
         await complete_operation(operation_id, result={"status": "shutting_down", "results": results})
         schedule_shutdown(session_dir, 0.0, signal.SIGTERM)
@@ -580,11 +591,8 @@ async def _commit_graceful_shutdown(
         # Cancel was accepted before the teardown commit. No signal is sent.
         return
     except Exception:
+        await _reset_failed_shutdown(generation)
         await fail_operation(operation_id, error="deferred shutdown failed")
-        async with shutdown_transition_lock:
-            if generation == _shutdown_generation:
-                _shutdown_in_progress = False
-                _shutdown_mode = ""
     finally:
         if generation == _shutdown_generation:
             _pending_shutdown_task = None
