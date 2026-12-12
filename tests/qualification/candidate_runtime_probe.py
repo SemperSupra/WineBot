@@ -34,7 +34,7 @@ def report_failure(kind, value, traceback):
 
 sys.excepthook = report_failure
 assert MODE in {"runtime", "instrumented"}
-assert PHASE in {"health", "journey", "pressure", "replay"}
+assert PHASE in {"health", "journey", "pressure", "replay", "target_seed", "target_sibling", "target_missing", "target_retire"}
 TOKEN = os.environ["API_TOKEN"]
 READONLY = os.environ["API_READONLY_TOKEN"]
 FILE = Path("/userdata/winebot-candidate-probe.txt")
@@ -122,7 +122,135 @@ if MODE == "runtime":
 assert request("/health/runtime", "")[0] in (401, 403)
 assert request("/input/key", READONLY, {"keys": "must-not-be-delivered"})[0] == 403
 
-if PHASE == "journey":
+TARGET_NAMES = ("winebot-target-oracle.txt", "winebot-sibling-oracle.txt")
+
+
+def target_inventory():
+    status, listing = request("/windows", READONLY)
+    assert status == 200 and listing["count"] == len(listing["windows"])
+    ids = {name: {item["id"] for item in listing["windows"]
+                  if name in item.get("title", "") and isinstance(item.get("id"), str)
+                  and item["id"].isdigit()} for name in TARGET_NAMES}
+    assert all(ids.values()) and ids[TARGET_NAMES[0]].isdisjoint(ids[TARGET_NAMES[1]])
+    return ids
+
+
+def target_lease(control):
+    status, state = request(control, TOKEN)
+    assert status == 200 and state["control_mode"] == "AGENT"
+    assert state["user_intent"] == "WAIT" and state["lease_expiry"] is not None
+    assert request(control + "/renew", TOKEN, {"lease_seconds": 60})[0] == 200
+
+
+def target_send(name, keys):
+    status, result = request("/input/key", TOKEN, {
+        "keys": keys, "window_title": name, "backend": "ahk",
+    })
+    assert status == 200 and result["backend"] == "ahk"
+    time.sleep(0.2)
+
+
+def target_edit(name, text):
+    for keys in ("ctrl+a", text, "ctrl+s"):
+        target_send(name, keys)
+
+
+def target_hook_events(since):
+    status, trace = request(f"/input/events?source=windows&limit=200&since_epoch_ms={since}", READONLY)
+    assert status == 200 and isinstance(trace["events"], list)
+    return {name: {event["event"] for event in trace["events"]
+                   if event.get("tool") == "ahk_hook" and name in event.get("window_title", "")
+                   and event.get("event") in {"keydown", "keyup"}
+                   and type(event.get("timestamp_epoch_ms")) is int
+                   and event["timestamp_epoch_ms"] >= since} for name in TARGET_NAMES}
+
+
+if PHASE.startswith("target_"):
+    session_id = Path(Path("/tmp/winebot_current_session").read_text().strip()).name
+    control = f"/sessions/{session_id}/control"
+    if PHASE == "target_seed":
+        for name in TARGET_NAMES:
+            file = Path("/userdata") / name
+            assert not file.exists()
+            file.write_text("synthetic seed\n", encoding="utf-8")
+            with open(os.devnull, "wb") as quiet:
+                subprocess.Popen(["wine", "notepad.exe", "Z:\\userdata\\" + name],
+                                 stdout=quiet, stderr=quiet)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                target_inventory()
+                break
+            except AssertionError:
+                assert time.monotonic() < deadline
+                time.sleep(0.25)
+        status, challenge = request(control + "/challenge", TOKEN, {})
+        assert status == 200
+        assert request(control + "/grant", TOKEN, {
+            "lease_seconds": 60, "user_ack": True, "challenge_token": challenge["token"],
+        })[0] == 200
+        target_lease(control)
+        target_edit(TARGET_NAMES[0], "WineBot target witness")
+    elif PHASE == "target_sibling":
+        before = target_inventory()
+        target_lease(control)
+        since = time.time_ns() // 1_000_000
+        target_edit(TARGET_NAMES[1], "WineBot sibling witness")
+        after = target_inventory()
+        assert all(before[name] & after[name] for name in TARGET_NAMES)
+        if MODE == "instrumented":
+            deadline = time.monotonic() + 8
+            while True:
+                events = target_hook_events(since)
+                assert not events[TARGET_NAMES[0]]
+                if {"keydown", "keyup"} <= events[TARGET_NAMES[1]]:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(0.2)
+            assert wait_windows_trace(True)["backend"] == "ahk"
+    elif PHASE == "target_missing":
+        target_lease(control)
+        before = target_inventory()
+        absent = "WineBot synthetic absent oracle 84"
+        status, listing = request("/windows", READONLY)
+        assert status == 200 and not any(absent in item.get("title", "") for item in listing["windows"])
+        problems = False
+        for backend in ("xdotool", "ahk"):
+            time.sleep(0.5)
+            since = time.time_ns() // 1_000_000
+            statuses = [request("/input/key", TOKEN, {
+                "keys": keys, "window_title": absent, "backend": backend,
+            })[0] for keys in ("ctrl+a", "x", "ctrl+s")]
+            problems = problems or not all(code in (400, 404, 409, 422, 500) for code in statuses)
+            if MODE == "instrumented":
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if any(target_hook_events(since).values()):
+                        problems = True
+                    time.sleep(0.2)
+                assert wait_windows_trace(True)["backend"] == "ahk"
+        after = target_inventory()
+        assert all(before[name] & after[name] for name in TARGET_NAMES)
+        target_lease(control)
+        assert not problems, "missing target was not refused"
+    elif PHASE == "target_retire":
+        target_lease(control)
+        for name in TARGET_NAMES:
+            target_send(name, "alt+f4")
+        deadline = time.monotonic() + 10
+        while True:
+            status, listing = request("/windows", READONLY)
+            assert status == 200
+            if not any(name in item.get("title", "") for name in TARGET_NAMES for item in listing["windows"]):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        assert request(control + "/renew", TOKEN, {"lease_seconds": 2})[0] == 200
+        time.sleep(2.5)
+        status, state = request(control, TOKEN)
+        assert status == 200 and state["control_mode"] == "USER"
+        assert state["user_intent"] == "WAIT" and state["lease_expiry"] is None
+elif PHASE == "journey":
     FILE.write_text("seed\n", encoding="utf-8")
     run("wine", "cmd", "/c", "echo", "winebot-candidate-engine")
     with open(os.devnull, "wb") as quiet:

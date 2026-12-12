@@ -203,6 +203,54 @@ if len(mounts) != len(names) or actual != expected:
         -e WINEBOT_RUNTIME_MODE -e "CANDIDATE_SOURCE_SHA=$source_sha" \
         --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" - \
         < tests/qualification/candidate_host_probe.py || fail "${mode}_host_ports"
+    # Same image, independently mounted read-only userdata; no API credential.
+    target_snapshot() {
+        local phase="$1" first="$2" second="$3"
+        timeout -k 5s 35s docker run --rm --pull=never --network none --read-only \
+            --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 16 --memory 96m --memory-swap 96m --cpus 0.25 \
+            --mount "type=volume,source=$WINEBOT_USERDATA_VOLUME,target=/verify,readonly,volume-nocopy" \
+            --entrypoint python3 "$WINEBOT_RUNTIME_IMAGE" -B -c '
+import hashlib, sys, time
+from pathlib import Path
+assert len(sys.argv) == 3
+for name, expected in zip(("winebot-target-oracle.txt", "winebot-sibling-oracle.txt"), sys.argv[1:]):
+    deadline = time.monotonic() + 8
+    while True:
+        with (Path("/verify") / name).open("rb") as source:
+            raw = source.read(1048577)
+        assert len(raw) <= 1048576
+        text = raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw.decode("utf-8-sig")
+        if text == expected:
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.2)
+    print(hashlib.sha256(raw).hexdigest())
+' "$first" "$second" >"$work/target-$phase.sha" 2>"$work/target-verifier.log" || return 1
+        [[ $(wc -l <"$work/target-$phase.sha") -eq 2 ]] &&
+            [[ $(grep -Ec '^[0-9a-f]{64}$' "$work/target-$phase.sha") -eq 2 ]]
+    }
+    target_phase() {
+        local phase="$1"
+        timeout -k 5s 100s docker exec -i "$cid" python3 - "$mode" "$phase" \
+            < tests/qualification/candidate_runtime_probe.py >"$work/target-$phase.log" 2>&1 &&
+            grep -Fxq "WINE11_CANDIDATE mode=$mode phase=$phase result=pass" "$work/target-$phase.log"
+    }
+    target_phase target_seed || probe_failure "$mode-target_seed" "$work/target-target_seed.log"
+    target_snapshot seed 'WineBot target witness' $'synthetic seed\n' || fail "$mode-target_seed_bytes"
+    target_phase target_sibling || probe_failure "$mode-target_sibling" "$work/target-target_sibling.log"
+    target_snapshot sibling 'WineBot target witness' 'WineBot sibling witness' || fail "$mode-target_sibling_bytes"
+    [[ $(head -n 1 "$work/target-seed.sha") = $(head -n 1 "$work/target-sibling.sha") ]] || fail "$mode-target_original_changed"
+    [[ $(tail -n 1 "$work/target-seed.sha") != $(tail -n 1 "$work/target-sibling.sha") ]] || fail "$mode-target_sibling_no_effect"
+    missing_ok=1
+    target_phase target_missing || missing_ok=0
+    target_snapshot missing 'WineBot target witness' 'WineBot sibling witness' || fail "$mode-target_missing_bytes"
+    cmp -s "$work/target-sibling.sha" "$work/target-missing.sha" || fail "$mode-target_missing_changed"
+    (( missing_ok )) || probe_failure "$mode-target_missing" "$work/target-target_missing.log"
+    target_phase target_retire || probe_failure "$mode-target_retire" "$work/target-target_retire.log"
+    target_snapshot retired 'WineBot target witness' 'WineBot sibling witness' || fail "$mode-target_retire_bytes"
+    cmp -s "$work/target-missing.sha" "$work/target-retired.sha" || fail "$mode-target_retire_changed"
+    printf 'WINE11_CANDIDATE_TARGET mode=%s result=pass\n' "$mode"
     for phase in health journey; do
         if ! docker exec -i "$cid" python3 - "$mode" "$phase" \
             < tests/qualification/candidate_runtime_probe.py >"$work/probe.log" 2>&1; then
@@ -284,6 +332,6 @@ if len(mounts) != len(names) or actual != expected:
 done
 
 cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","paired-create-only-copyup-control","resolved-initializer-nocopy","held-initializer-installed-bytes-mode-and-missing-generation-refusal","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","two-window-target-and-missing-target-independent-volume-bytes","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","paired-create-only-copyup-control","resolved-initializer-nocopy","held-initializer-installed-bytes-mode-and-missing-generation-refusal","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
 EOF
 printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"
