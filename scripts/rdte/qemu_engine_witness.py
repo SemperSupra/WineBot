@@ -277,7 +277,7 @@ SERVICE_DIAGNOSTICS = {
         "prefix_init_failed", "entrypoint_failed", "reached_services", "reached_wine",
         "reached_infrastructure", "startup_stage_unknown", "container_exited", "container_oom",
         "inspection_failed", "api_startup_failed", "api_startup_complete", "api_startup_unknown",
-        "api_log_unavailable", "health_token_unavailable", "health_ready_on_final_check",
+        "api_log_unavailable", "health_ready_on_final_check",
         "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
         "health_invariants", "health_degraded", "health_auth", "health_http_error",
         "health_timeout", "health_unreachable", "health_unparseable",

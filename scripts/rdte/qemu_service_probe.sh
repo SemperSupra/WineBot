@@ -28,6 +28,82 @@ with urllib.request.urlopen(request, timeout=30) as response:
 PY
 }
 
+api_health() {
+    pid=$(docker inspect --format '{{.State.Pid}}' "$container") || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    test "$pid" -gt 1 || return 1
+    network=/proc/$pid/ns/net
+    target_network=$(readlink "$network") || return 1
+    test "$target_network" != "$(readlink /proc/self/ns/net)" || return 1
+    # Join only the loopback namespace of the exact offline test container.
+    # Run the read-only request as a guest process, independently of Docker exec.
+    WB_WITNESS_TOKEN="$writer" timeout -k 2s 18s \
+        nsenter --net="$network" -- python3 - "$1" "$state/artifacts" 2>/dev/null <<'PY'
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+mode, artifact_root = sys.argv[1:]
+
+
+def emit(label):
+    if mode == "diagnose":
+        print("WB_SERVICE_DIAGNOSTIC " + label, flush=True)
+
+
+if mode == "diagnose":
+    root = Path(artifact_root).resolve()
+    try:
+        path = next(root.glob("sessions/*/logs/api.log")).resolve()
+        if not path.is_relative_to(root):
+            raise OSError("invalid log location")
+        with path.open("rb") as log:
+            log.seek(max(path.stat().st_size - 32768, 0))
+            tail = log.read(32768)
+        if b"Application startup failed" in tail:
+            emit("api_startup_failed")
+        elif b"Application startup complete" in tail:
+            emit("api_startup_complete")
+        else:
+            emit("api_startup_unknown")
+    except (OSError, StopIteration):
+        emit("api_log_unavailable")
+
+token = os.environ["WB_WITNESS_TOKEN"]
+request = urllib.request.Request("http://127.0.0.1:8000/health", headers={"X-API-Key": token})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(request, timeout=12) as response:
+        health = json.loads(response.read(262144))
+    if health.get("status") == "ok" and health.get("invariants_ok") is True:
+        emit("health_ready_on_final_check")
+        raise SystemExit(0)
+    for label, healthy in (
+        ("health_prefix", health.get("wineprefix") == "ready"),
+        ("health_display", health.get("x11") == "connected"),
+        ("health_tools", health.get("tools", {}).get("ok") is True),
+        ("health_storage", health.get("storage", {}).get("ok") is True),
+        ("health_security", not health.get("security_warning")),
+        ("health_invariants", health.get("invariants_ok") is True),
+    ):
+        if not healthy:
+            emit(label)
+    emit("health_degraded")
+except urllib.error.HTTPError as error:
+    emit("health_auth" if error.code in (401, 403) else "health_http_error")
+except TimeoutError:
+    emit("health_timeout")
+except urllib.error.URLError as error:
+    emit("health_timeout" if isinstance(error.reason, TimeoutError) else "health_unreachable")
+except (AttributeError, ValueError):
+    emit("health_unparseable")
+raise SystemExit(0 if mode == "diagnose" else 1)
+PY
+}
+
 diagnose_readiness() {
     docker logs --tail 200 "$container" >/run/wb-service.log 2>&1 || :
     if grep -Fxq 'WINE_PREFIX_DIAGNOSTIC stage=init_failed' /run/wb-service.log; then
@@ -44,74 +120,14 @@ diagnose_readiness() {
         echo WB_SERVICE_DIAGNOSTIC startup_stage_unknown
     fi
 
-    if [ "$(docker inspect --format '{{.State.Running}}' "$container")" != true ]; then
+    if [ "$(docker inspect --format '{{.State.Running}}' "$container")" = true ]; then
+        api_health diagnose || echo WB_SERVICE_DIAGNOSTIC inspection_failed
+    else
         echo WB_SERVICE_DIAGNOSTIC container_exited
         if [ "$(docker inspect --format '{{.State.OOMKilled}}' "$container")" = true ]; then
             echo WB_SERVICE_DIAGNOSTIC container_oom
         fi
-        return
     fi
-    timeout -k 2s 25s docker exec -i "$container" python3 - 2>/dev/null <<'PY' || echo WB_SERVICE_DIAGNOSTIC inspection_failed
-import json
-import urllib.error
-import urllib.request
-from pathlib import Path
-
-
-def emit(label):
-    print("WB_SERVICE_DIAGNOSTIC " + label, flush=True)
-
-
-try:
-    session = Path(Path("/tmp/winebot_current_session").read_text().strip()).resolve()
-    if session.parent == Path("/artifacts/sessions"):
-        path = session / "logs" / "api.log"
-        with path.open("rb") as log:
-            log.seek(max(path.stat().st_size - 32768, 0))
-            tail = log.read(32768)
-        if b"Application startup failed" in tail:
-            emit("api_startup_failed")
-        elif b"Application startup complete" in tail:
-            emit("api_startup_complete")
-        else:
-            emit("api_startup_unknown")
-except OSError:
-    emit("api_log_unavailable")
-
-try:
-    token = Path("/tmp/winebot_api_token").read_text().strip()
-except OSError:
-    token = ""
-if not token:
-    emit("health_token_unavailable")
-else:
-    request = urllib.request.Request("http://127.0.0.1:8000/health", headers={"X-API-Key": token})
-    try:
-        with urllib.request.urlopen(request, timeout=12) as response:
-            health = json.loads(response.read(262144))
-        if health.get("status") == "ok" and health.get("invariants_ok") is True:
-            emit("health_ready_on_final_check")
-        else:
-            for label, healthy in (
-                ("health_prefix", health.get("wineprefix") == "ready"),
-                ("health_display", health.get("x11") == "connected"),
-                ("health_tools", health.get("tools", {}).get("ok") is True),
-                ("health_storage", health.get("storage", {}).get("ok") is True),
-                ("health_security", not health.get("security_warning")),
-                ("health_invariants", health.get("invariants_ok") is True),
-            ):
-                if not healthy:
-                    emit(label)
-            emit("health_degraded")
-    except urllib.error.HTTPError as error:
-        emit("health_auth" if error.code in (401, 403) else "health_http_error")
-    except TimeoutError:
-        emit("health_timeout")
-    except urllib.error.URLError as error:
-        emit("health_timeout" if isinstance(error.reason, TimeoutError) else "health_unreachable")
-    except (AttributeError, ValueError):
-        emit("health_unparseable")
-PY
 }
 
 cleanup() {
@@ -207,7 +223,7 @@ ready=0
 deadline=$(($(date +%s) + 540))
 while [ "$(date +%s)" -lt "$deadline" ]; do
     test "$(docker inspect --format '{{.State.Running}}' "$container")" = true
-    if timeout 10s docker exec "$container" python3 /scripts/diagnostics/runtime-ready.py >/dev/null 2>&1; then
+    if api_health check; then
         ready=1
         break
     fi
