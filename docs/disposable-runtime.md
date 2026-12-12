@@ -201,6 +201,9 @@ instrumented tooling layer is a composition point for those outer systems.
 
 ## Candidate qualification and publication
 
+The [open-source tool inventory](open-source-vantage-points.md) records the
+available observation and control tools and the additional checks they support.
+
 Public hosted CI builds both final images, exercises actual Wine Notepad input
 and persisted save through the API, checks read-only/token/control negatives
 and independent Windows input events, then stops and restarts the tracer.
