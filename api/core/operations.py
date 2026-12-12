@@ -147,7 +147,7 @@ async def _prune_locked() -> None:
 async def _new_operation(kind: str, session_dir: str | None, context: OperationRequest | None) -> str:
     op_id = f"op-{uuid.uuid4().hex[:12]}"
     async with _lock:
-        item = {
+        item: dict[str, Any] = {
             "operation_id": op_id,
             "kind": kind,
             "status": "running",

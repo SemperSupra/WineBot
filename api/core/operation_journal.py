@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from api.utils.files import _atomic_write_json
 from api.utils.logging import logger
@@ -50,7 +51,7 @@ class OperationJournal:
             self._warn()
 
     def load(self):
-        records = []
+        records: list[dict[str, Any]] = []
         if self.path.is_symlink():
             self._warn()
             return records
