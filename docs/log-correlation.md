@@ -116,7 +116,7 @@ For a managed recorder, stop and resume operation events include the bound `capt
 | `WINEBOT_MAX_OPERATION_RECORDS` | `500` | Retention target for operation records. Active operations stay available while running. |
 | `WINEBOT_OPERATION_RECORD_TTL_SECONDS` | `86400` | Age limit for terminal records when journal retention is checked at startup or admission of new work. |
 
-Set these options in the deployment environment or supported runtime configuration before starting the service. In `summary` mode, the API keeps refreshing live heartbeat timestamps while periodic heartbeat events are omitted from the history.
+Set these options before starting the service. The standard headless and interactive, layered, and disposable Compose profiles accept the log level, operation event level, and heartbeat interval from the shell or the Compose environment file. With no log level specified, standard and layered profiles use the runtime build intent's default. In `summary` mode, the API keeps refreshing live heartbeat timestamps while periodic heartbeat events are omitted from the history.
 
 ## Correlation IDs
 
