@@ -352,7 +352,10 @@ def self_test():
     print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
 
 
-def witness(kernel, busybox, release, rootfs, transfer=None):
+def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max"):
+    require(cpu_model in ("max", "Nehalem"))
+    require(transfer is not None or cpu_model == "max")
+    print(f"WB_ENGINE_CPU model={cpu_model} accel=tcg", flush=True)
     stage = "inputs"
     process = None
     try:
@@ -387,7 +390,7 @@ def witness(kernel, busybox, release, rootfs, transfer=None):
                      "-device", "virtio-blk-pci,drive=transfer"] if transfer else []
             process = subprocess.Popen([
                 qemu, "-no-user-config", "-nodefaults", "-machine", "q35,accel=tcg",
-                "-cpu", "max", "-m", "4096M" if transfer else "2048M", "-smp", "2", "-display", "none",
+                "-cpu", cpu_model, "-m", "4096M" if transfer else "2048M", "-smp", "2", "-display", "none",
                 "-monitor", "none", "-nic", "none", "-no-reboot", "-S",
                 "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
                 "-drive", f"file={overlay},format=qcow2,if=none,id=root",
@@ -474,8 +477,11 @@ if __name__ == "__main__":
         self_test()
     elif sys.argv[1:] == ["--guest-init"]:
         print(GUEST_INIT)
-    elif len(sys.argv) in (5, 6):
+    elif len(sys.argv) in (5, 6, 7):
+        model = sys.argv[6] if len(sys.argv) == 7 else "max"
+        if model not in ("max", "Nehalem"):
+            sys.exit(2)
         sys.exit(witness(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]),
-                         Path(sys.argv[5]) if len(sys.argv) == 6 else None))
+                         Path(sys.argv[5]) if len(sys.argv) >= 6 else None, model))
     else:
         sys.exit(2)
