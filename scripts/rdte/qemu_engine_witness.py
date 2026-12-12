@@ -295,7 +295,9 @@ SERVICE_DIAGNOSTICS = {
         "prefix_preflight", "prefix_generated", "prefix_receipt",
     )),
     *("WB_SERVICE_DIAGNOSTIC " + label for label in (
-        "prefix_init_failed", "entrypoint_failed", "reached_services", "reached_wine",
+        "prefix_init_failed", "prefix_init_deadline_status", "prefix_init_kill_status",
+        "prefix_init_wrapper_status", "prefix_init_spawn_status", "prefix_init_nonzero_status",
+        "entrypoint_failed", "reached_services", "reached_wine",
         "reached_infrastructure", "startup_stage_unknown", "container_exited", "container_oom",
         "inspection_failed", "api_startup_failed", "api_startup_complete", "api_startup_unknown",
         "api_log_unavailable", "health_ready_on_final_check",
@@ -543,6 +545,9 @@ def self_test():
     print("WB_FRESH_PREFIX_SELF_TEST positive=2 negative=10 scope=synthetic")
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
+    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC prefix_init_deadline_status\n"
+                                b"WB_SERVICE_DIAGNOSTIC prefix_init_unknown_status\n")
+            == ["WB_SERVICE_DIAGNOSTIC prefix_init_deadline_status"])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC editor_process_timeout\n"
                                 b"WB_SERVICE_DIAGNOSTIC sampler_event_attempts_exhausted\n"
                                 b"WB_SERVICE_DIAGNOSTIC sampler_event_bytes_changed private\n"

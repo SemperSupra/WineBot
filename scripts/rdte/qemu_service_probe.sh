@@ -117,6 +117,11 @@ diagnose_readiness() {
     docker logs --tail 200 "$container" >/run/wb-service.log 2>&1 || :
     if grep -Fxq 'WINE_PREFIX_DIAGNOSTIC stage=init_failed' /run/wb-service.log; then
         echo WB_SERVICE_DIAGNOSTIC prefix_init_failed
+        prefix_status=$(sed -nE 's/^WINE_PREFIX_DIAGNOSTIC stage=init_status branch=wine11 class=([a-z_]+)$/\1/p' /run/wb-service.log)
+        case "$prefix_status" in
+            deadline_status|kill_status|wrapper_status|spawn_status|nonzero_status)
+                printf 'WB_SERVICE_DIAGNOSTIC prefix_init_%s\n' "$prefix_status" ;;
+        esac
     elif grep -Eq '^WINEBOT_STARTUP_ERROR stage=(configuration|infrastructure|wine|services)(/[^[:space:]]+)? rc=[0-9]+$' /run/wb-service.log; then
         echo WB_SERVICE_DIAGNOSTIC entrypoint_failed
     elif grep -Fq 'Pass 4: Service Startup' /run/wb-service.log; then
