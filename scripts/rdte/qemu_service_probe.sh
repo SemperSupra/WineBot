@@ -291,10 +291,29 @@ echo WB_SERVICE_STARTED
 
 stage=readiness
 ready=0
-deadline=$(($(date +%s) + 540))
-while [ "$(date +%s)" -lt "$deadline" ]; do
-    test "$(docker inspect --format '{{.State.Running}}' "$container")" = true
-    if api_health check; then
+readiness_start=$(date +%s)
+deadline=$((readiness_start + 540))
+progress_next=$readiness_start
+progress_samples=0
+while now=$(date +%s); [ "$now" -lt "$deadline" ]; do
+    if [ "$fresh_prefix" = 1 ]; then
+        workload=$(docker inspect --format '{{.State.Running}}:{{.State.Pid}}' "$container")
+        case "$workload" in true:*) ;; *) exit 1 ;; esac
+        if [ "$progress_samples" -lt 7 ] && [ "$now" -ge "$progress_next" ]; then
+            progress_samples=$((progress_samples + 1))
+            progress_next=$((now + 15))
+            timeout -k 1s 2s python3 "$witness_dir/qemu_prefix_progress.py" "$state/prefix" \
+                "$scratch/prefix-progress-cgroup.json" "$container" "${workload#true:}" \
+                "$progress_samples" "$((now - readiness_start))" 2>/dev/null ||
+                echo WB_PREFIX_PROGRESS_UNAVAILABLE
+        fi
+    else
+        test "$(docker inspect --format '{{.State.Running}}' "$container")" = true
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        break
+    fi
+    if api_health check && [ "$(date +%s)" -lt "$deadline" ]; then
         ready=1
         break
     fi

@@ -6,6 +6,7 @@ The host checks a separate effect disk after clean guest retirement.
 """
 import hashlib
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -212,6 +213,13 @@ def failure_diagnostics(raw):
     markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS) | set(FRESH_PREFIX_MARKERS)
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
                           | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS | RETIREMENT_DIAGNOSTICS)))
+    progress = {}
+    for line in lines:
+        if match := PREFIX_PROGRESS.fullmatch(line):
+            progress.setdefault(match["sample"], set()).add(line)
+    if "WB_PREFIX_PROGRESS_UNAVAILABLE" in lines or any(len(rows) != 1 for rows in progress.values()):
+        markers.append("WB_PREFIX_PROGRESS_UNAVAILABLE")
+    markers.extend(sorted(next(iter(rows)) for rows in progress.values() if len(rows) == 1))
     return markers
 
 
@@ -276,6 +284,12 @@ FRESH_PREFIX_MARKERS = (
     "WB_SERVICE_DIAGNOSTIC retired_by_api",
     "WB_SERVICE_RETIRED",
 )
+PREFIX_PROGRESS = re.compile(
+    r"WB_PREFIX_PROGRESS sample=(?P<sample>[1-7]) elapsed_s=[0-9]{1,3} "
+    r"drive_c=[01] system32=[01] system_reg=[01] user_reg=[01] "
+    r"cpu_us=(?:[0-9]{1,14}|unknown) throttled_us=(?:[0-9]{1,14}|unknown) "
+    r"memory_bytes=(?:[0-9]{1,14}|unknown) oom_kills=(?:[0-9]{1,14}|unknown)"
+)
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
     "contract", "lease", "window", "window_verified", "keyboard", "save", "trace",
     "sampler_lifecycle", "sampler_lifecycle_verified", "sampler_ready", "sampler_event", "sampler_event_verified",
@@ -316,6 +330,7 @@ SERVICE_DIAGNOSTICS = {
         "sampler_initial_state_invalid", "sampler_stop_refused", "sampler_restart_refused",
         "sampler_observer_stop_unprotected", "sampler_observer_start_unprotected",
         "sampler_transition_unverified", "sampler_event_bytes_changed", "sampler_event_attempts_exhausted",
+        "observation_deadline",
     )),
 }
 RETIREMENT_DIAGNOSTICS = {
@@ -546,6 +561,14 @@ def self_test():
     print("WB_FRESH_PREFIX_SELF_TEST positive=2 negative=10 scope=synthetic")
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
+    sample = ("WB_PREFIX_PROGRESS sample=1 elapsed_s=0 drive_c=0 system32=0 system_reg=0 "
+              "user_reg=0 cpu_us=77 throttled_us=0 memory_bytes=442 oom_kills=0")
+    require(failure_diagnostics((sample + "\n" + sample + " private\n").encode()) == [sample])
+    require(failure_diagnostics((sample + "\n" + sample.replace("cpu_us=77", "cpu_us=78")).encode())
+            == ["WB_PREFIX_PROGRESS_UNAVAILABLE"])
+    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC observation_deadline\n"
+                                b"WB_SERVICE_DIAGNOSTIC observation_deadline private\n")
+            == ["WB_SERVICE_DIAGNOSTIC observation_deadline"])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC prefix_init_deadline_status\n"
                                 b"WB_SERVICE_DIAGNOSTIC prefix_init_watchdog_none\n"
                                 b"WB_SERVICE_DIAGNOSTIC prefix_init_unknown_status\n"
