@@ -290,11 +290,52 @@ if len(mounts) != len(names) or actual != expected:
         probe_failure "${mode}_replay" "$work/replay.log"
     fi
     printf 'WINE11_CANDIDATE mode=%s phase=replay result=pass\n' "$mode"
+    if [[ $mode == instrumented ]]; then
+        # Preserve the factory configuration throughout the normal journey and
+        # soak. Only this fixture enables recording on the already owned volumes.
+        cat >"$work/recording.override.yml" <<'EOF'
+services:
+  winebot:
+    environment:
+      WINEBOT_RECORD: "1"
+      WINEBOT_OPERATION_EVENT_LEVEL: standard
+      WINEBOT_OPERATION_HEARTBEAT_SECONDS: "1"
+EOF
+        recording_compose=("${compose[@]}" -f "$work/recording.override.yml")
+        "${recording_compose[@]}" up --no-deps --no-build --pull never --force-recreate \
+            --detach --wait --wait-timeout 240 winebot >"$work/recording-start.log" 2>&1 ||
+            fail recording_fixture_start
+        recording_cid="$("${recording_compose[@]}" ps -q winebot)"
+        [[ -n $recording_cid && $recording_cid != "$cid" ]] || fail recording_fixture_identity
+        [ "$(docker inspect --format '{{.Image}} {{.HostConfig.ReadonlyRootfs}} {{.Config.User}}' "$recording_cid")" = \
+          "$instrumented_id true 1000:1000" ] || fail recording_fixture_custody
+        [ "$(resource_snapshot "$recording_cid")" = "$resource_before" ] || fail recording_fixture_resources
+        if ! timeout -k 5s 160s docker exec -i "$recording_cid" python3 - exercise "$source_sha" \
+            < tests/qualification/candidate_recording_probe.py >"$work/recording-api.log" 2>&1; then
+            sed -nE '/^WINE11_CANDIDATE_RECORDING mode=instrumented phase=[a-z_]+ result=fail$/p' "$work/recording-api.log"
+            fail recording_fixture_api
+        fi
+        read -r recording_session recording_capture recording_segment extra <"$work/recording-api.log"
+        [[ $recording_session =~ ^session-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]+-[0-9a-f]{6}-candidate-recording$ &&
+           $recording_capture =~ ^capture-[0-9a-f]{32}$ && $recording_segment =~ ^[1-9][0-9]{0,2}$ &&
+           -z $extra ]] || fail recording_fixture_artifact_identity
+        if ! timeout -k 5s 25s docker run --rm -i --pull=never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --mount "type=volume,source=$WINEBOT_ARTIFACT_VOLUME,target=/artifacts,readonly,volume-nocopy" \
+            --entrypoint python3 "$instrumented_id" - decode "$recording_session" "$recording_capture" "$recording_segment" \
+            < tests/qualification/candidate_recording_probe.py >"$work/recording-media.log" 2>&1; then
+            sed -nE '/^WINE11_CANDIDATE_RECORDING mode=instrumented phase=[a-z_]+ result=fail$/p' "$work/recording-media.log"
+            fail recording_fixture_media
+        fi
+        grep -Fxq 'WINE11_CANDIDATE_RECORDING mode=instrumented result=pass' "$work/recording-media.log" ||
+            fail recording_fixture_result_missing
+        printf 'WINE11_CANDIDATE_RECORDING mode=instrumented result=pass\n'
+    fi
     "${compose[@]}" down --remove-orphans >/dev/null 2>&1 || fail teardown
     project=""
 done
 
 cat > artifacts/candidate-images/qualification.json <<EOF
-{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","effective-cgroup-resource-envelope-through-recreation","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","launcher-failed-alternate-start-isolation","launcher-previous-image-reopened-retained-state","paired-create-only-copyup-control","resolved-initializer-nocopy","held-initializer-installed-bytes-mode-and-missing-generation-refusal","launcher-wrong-image-mode-source-and-foreign-volume-denial"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
+{"schema":"winebot.candidate-images/1","source_revision":"$source_sha","qualification":"pass","envelope":"single-operator-disposable-linux-oci","hosted_runner":"ubuntu-24.04","run_id":"$GITHUB_RUN_ID","run_attempt":"$GITHUB_RUN_ATTEMPT","images":[{"mode":"runtime","local_image_id":"$runtime_id","bytes":$runtime_bytes},{"mode":"instrumented","local_image_id":"$instrumented_id","bytes":$instrumented_bytes}],"checks":["wine11-version","read-only-uid1000","mode-capabilities","internal-workload-network","host-published-api-viewer","read-only-token-denial","actual-windows-notepad-save","brokered-ahk-input","independent-windows-input-sensor","windows-tracer-stop-restart","post-stop-input-denial","bounded-stop-observer-contention","55-minute-post-stop-observation-per-mode","effective-cgroup-resource-envelope-through-recreation","synthetic-desktop-screenshot","live-dashboard-rfb-pixels","human-cv-viewer-geometry","sigkill-recreate-state-replay","local-image-launcher-start-stop-restart","launcher-persistent-byte-and-volume-retention","launcher-failed-alternate-start-isolation","launcher-previous-image-reopened-retained-state","paired-create-only-copyup-control","resolved-initializer-nocopy","held-initializer-installed-bytes-mode-and-missing-generation-refusal","launcher-wrong-image-mode-source-and-foreign-volume-denial","instrumented-capture-bound-recording-and-independent-frame-decode"],"wininspect_provider_bundled":false,"hostile_actor_containment_qualified":false,"physical_hardware_qualified":false}
 EOF
 printf 'WINE11_CANDIDATE stage=qualified runtime_bytes=%s instrumented_bytes=%s\n' "$runtime_bytes" "$instrumented_bytes"
