@@ -167,14 +167,19 @@ def target_edit(name, text):
         target_send(name, keys)
 
 
-def target_hook_events(since):
-    status, trace = request(f"/input/events?source=windows&limit=200&since_epoch_ms={since}", READONLY)
+def target_hook_events(session, since):
+    assert re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", session) and session != "." and ".." not in session
+    status, trace = request(f"/input/events?source=windows&limit=200&session_id={session}&since_epoch_ms={since}", READONLY)
     assert status == 200 and isinstance(trace["events"], list)
+    end_ms = time.time_ns() // 1_000_000
     return {name: {event["event"] for event in trace["events"]
-                   if event.get("tool") == "ahk_hook" and name in event.get("window_title", "")
+                   if isinstance(event, dict) and event.get("tool") == "ahk_hook"
+                   and event.get("source") == "windows" and event.get("origin") == "unknown"
+                   and event.get("session_id") == session
+                   and event.get("window_title") in (name, f"{name} - Notepad")
                    and event.get("event") in {"keydown", "keyup"}
                    and type(event.get("timestamp_epoch_ms")) is int
-                   and event["timestamp_epoch_ms"] >= since} for name in TARGET_NAMES}
+                   and since <= event["timestamp_epoch_ms"] <= end_ms} for name in TARGET_NAMES}
 
 
 if PHASE.startswith("target_"):
@@ -213,7 +218,7 @@ if PHASE.startswith("target_"):
         if MODE == "instrumented":
             deadline = time.monotonic() + 8
             while True:
-                events = target_hook_events(since)
+                events = target_hook_events(session_id, since)
                 assert not events[TARGET_NAMES[0]]
                 if {"keydown", "keyup"} <= events[TARGET_NAMES[1]]:
                     break
@@ -236,7 +241,7 @@ if PHASE.startswith("target_"):
             if MODE == "instrumented":
                 deadline = time.monotonic() + 2
                 while time.monotonic() < deadline:
-                    if any(target_hook_events(since).values()):
+                    if any(target_hook_events(session_id, since).values()):
                         problems = True
                     time.sleep(0.2)
                 assert wait_windows_trace(True)["backend"] == "ahk"
