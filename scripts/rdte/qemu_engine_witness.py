@@ -209,7 +209,7 @@ def failure_diagnostics(raw):
         if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
                for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
-    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS)
+    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS) | set(FRESH_PREFIX_MARKERS)
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
                           | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS | RETIREMENT_DIAGNOSTICS)))
     return markers
@@ -266,6 +266,16 @@ SERVICE_MARKERS = (
     "WB_SERVICE_OBSERVER_ON",
     "WB_SERVICE_RETIRED",
 )
+FRESH_PREFIX_MARKERS = (
+    "WB_SERVICE_STATE_READY",
+    "WB_SERVICE_PREFIX_EMPTY",
+    "WB_SERVICE_STARTED",
+    "WB_SERVICE_API_STAGE contract",
+    "WB_SERVICE_HEALTH_READY",
+    "WB_SERVICE_PREFIX_GENERATED",
+    "WB_SERVICE_DIAGNOSTIC retired_by_api",
+    "WB_SERVICE_RETIRED",
+)
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
     "contract", "lease", "window", "window_verified", "keyboard", "save", "trace",
     "sampler_lifecycle", "sampler_lifecycle_verified", "sampler_ready", "sampler_event", "sampler_event_verified",
@@ -282,6 +292,7 @@ SERVICE_DIAGNOSTICS = {
     *("WB_SERVICE_FAIL stage=" + stage for stage in (
         "state", "prefix_prepare", "launch", "readiness", "api_contract", "gui",
         "observer_off", "observer_on", "shutdown",
+        "prefix_preflight", "prefix_generated", "prefix_receipt",
     )),
     *("WB_SERVICE_DIAGNOSTIC " + label for label in (
         "prefix_init_failed", "entrypoint_failed", "reached_services", "reached_wine",
@@ -343,13 +354,16 @@ RETIREMENT_DIAGNOSTICS = {
     )
 }
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
+FRESH_PREFIX_RECEIPT = b"winebot-fresh-prefix-v1\n"
 
 
-def verify_wine_serial(raw, service=False):
+def verify_wine_serial(raw, service=None):
     lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
     observed = [line for line in lines if line.startswith(("WB_WINE_", "WB_SERVICE_"))]
     expected = WINE_MARKERS
-    if service:
+    if service == "fresh":
+        expected = (*WINE_MARKERS[:4], *FRESH_PREFIX_MARKERS)
+    elif service == "prepared":
         stages = [line for line in observed if line.startswith("WB_SERVICE_API_STAGE ")]
         retirement = [line for line in observed if line in SERVICE_RETIREMENT]
         require(stages == list(SERVICE_API_STAGES) and len(retirement) == 1)
@@ -366,6 +380,19 @@ def verify_service_effect(value):
     # Match the saved-text contract of the pinned probe, including Notepad BOMs.
     encoding = "utf-16" if value.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     require(value.decode(encoding) == SERVICE_EFFECT)
+
+
+def verify_fresh_prefix_effect(receipt, seed, root_entries):
+    require(receipt == FRESH_PREFIX_RECEIPT and seed == b"seed\n")
+    # debugfs ls -p delimits ext4 directory metadata with slashes. Check the
+    # complete root listing for absence of the separate preparation mount.
+    names = []
+    for entry in root_entries.splitlines():
+        if entry:
+            parts = entry.split(b"/")
+            require(len(parts) == 8 and parts[1].isdigit())
+            names.append(parts[5])
+    require(sorted(names) == [b".", b"..", b"fresh-prefix-receipt", b"lost+found", b"receipt", b"userdata"])
 
 
 def self_test():
@@ -462,7 +489,7 @@ def self_test():
     print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
     service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_API_STAGES, *SERVICE_MARKERS[:-1],
                               SERVICE_RETIREMENT[0], SERVICE_MARKERS[-1])) + "\n").encode()
-    verify_wine_serial(service_good, service=True)
+    verify_wine_serial(service_good, service="prepared")
     for encoding in ("utf-8", "utf-8-sig", "utf-16"):
         verify_service_effect(SERVICE_EFFECT.encode(encoding))
     for bad in (service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b""),
@@ -471,7 +498,7 @@ def self_test():
                 service_good + b"WB_SERVICE_FAIL stage=shutdown\n",
                 service_good + b"WB_SERVICE_RETIRED\n", wine_good):
         try:
-            verify_wine_serial(bad, service=True)
+            verify_wine_serial(bad, service="prepared")
         except ValueError:
             continue
         raise ValueError("invalid service serial accepted")
@@ -482,6 +509,38 @@ def self_test():
         except ValueError:
             continue
         raise ValueError("invalid service effect accepted")
+    fresh_good = ("\n".join((*WINE_MARKERS[:4], *FRESH_PREFIX_MARKERS)) + "\n").encode()
+    verify_wine_serial(fresh_good, service="fresh")
+    for bad in (
+        fresh_good.replace(b"WB_SERVICE_PREFIX_EMPTY\n", b""),
+        fresh_good.replace(b"WB_SERVICE_PREFIX_EMPTY\n", b"WB_SERVICE_PREFIX_PREPARED\n"),
+        fresh_good.replace(b"WB_SERVICE_PREFIX_GENERATED\n", b""),
+        fresh_good.replace(b"WB_SERVICE_DIAGNOSTIC retired_by_api\n",
+                           b"WB_SERVICE_DIAGNOSTIC host_retirement_required\n"),
+        fresh_good + b"WB_SERVICE_RETIRED\n",
+        service_good,
+    ):
+        try:
+            verify_wine_serial(bad, service="fresh")
+        except ValueError:
+            continue
+        raise ValueError("invalid fresh-prefix serial accepted")
+    root = b"".join(b"/2/040755/0/0/" + name + b"//\n" for name in (
+        b".", b"..", b"lost+found", b"receipt", b"userdata", b"fresh-prefix-receipt",
+    ))
+    verify_fresh_prefix_effect(FRESH_PREFIX_RECEIPT, b"seed\n", root)
+    for receipt, seed, entries in (
+        (b"", b"seed\n", root),
+        (FRESH_PREFIX_RECEIPT, b"other\n", root),
+        (FRESH_PREFIX_RECEIPT, b"seed\n", root + b"/3/040700/0/0/bootstrap//\n"),
+        (FRESH_PREFIX_RECEIPT, b"seed\n", root + b"unexpected\n"),
+    ):
+        try:
+            verify_fresh_prefix_effect(receipt, seed, entries)
+        except ValueError:
+            continue
+        raise ValueError("invalid fresh-prefix effect accepted")
+    print("WB_FRESH_PREFIX_SELF_TEST positive=2 negative=10 scope=synthetic")
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC editor_process_timeout\n"
@@ -495,7 +554,7 @@ def self_test():
     print("WB_SERVICE_SELF_TEST positive=7 negative=13 scope=synthetic")
 
 
-def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=False):
+def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=None):
     require(cpu_model in ("max", "Nehalem"))
     require(transfer is not None or cpu_model == "max")
     require(not service or (transfer is not None and cpu_model == "Nehalem"))
@@ -532,6 +591,9 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
             stage = "boot"
             extra = ["-drive", f"file={transfer},format=raw,if=none,id=transfer,readonly=on",
                      "-device", "virtio-blk-pci,drive=transfer"] if transfer else []
+            kernel_args = "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=3"
+            if service == "fresh":
+                kernel_args += " winebot.fresh_prefix=1"
             process = subprocess.Popen([
                 qemu, "-no-user-config", "-nodefaults", "-machine", "q35,accel=tcg",
                 "-cpu", cpu_model, "-m", "4096M" if transfer else "2048M", "-smp", "2", "-display", "none",
@@ -543,7 +605,7 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
                 "-device", "virtio-blk-pci,drive=effect",
                 *extra,
                 "-kernel", str(kernel), "-initrd", str(archive),
-                "-append", "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=3",
+                "-append", kernel_args,
             ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 wait_for(qmp_path.exists, process)
@@ -597,7 +659,16 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
                         ["debugfs", "-R", f"cat {effect_path}", str(effect)],
                         stderr=subprocess.DEVNULL, timeout=15)
                     require(file_digest(transfer) == transfer_before)
-                    if service:
+                    if service == "fresh":
+                        receipt = subprocess.check_output(
+                            ["debugfs", "-R", "cat /fresh-prefix-receipt", str(effect)],
+                            stderr=subprocess.DEVNULL, timeout=15)
+                        root_entries = subprocess.check_output(
+                            ["debugfs", "-R", "ls -p /", str(effect)],
+                            stderr=subprocess.DEVNULL, timeout=15)
+                        verify_fresh_prefix_effect(receipt, wine_value, root_entries)
+                        print("WB_FRESH_PREFIX_EFFECT host_readback=pass transfer_unchanged=true")
+                    elif service == "prepared":
                         bootstrap_value = subprocess.check_output(
                             ["debugfs", "-R", "cat /bootstrap/wine-receipt", str(effect)],
                             stderr=subprocess.DEVNULL, timeout=15)
@@ -616,7 +687,9 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
                     for marker in failure_diagnostics(serial.read_bytes()):
                         print(marker)
         require(not os.path.exists(directory))
-        if service:
+        if service == "fresh":
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_unassisted_first_start_readiness wine=true cre=false")
+        elif service == "prepared":
             print("WB_ENGINE_RESULT pass scope=stock_qemu_prepared_prefix_service wine=true cre=false")
         elif transfer:
             print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false")
@@ -635,8 +708,12 @@ if __name__ == "__main__":
         print(GUEST_INIT)
     elif len(sys.argv) in (5, 6, 7, 8):
         model = sys.argv[6] if len(sys.argv) >= 7 else "max"
-        service = len(sys.argv) == 8
-        if model not in ("max", "Nehalem") or (service and (sys.argv[7] != "--service" or model != "Nehalem")):
+        service = None
+        if len(sys.argv) == 8:
+            service = {"--service": "prepared", "--fresh-prefix-service": "fresh"}.get(sys.argv[7])
+            if service is None or model != "Nehalem":
+                sys.exit(2)
+        if model not in ("max", "Nehalem"):
             sys.exit(2)
         sys.exit(witness(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]),
                          Path(sys.argv[5]) if len(sys.argv) >= 6 else None, model, service))

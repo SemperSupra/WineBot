@@ -182,7 +182,11 @@ jobs:
           python3 "$verifier" --verify-loaded-image /run/wb-wine-image.json "$image" "$source" >/dev/null
           echo WB_WINE_IMAGE_VERIFIED
           if test -x /usr/local/sbin/wb-service-probe; then
-            /bin/sh /usr/local/sbin/wb-service-probe "$image" "$source"
+            if grep -Eq '(^| )winebot\.fresh_prefix=1( |$)' /proc/cmdline; then
+              /bin/sh /usr/local/sbin/wb-service-probe "$image" "$source" --fresh-prefix
+            else
+              /bin/sh /usr/local/sbin/wb-service-probe "$image" "$source"
+            fi
             umount /transfer
             exit 0
           fi
@@ -539,16 +543,24 @@ jobs:
           trap - EXIT
           if docker inspect "$id" >/dev/null 2>&1; then exit 1; fi
           echo WB_NATIVE_CONTROL retired
-      - name: Boot the prepared-prefix instrumented service and independently verify the GUI effect
+      - name: Boot the instrumented service and verify the selected witness
         shell: bash
+        env:
+          # Opt-in selects one witness in the existing job occurrence.
+          WINEBOT_QEMU_FRESH_PREFIX: ${{ vars.WINEBOT_QEMU_FRESH_PREFIX }}
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
+          case "$WINEBOT_QEMU_FRESH_PREFIX" in
+            ''|0) service=--service ;;
+            1) service=--fresh-prefix-service ;;
+            *) exit 2 ;;
+          esac
           sha256sum "$stage/kernel" "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" > "$stage/contrast-inputs.sha256"
           rc=0
           timeout --kill-after=10s 2250s python3 scripts/rdte/qemu_engine_witness.py \
             "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
-            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service |
+            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem "$service" |
             tee "$stage/service-witness.log" || rc=$?
           sha256sum --status -c "$stage/contrast-inputs.sha256"
           echo WB_SERVICE_INPUTS_UNCHANGED

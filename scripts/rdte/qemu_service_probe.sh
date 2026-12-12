@@ -1,10 +1,16 @@
 #!/bin/sh
 # Run inside the existing offline QEMU guest after image admission.
 set -eu
+case "$#:${3:-}" in
+    2:) fresh_prefix=0 ;;
+    3:--fresh-prefix) fresh_prefix=1 ;;
+    *) exit 2 ;;
+esac
 image=$1
 source=$2
 probe=/usr/local/lib/wb-witness/qemu_service_journey.py
 effect=/effect/userdata/winebot-candidate-probe.txt
+prefix_receipt=/effect/fresh-prefix-receipt
 state=/var/lib/wb-service
 name=wb-wine-service
 writer=synthetic-qemu-writer-local-only
@@ -38,7 +44,7 @@ api_health() {
     # Join only the loopback namespace of the exact offline test container.
     # Run the read-only request as a guest process, independently of Docker exec.
     WB_WITNESS_TOKEN="$writer" timeout -k 2s 18s \
-        nsenter --net="$namespace" -- python3 - "$1" "$state/artifacts" 2>/dev/null <<'PY'
+        nsenter --net="$namespace" -- python3 - "$1" "$state/artifacts" "$fresh_prefix" 2>/dev/null <<'PY'
 import json
 import os
 import sys
@@ -46,7 +52,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-mode, artifact_root = sys.argv[1:]
+mode, artifact_root, fresh_prefix = sys.argv[1:]
 
 
 def emit(label):
@@ -78,7 +84,10 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
     with opener.open(request, timeout=12) as response:
         health = json.loads(response.read(262144))
-    if health.get("status") == "ok" and health.get("invariants_ok") is True:
+        prefix_ready = fresh_prefix == "0" or (
+            response.status == 200 and health.get("wineprefix") == "ready"
+        )
+    if health.get("status") == "ok" and health.get("invariants_ok") is True and prefix_ready:
         emit("health_ready_on_final_check")
         raise SystemExit(0)
     for label, healthy in (
@@ -163,30 +172,35 @@ timeout -k 5s 30s docker run --rm --pull=never --network none --read-only \
     --entrypoint /bin/sh "$image" /scripts/layers/prepare-state.sh >/run/wb-init.log 2>&1
 echo WB_SERVICE_STATE_READY
 
-stage=prefix_prepare
-test ! -e "$state/prefix/system.reg"
-install -d -m 0700 -o 1000 -g 1000 /effect/bootstrap
-if ! timeout -k 10s 1100s docker run --rm --pull=never --network none --read-only \
-    --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
-    --memory 3g --pids-limit 512 --tmpfs /tmp:rw,mode=1777,size=256m \
-    --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
-    --mount "type=bind,src=$state/home,dst=/home/winebot" \
-    --mount type=bind,src=/effect/bootstrap,dst=/effect \
-    -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 -e DISPLAY=:99 \
-    -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
-    --entrypoint /bin/sh "$image" -ec "$(cat /usr/local/lib/wb-witness/wine-command)" \
-    >/run/wb-prefix-prepare.log 2>&1; then
-    grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' \
-        /run/wb-prefix-prepare.log || :
-    grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' \
-        /run/wb-prefix-prepare.log || :
-    exit 1
+if [ "$fresh_prefix" = 0 ]; then
+    stage=prefix_prepare
+    test ! -e "$state/prefix/system.reg"
+    install -d -m 0700 -o 1000 -g 1000 /effect/bootstrap
+    if ! timeout -k 10s 1100s docker run --rm --pull=never --network none --read-only \
+        --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+        --memory 3g --pids-limit 512 --tmpfs /tmp:rw,mode=1777,size=256m \
+        --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
+        --mount "type=bind,src=$state/home,dst=/home/winebot" \
+        --mount type=bind,src=/effect/bootstrap,dst=/effect \
+        -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 -e DISPLAY=:99 \
+        -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+        --entrypoint /bin/sh "$image" -ec "$(cat /usr/local/lib/wb-witness/wine-command)" \
+        >/run/wb-prefix-prepare.log 2>&1; then
+        grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' \
+            /run/wb-prefix-prepare.log || :
+        grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' \
+            /run/wb-prefix-prepare.log || :
+        exit 1
+    fi
+    test -s "$state/prefix/system.reg"
+    printf 'winebot-v2d\r\n' | cmp -s - /effect/bootstrap/wine-receipt
 fi
-test -s "$state/prefix/system.reg"
-printf 'winebot-v2d\r\n' | cmp -s - /effect/bootstrap/wine-receipt
 test ! -e "$effect"
-test -z "$(docker ps -aq)"
-echo WB_SERVICE_PREFIX_PREPARED
+existing_containers=$(docker ps -aq)
+test -z "$existing_containers"
+if [ "$fresh_prefix" = 0 ]; then
+    echo WB_SERVICE_PREFIX_PREPARED
+fi
 printf 'seed\n' > "$effect"
 chown 1000:1000 "$effect"
 
@@ -215,6 +229,23 @@ container=$(docker create --name "$name" --pull=never --network none --read-only
     -e "API_TOKEN=$writer" -e "API_READONLY_TOKEN=$observer" "$image")
 test "$(docker inspect --format '{{.Image}}:{{.Path}}:{{.Config.User}}:{{.HostConfig.NetworkMode}}:{{.HostConfig.ReadonlyRootfs}}' "$container")" \
     = "$image:/entrypoint.sh:1000:1000:none:true"
+if [ "$fresh_prefix" = 1 ]; then
+    stage=prefix_preflight
+    test "$(docker inspect --format '{{.State.Status}}' "$container")" = created
+    prefix_mount=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/wineprefix"}}{{.Type}}:{{.Source}}:{{.RW}}{{end}}{{end}}' "$container")
+    test "$prefix_mount" = "bind:$state/prefix:true"
+    test -d "$state/prefix"
+    test ! -L "$state/prefix"
+    test -d "$state/home"
+    test ! -L "$state/home"
+    entry=$(find "$state/prefix" "$state/home" -mindepth 1 -maxdepth 1 -print -quit)
+    test -z "$entry"
+    test ! -e /effect/bootstrap
+    test ! -L /effect/bootstrap
+    test ! -e "$prefix_receipt"
+    test ! -L "$prefix_receipt"
+    echo WB_SERVICE_PREFIX_EMPTY
+fi
 docker start "$container" >/dev/null
 echo WB_SERVICE_STARTED
 
@@ -234,23 +265,37 @@ stage=api_contract
 guest_client contract 100s
 echo WB_SERVICE_HEALTH_READY
 
-stage=gui
-guest_client journey 310s
-echo WB_SERVICE_GUI_AND_TRACE_READY
+verify_registry_files() {
+    for registry in "$state/prefix/system.reg" "$state/prefix/user.reg"; do
+        test -f "$registry" && test ! -L "$registry" &&
+            test "$(stat -c %s "$registry")" -gt 24 &&
+            test "$(head -c 24 "$registry")" = 'WINE REGISTRY Version 2' || return 1
+    done
+}
 
-# Compare quiet and observer-active windows; the latter includes a bounded
-# 120-second same-session/PID read-only liveness check, not loss measurement.
-before=$(sha256sum "$effect")
-stage=observer_off
-sleep 30
-printf '%s\n' "$before" | sha256sum --status -c -
-echo WB_SERVICE_OBSERVER_OFF
+if [ "$fresh_prefix" = 1 ]; then
+    stage=prefix_generated
+    verify_registry_files
+    echo WB_SERVICE_PREFIX_GENERATED
+else
+    stage=gui
+    guest_client journey 310s
+    echo WB_SERVICE_GUI_AND_TRACE_READY
 
-stage=observer_on
-guest_client observe
-printf '%s\n' "$before" | sha256sum --status -c -
-api_health check
-echo WB_SERVICE_OBSERVER_ON
+    # Compare quiet and observer-active windows; the latter includes a bounded
+    # 120-second same-session/PID read-only liveness check, not loss measurement.
+    before=$(sha256sum "$effect")
+    stage=observer_off
+    sleep 30
+    printf '%s\n' "$before" | sha256sum --status -c -
+    echo WB_SERVICE_OBSERVER_OFF
+
+    stage=observer_on
+    guest_client observe
+    printf '%s\n' "$before" | sha256sum --status -c -
+    api_health check
+    echo WB_SERVICE_OBSERVER_ON
+fi
 
 stage=shutdown
 retired_by_api=0
@@ -341,5 +386,13 @@ fi
 test "$(docker inspect --format '{{.State.Running}}:{{.State.OOMKilled}}' "$container")" = false:false
 docker rm "$container" >/dev/null
 container=
-test -z "$(docker ps -aq)"
+existing_containers=$(docker ps -aq)
+test -z "$existing_containers"
+if [ "$fresh_prefix" = 1 ]; then
+    stage=prefix_receipt
+    test "$retired_by_api" = 1
+    verify_registry_files
+    printf 'seed\n' | cmp -s - "$effect"
+    (umask 077; set -C; printf 'winebot-fresh-prefix-v1\n' > "$prefix_receipt")
+fi
 echo WB_SERVICE_RETIRED
