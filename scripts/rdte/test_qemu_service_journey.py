@@ -59,6 +59,11 @@ def pointer_reply(sample_ms, session=SESSION):
     ]})
 
 
+def verify_observation_once(predicate, _seconds):
+    if not predicate():
+        raise probe.ConditionDeadline("synthetic event missing")
+
+
 class EditorJourneyTests(unittest.TestCase):
     def test_native_window_receipt_drives_targeted_keys(self):
         title = f"{probe.TITLE} - Notepad"
@@ -120,18 +125,107 @@ class EditorJourneyTests(unittest.TestCase):
             "WB_SERVICE_API_STAGE stop",
         ])
 
-    def test_sampler_restart_requires_fresh_event_and_preserves_saved_bytes(self):
+    def test_sampler_restart_retries_for_fresh_evidence_after_a_missed_stroke(self):
         title = f"{probe.TITLE} - Notepad"
         saved = probe.TEXT.encode()
+        effect = Mock()
+        effect.read_bytes.return_value = saved
+        reply = sampler_replies() + [
+            pointer_reply(2000),
+            key_reply(4, "ctrl+s"), events_reply(title, [(4, "ctrl+s")], 2000, 3000, "vk53"),
+            key_reply(5, "ctrl+s"), events_reply(title, [(5, "ctrl+s")], 5100, 5200, "vk53"),
+        ]
+        clock = [2000, 2000, 3000, 3500, 4000, 5000, 5500]
+        with (
+            patch.object(probe, "request", side_effect=reply) as request,
+            patch.object(probe.time, "sleep"),
+            patch.object(probe.time, "time_ns", side_effect=[tick * 1_000_000 for tick in clock]),
+            patch.object(probe, "wait_for", side_effect=verify_observation_once) as wait_for,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            probe.verify_sampler_restart("writer", "observer", SESSION, title, effect, 1000, {})
 
-        def verify_once(predicate, _seconds):
-            if not predicate():
-                raise TimeoutError("synthetic event missing")
+        writes = [call.args[1:] for call in request.call_args_list if call.args[0] == "/input/key"]
+        self.assertEqual(writes, [("writer", {"keys": "ctrl+s", "window_title": title, "backend": "ahk"})] * 2)
+        reads = [call.args[0] for call in request.call_args_list if call.args[0].startswith("/input/events?")]
+        self.assertEqual([path.rsplit("=", 1)[-1] for path in reads], ["2000", "3000", "5000"])
+        self.assertEqual([call.args[1] for call in wait_for.call_args_list], [12, 6, 6])
+        self.assertEqual(effect.read_bytes.call_count, 4)
+        self.assertIn("WB_SERVICE_API_STAGE sampler_event_verified\n", output.getvalue())
 
-        for sample_ms, last_bytes, error in ((2000, saved, TimeoutError), (3000, b"changed", ValueError)):
+    def test_sampler_retry_exhausts_three_writes_with_only_stale_events(self):
+        title = f"{probe.TITLE} - Notepad"
+        effect = Mock()
+        effect.read_bytes.return_value = probe.TEXT.encode()
+        reply = sampler_replies() + [pointer_reply(2000)]
+        for index, start_ms in ((4, 3000), (5, 5000), (6, 7000)):
+            reply += [key_reply(index, "ctrl+s"), events_reply(title, [(index, "ctrl+s")],
+                                                               start_ms - 1000, start_ms, "vk53")]
+        clock = [2000, 2000, 3000, 3000, 4000, 5000, 5000, 6000, 7000, 7000, 8000]
+        with (
+            patch.object(probe, "request", side_effect=reply) as request,
+            patch.object(probe.time, "sleep"),
+            patch.object(probe.time, "time_ns", side_effect=[tick * 1_000_000 for tick in clock]),
+            patch.object(probe, "wait_for", side_effect=verify_observation_once),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(probe.ConditionDeadline),
+        ):
+            probe.verify_sampler_restart("writer", "observer", SESSION, title, effect, 1000, {})
+        self.assertEqual(sum(call.args[0] == "/input/key" for call in request.call_args_list), 3)
+        self.assertIn("WB_SERVICE_DIAGNOSTIC sampler_event_attempts_exhausted\n", output.getvalue())
+        self.assertNotIn("sampler_event_verified", output.getvalue())
+
+    def test_sampler_retry_rejects_reused_trace_receipt(self):
+        title = f"{probe.TITLE} - Notepad"
+        effect = Mock()
+        effect.read_bytes.return_value = probe.TEXT.encode()
+        reply = sampler_replies() + [
+            pointer_reply(2000),
+            key_reply(4, "ctrl+s"), events_reply(title, [(4, "ctrl+s")], 2000, 3000, "vk53"),
+            key_reply(4, "ctrl+s"),
+        ]
+        clock = [2000, 2000, 3000, 3500, 4000, 5000]
+        with (
+            patch.object(probe, "request", side_effect=reply) as request,
+            patch.object(probe.time, "sleep"),
+            patch.object(probe.time, "time_ns", side_effect=[tick * 1_000_000 for tick in clock]),
+            patch.object(probe, "wait_for", side_effect=verify_observation_once),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(ValueError),
+        ):
+            probe.verify_sampler_restart("writer", "observer", SESSION, title, effect, 1000, {})
+        self.assertEqual(request.call_args.args[0], "/input/key")
+        self.assertNotIn("sampler_event_verified", output.getvalue())
+
+    def test_sampler_does_not_repeat_a_failed_request_or_read(self):
+        title = f"{probe.TITLE} - Notepad"
+        effect = Mock()
+        effect.read_bytes.return_value = probe.TEXT.encode()
+        cases = (
+            ([(423, None)], ValueError),
+            ([key_reply(4, "ctrl+s"), TimeoutError("synthetic read timeout")], TimeoutError),
+        )
+        for tail, error in cases:
+            reply = sampler_replies() + [pointer_reply(2000), *tail]
+            with (
+                self.subTest(error=error),
+                patch.object(probe, "request", side_effect=reply) as request,
+                patch.object(probe.time, "sleep"),
+                patch.object(probe.time, "time_ns", side_effect=[2 * 10**9, 2 * 10**9, 3 * 10**9]),
+                patch.object(probe, "wait_for", side_effect=verify_observation_once),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(error),
+            ):
+                probe.verify_sampler_restart("writer", "observer", SESSION, title, effect, 1000, {})
+            self.assertEqual(sum(call.args[0] == "/input/key" for call in request.call_args_list), 1)
+
+    def test_sampler_stops_after_saved_bytes_change_even_if_evidence_is_missing(self):
+        title = f"{probe.TITLE} - Notepad"
+        saved = probe.TEXT.encode()
+        for sample_ms in (2000, 3000):
             with self.subTest(sample_ms=sample_ms):
                 effect = Mock()
-                effect.read_bytes.side_effect = [saved, saved, last_bytes]
+                effect.read_bytes.side_effect = [saved, saved, b"private change"]
                 reply = sampler_replies() + [
                     pointer_reply(2000), key_reply(4, "ctrl+s"),
                     events_reply(title, [(4, "ctrl+s")], sample_ms, 3000, "vk53"),
@@ -139,26 +233,23 @@ class EditorJourneyTests(unittest.TestCase):
                 with (
                     patch.object(probe, "request", side_effect=reply),
                     patch.object(probe.time, "sleep"),
-                    patch.object(probe.time, "time_ns", side_effect=[2 * 10**9] * 2 + [3 * 10**9] * 2),
-                    patch.object(probe, "wait_for", side_effect=verify_once),
+                    patch.object(probe.time, "time_ns", side_effect=[2 * 10**9] * 2 + [3 * 10**9] * 3),
+                    patch.object(probe, "wait_for", side_effect=verify_observation_once),
                     redirect_stdout(io.StringIO()) as output,
-                    self.assertRaises(error),
+                    self.assertRaises(ValueError),
                 ):
                     probe.verify_sampler_restart("writer", "observer", SESSION, title, effect, 1000, {})
                 self.assertNotIn("sampler_event_verified", output.getvalue())
-                self.assertNotIn("changed", output.getvalue())
+                self.assertIn("WB_SERVICE_DIAGNOSTIC sampler_event_bytes_changed\n", output.getvalue())
+                self.assertNotIn("private change", output.getvalue())
 
     def test_sampler_readiness_rejects_stale_and_other_session_events(self):
-        def verify_once(predicate, _seconds):
-            if not predicate():
-                raise TimeoutError("synthetic event missing")
-
         for reply in (pointer_reply(1000), pointer_reply(2000, "other-session"), pointer_reply(3000)):
             with (
                 self.subTest(reply=reply),
                 patch.object(probe, "request", return_value=reply),
                 patch.object(probe.time, "time_ns", return_value=2 * 10**9),
-                patch.object(probe, "wait_for", side_effect=verify_once),
+                patch.object(probe, "wait_for", side_effect=verify_observation_once),
                 self.assertRaises(TimeoutError),
             ):
                 probe.wait_for_sampler_ready("observer", SESSION, 2000)

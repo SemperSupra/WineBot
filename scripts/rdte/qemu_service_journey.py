@@ -108,6 +108,10 @@ def saved_text(path):
     return value.decode(encoding)
 
 
+class ConditionDeadline(TimeoutError):
+    """The observation window elapsed without the required evidence."""
+
+
 def wait_for(predicate, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -115,7 +119,7 @@ def wait_for(predicate, seconds):
         if result:
             return result
         time.sleep(0.5)
-    raise TimeoutError("synthetic service condition did not converge")
+    raise ConditionDeadline("synthetic service condition did not converge")
 
 
 def editor_failure(status, receipt):
@@ -180,7 +184,7 @@ def windows_events(observer, session, start_ms):
     return data["events"]
 
 
-def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks):
+def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *, seconds=20):
     def captured_input():
         events = windows_events(observer, session, start_ms)
         # The guest wall-clock and Wine FILETIME share an epoch. Require the
@@ -189,7 +193,7 @@ def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks):
                               end_ms=time.time_ns() // 1_000_000,
                               expected_keys=receipts, expected_vks=vks)
 
-    wait_for(captured_input, 20)
+    wait_for(captured_input, seconds)
 
 
 def wait_for_sampler_ready(observer, session, restart_ms):
@@ -225,16 +229,34 @@ def verify_sampler_restart(writer, observer, session, title, effect, previous_st
     require(restart_ms > previous_start_ms and effect.read_bytes() == saved)
     wait_for_sampler_ready(observer, session, restart_ms)
     stage("sampler_ready")
-    time.sleep(0.2)
 
     stage("sampler_event")
-    fresh_start_ms = time.time_ns() // 1_000_000
-    require(fresh_start_ms > restart_ms)
-    trace_id = send_key(writer, title, "ctrl+s")
-    require(trace_id not in receipts)
-    wait_for_sampled_input(observer, session, title, fresh_start_ms, {trace_id: "ctrl+s"}, {"vk53"})
-    require(effect.read_bytes() == saved)
-    stage("sampler_event_verified")
+    previous_end_ms = restart_ms
+    used_trace_ids = set(receipts)
+    # The AHK timer samples 255 keys. Under TCG a short S stroke can fall
+    # between samples, so use separate windows for up to three identical saves.
+    for _ in range(3):
+        time.sleep(0.2)
+        start_ms = time.time_ns() // 1_000_000
+        require(start_ms > previous_end_ms)
+        trace_id = send_key(writer, title, "ctrl+s")
+        require(trace_id not in used_trace_ids)
+        used_trace_ids.add(trace_id)
+        try:
+            wait_for_sampled_input(observer, session, title, start_ms, {trace_id: "ctrl+s"}, {"vk53"}, seconds=6)
+        except ConditionDeadline:
+            previous_end_ms = time.time_ns() // 1_000_000
+            captured = False
+        else:
+            captured = True
+        if effect.read_bytes() != saved:
+            print("WB_SERVICE_DIAGNOSTIC sampler_event_bytes_changed", flush=True)
+            raise ValueError("synthetic saved bytes changed")
+        if captured:
+            stage("sampler_event_verified")
+            return
+    print("WB_SERVICE_DIAGNOSTIC sampler_event_attempts_exhausted", flush=True)
+    raise ConditionDeadline("synthetic sampler event was not observed")
 
 
 def journey(writer, observer, effect):

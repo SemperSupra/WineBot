@@ -301,7 +301,7 @@ SERVICE_DIAGNOSTICS = {
         "sampler_session_invalid", "sampler_poll_budget_invalid", "sampler_status_unavailable",
         "sampler_initial_state_invalid", "sampler_stop_refused", "sampler_restart_refused",
         "sampler_observer_stop_unprotected", "sampler_observer_start_unprotected",
-        "sampler_transition_unverified",
+        "sampler_transition_unverified", "sampler_event_bytes_changed", "sampler_event_attempts_exhausted",
     )),
 }
 RETIREMENT_DIAGNOSTICS = {
@@ -485,10 +485,13 @@ def self_test():
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC editor_process_timeout\n"
+                                b"WB_SERVICE_DIAGNOSTIC sampler_event_attempts_exhausted\n"
+                                b"WB_SERVICE_DIAGNOSTIC sampler_event_bytes_changed private\n"
                                 b"WB_SERVICE_API_STAGE keyboard\n"
                                 b"WB_SERVICE_API_STAGE keyboard private\n"
                                 b"WB_SERVICE_API_STAGE private\n")
-            == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC editor_process_timeout"])
+            == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC editor_process_timeout",
+                "WB_SERVICE_DIAGNOSTIC sampler_event_attempts_exhausted"])
     print("WB_SERVICE_SELF_TEST positive=7 negative=13 scope=synthetic")
 
 
