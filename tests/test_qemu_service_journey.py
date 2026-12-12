@@ -2,6 +2,7 @@
 
 import io
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
 
@@ -55,25 +56,43 @@ class EditorJourneyTests(unittest.TestCase):
         ])
 
     def test_failed_or_unexpected_launch_never_sends_input(self):
-        for launch, reason, error in (
-            ((200, {"status": "failed", "exit_code": 41}), "editor_launch_failed", ValueError),
-            ((200, {"status": "failed", "exit_code": 42}), "editor_window_timeout", ValueError),
-            ((200, {"status": "failed", "exit_code": 43}), "editor_title_ambiguous", ValueError),
-            ((200, {"status": "failed", "exit_code": 44}), "editor_identity_mismatch", ValueError),
-            ((423, None), "editor_automation_failed", ValueError),
-            ((200, {"status": "ok", "stdout": f"{probe.TITLE}\nother"}), "editor_title_unexpected", ValueError),
-            (TimeoutError(), "editor_receipt_unavailable", TimeoutError),
+        for launch, reason in (
+            ((200, {"status": "failed", "exit_code": 41}), "editor_launch_failed"),
+            ((200, {"status": "failed", "exit_code": 42}), "editor_window_timeout"),
+            ((200, {"status": "failed", "exit_code": 43}), "editor_title_ambiguous"),
+            ((200, {"status": "failed", "exit_code": 44}), "editor_identity_mismatch"),
+            ((401, None), "editor_api_auth_rejected"),
+            ((403, None), "editor_api_auth_rejected"),
+            ((404, None), "editor_api_route_unavailable"),
+            ((409, None), "editor_api_preflight_failed"),
+            ((422, None), "editor_api_request_rejected"),
+            ((423, None), "editor_api_policy_denied"),
+            ((500, None), "editor_api_server_error"),
+            ((503, None), "editor_api_unavailable"),
+            ((302, None), "editor_api_unexpected_status"),
+            ((200, {"status": "failed", "exit_code": -9}), "editor_process_signaled"),
+            ((200, {"status": "failed", "exit_code": 2, "stderr": "PRIVATE"}), "editor_process_nonzero"),
+            ((200, {"status": "failed", "exit_code": None, "stderr": "timeout"}), "editor_process_timeout"),
+            ((200, {"status": "failed", "stderr": "command not found"}), "editor_process_unavailable"),
+            ((200, {"status": "failed", "stderr": "timeout PRIVATE"}), "editor_process_failure_unknown"),
+            ((200, {"status": "ok", "stdout": f"{probe.TITLE}\nPRIVATE"}), "editor_title_unexpected"),
+            ((200, "PRIVATE"), "editor_receipt_malformed"),
+            (ValueError("PRIVATE"), "editor_receipt_malformed"),
+            (TimeoutError("PRIVATE"), "editor_client_timeout"),
+            (urllib.error.URLError(TimeoutError("PRIVATE")), "editor_client_timeout"),
+            (urllib.error.URLError("PRIVATE"), "editor_client_transport_failed"),
         ):
             with self.subTest(reason=reason):
                 effect = Mock()
                 effect.read_bytes.return_value = b"seed\n"
                 with patch.object(probe, "request", side_effect=responses(launch)) as request, patch.object(
                     probe.time, "sleep"
-                ), redirect_stdout(io.StringIO()) as output, self.assertRaises(error):
+                ), redirect_stdout(io.StringIO()) as output, self.assertRaises(ValueError):
                     probe.journey("writer", "observer", effect)
 
                 self.assertEqual(request.call_count, 4)
                 self.assertTrue(output.getvalue().endswith(f"WB_SERVICE_DIAGNOSTIC {reason}\n"))
+                self.assertNotIn("PRIVATE", output.getvalue())
 
 
 if __name__ == "__main__":

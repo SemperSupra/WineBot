@@ -290,8 +290,12 @@ SERVICE_DIAGNOSTICS = {
         "health_invariants", "health_degraded", "health_auth", "health_http_error",
         "health_timeout", "health_unreachable", "health_unparseable", "api_journey_failed",
         "editor_launch_failed", "editor_window_timeout", "editor_title_ambiguous",
-        "editor_identity_mismatch", "editor_automation_failed", "editor_title_unexpected",
-        "editor_receipt_unavailable",
+        "editor_identity_mismatch", "editor_title_unexpected", "editor_receipt_malformed",
+        "editor_api_request_rejected", "editor_api_auth_rejected", "editor_api_route_unavailable",
+        "editor_api_preflight_failed", "editor_api_policy_denied", "editor_api_unavailable",
+        "editor_api_server_error", "editor_api_unexpected_status", "editor_client_timeout",
+        "editor_client_transport_failed", "editor_process_signaled", "editor_process_nonzero",
+        "editor_process_timeout", "editor_process_unavailable", "editor_process_failure_unknown",
     )),
 }
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
@@ -427,11 +431,11 @@ def self_test():
         raise ValueError("invalid service effect accepted")
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
-    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC health_storage\n"
+    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC editor_process_timeout\n"
                                 b"WB_SERVICE_API_STAGE keyboard\n"
                                 b"WB_SERVICE_API_STAGE keyboard private\n"
                                 b"WB_SERVICE_API_STAGE private\n")
-            == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC health_storage"])
+            == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC editor_process_timeout"])
     print("WB_SERVICE_SELF_TEST positive=7 negative=11 scope=synthetic")
 
 

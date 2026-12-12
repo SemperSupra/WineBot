@@ -1,5 +1,6 @@
 """Exercise the normal WineBot API from the guest's isolated loopback client."""
 
+import http.client
 import json
 import os
 import re
@@ -12,7 +13,8 @@ from pathlib import Path
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-OPEN_EDITOR = rf"""#NoEnv
+OPEN_EDITOR = rf"""#ErrorStdOut
+#NoEnv
 #NoTrayIcon
 SetTitleMatchMode, 1
 Run, %A_WinDir%\system32\notepad.exe Z:\userdata\{TITLE},, UseErrorLevel, editor_pid
@@ -39,6 +41,20 @@ EDITOR_FAILURES = {
     42: "editor_window_timeout",
     43: "editor_title_ambiguous",
     44: "editor_identity_mismatch",
+}
+EDITOR_HTTP_FAILURES = {
+    400: "editor_api_request_rejected",
+    401: "editor_api_auth_rejected",
+    403: "editor_api_auth_rejected",
+    404: "editor_api_route_unavailable",
+    405: "editor_api_route_unavailable",
+    409: "editor_api_preflight_failed",
+    413: "editor_api_request_rejected",
+    415: "editor_api_request_rejected",
+    422: "editor_api_request_rejected",
+    423: "editor_api_policy_denied",
+    429: "editor_api_unavailable",
+    503: "editor_api_unavailable",
 }
 
 
@@ -95,6 +111,51 @@ def wait_for(predicate, seconds):
     raise TimeoutError("synthetic service condition did not converge")
 
 
+def editor_failure(status, receipt):
+    if status != 200:
+        default = "editor_api_server_error" if 500 <= status < 600 else "editor_api_unexpected_status"
+        return EDITOR_HTTP_FAILURES.get(status, default)
+    if not isinstance(receipt, dict) or receipt.get("status") != "failed":
+        return "editor_receipt_malformed"
+    code = receipt.get("exit_code")
+    if type(code) is int and code != 0:
+        default = "editor_process_signaled" if code < 0 else "editor_process_nonzero"
+        return EDITOR_FAILURES.get(code, default)
+    # These are fixed safe_command messages from the pinned candidate. Never
+    # echo process output, error bodies or arbitrary response values.
+    if receipt.get("stderr") == "timeout":
+        return "editor_process_timeout"
+    if receipt.get("stderr") == "command not found":
+        return "editor_process_unavailable"
+    return "editor_process_failure_unknown"
+
+
+def launch_editor(writer):
+    stage("launch")
+    time.sleep(0.2)
+    try:
+        status, receipt = request("/run/ahk", writer, {"script": OPEN_EDITOR}, timeout=40)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        if isinstance(cause, TimeoutError):
+            reason = "editor_client_timeout"
+        elif isinstance(error, ValueError):
+            reason = "editor_receipt_malformed"
+        else:
+            reason = "editor_client_transport_failed"
+        print(f"WB_SERVICE_DIAGNOSTIC {reason}", flush=True)
+        raise ValueError("synthetic editor launch response unavailable") from error
+    if status != 200 or not isinstance(receipt, dict) or receipt.get("status") != "ok":
+        print(f"WB_SERVICE_DIAGNOSTIC {editor_failure(status, receipt)}", flush=True)
+        raise ValueError("synthetic editor launch did not complete")
+    title = receipt.get("stdout")
+    if not isinstance(title, str) or title.strip() not in (TITLE, f"{TITLE} - Notepad"):
+        print("WB_SERVICE_DIAGNOSTIC editor_title_unexpected", flush=True)
+        raise ValueError("synthetic editor title is outside the expected forms")
+    stage("window")
+    return title.strip()
+
+
 def journey(writer, observer, effect):
     require(saved_text(effect) == "seed\n")
     stage("lease")
@@ -108,26 +169,7 @@ def journey(writer, observer, effect):
         "lease_seconds": 180, "user_ack": True, "challenge_token": token,
     })
 
-    stage("launch")
-    time.sleep(0.2)
-    try:
-        status, launched = request("/run/ahk", writer, {"script": OPEN_EDITOR}, timeout=40)
-    except (OSError, ValueError):
-        print("WB_SERVICE_DIAGNOSTIC editor_receipt_unavailable", flush=True)
-        raise
-    if status != 200 or not isinstance(launched, dict) or launched.get("status") != "ok":
-        exit_code = launched.get("exit_code") if isinstance(launched, dict) else None
-        reason = "editor_automation_failed"
-        if type(exit_code) is int:
-            reason = EDITOR_FAILURES.get(exit_code, reason)
-        print(f"WB_SERVICE_DIAGNOSTIC {reason}", flush=True)
-        raise ValueError("synthetic editor launch did not complete")
-    title = launched.get("stdout")
-    if not isinstance(title, str) or title.strip() not in (TITLE, f"{TITLE} - Notepad"):
-        print("WB_SERVICE_DIAGNOSTIC editor_title_unexpected", flush=True)
-        raise ValueError("synthetic editor title is outside the expected forms")
-    title = title.strip()
-    stage("window")
+    title = launch_editor(writer)
 
     stage("keyboard")
     time.sleep(0.2)
