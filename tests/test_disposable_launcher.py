@@ -499,6 +499,45 @@ def test_start_refuses_unexpected_same_project_container(launcher, mismatch):
         assert not (call[0] == "compose" and "down" in call)
 
 
+@pytest.mark.parametrize(("service", "fault"), [
+    ("winebot", "wrong-volume"), ("winebot", "wrong-target"),
+    ("winebot", "root-user"), ("winebot", "foreign-bind"),
+    ("ingress", "unexpected-volume"), ("state-init", "readonly-volume"),
+])
+def test_start_refuses_preexisting_scope_mismatch_before_volume_or_compose(launcher, service, fault):
+    assert launcher.run("--image", IMAGE).returncode == 0
+    before = launcher.provider()
+    workload = next(item for item in before["containers"].values()
+                    if item["labels"].get("com.docker.compose.service") == service)
+    scope = workload["scope"]
+    if fault == "wrong-volume":
+        scope["mounts"][0][1] = "foreign-prefix"
+    elif fault == "wrong-target":
+        scope["mounts"][0][2] = "/wrong-prefix"
+    elif fault == "root-user":
+        scope["identity"][0] = "0:0"
+    elif fault == "foreign-bind":
+        scope["mounts"].append(["bind", "", "/var/run/docker.sock", "true"])
+    elif fault == "unexpected-volume":
+        scope["mounts"].append(["volume", "foreign-prefix", "/foreign", "true"])
+    elif fault == "readonly-volume":
+        scope["mounts"][0][3] = "false"
+    Path(launcher.env["WB_TEST_PROVIDER"]).write_text(json.dumps(before))
+    previous_up = up_calls(launcher)
+    previous_calls = len(launcher.calls())
+    rejected = launcher.run()
+    assert rejected.returncode != 0
+    assert "stage=project_scope_mismatch" in rejected.stderr
+    assert "WineBot ready:" not in rejected.stdout
+    assert up_calls(launcher) == previous_up
+    after = launcher.provider()
+    assert after["containers"] == before["containers"]
+    assert after["volumes"] == before["volumes"]
+    for call in launcher.calls()[previous_calls:]:
+        assert call[0] not in ("stop", "kill", "exec", "volume")
+        assert not (call[0] == "compose" and "down" in call)
+
+
 @pytest.mark.parametrize("service", ["winebot", "ingress", "state-init"])
 def test_start_refuses_duplicate_preexisting_service_before_volume_or_compose(launcher, service):
     assert launcher.run("--image", IMAGE).returncode == 0
