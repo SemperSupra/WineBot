@@ -22,6 +22,7 @@ from api.core.operations import (
     current_operation_id,
     fail_operation,
     heartbeat_operation,
+    operation_correlation,
     operation_step,
     watch_operation,
 )
@@ -265,7 +266,13 @@ async def start_recording(data: RecordingStartModel | None = Body(default=None))
             message="starting recorder process",
             progress=40,
         )
-        proc = subprocess.Popen(cmd)
+        correlation = operation_correlation()
+        proc = subprocess.Popen(cmd, env={
+            **os.environ,
+            "WINEBOT_CAPTURE_OPERATION_ID": operation_id,
+            "WINEBOT_CAPTURE_REQUEST_ID": correlation.get("request_id", ""),
+            "WINEBOT_WORK_ID": correlation.get("work_id", operation_id),
+        })
         try:
             manage_process(proc)
         except ProcessCapacityError as exc:

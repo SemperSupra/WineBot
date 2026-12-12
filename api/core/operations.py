@@ -60,7 +60,7 @@ request_operation: ContextVar[OperationRequest | None] = ContextVar("request_ope
 
 
 def correlation_id(value: str | None) -> str | None:
-    return value if value and _LABEL.fullmatch(value) else None
+    return value if isinstance(value, str) and _LABEL.fullmatch(value) else None
 
 
 def _now_iso() -> str:

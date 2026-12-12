@@ -42,6 +42,12 @@ fail() {
   printf 'WINEBOT_RUNTIME stage=%s\n' "$1" >&2
   exit 2
 }
+launcher_owner_alive() {
+  local stat
+  IFS= read -r stat 2>/dev/null <"/proc/$1/stat" || return 1
+  stat=${stat##*) }
+  [[ ${stat:0:1} != [ZX] ]]
+}
 observed_wait() {
   local phase=$1; shift
   local watcher='' rc=0 owner=$BASHPID
@@ -50,15 +56,19 @@ observed_wait() {
       trap - EXIT
       tick=''
       trap 'if [[ -n $tick ]]; then kill "$tick" 2>/dev/null || true; wait "$tick" 2>/dev/null || true; fi; exit 0' TERM
-      while kill -0 "$owner" 2>/dev/null; do
-        sleep "$launcher_heartbeat" &
+      next_tick=$((SECONDS + launcher_heartbeat))
+      while launcher_owner_alive "$owner"; do
+        sleep 1 &
         tick=$!
         wait "$tick" || exit 0
         tick=''
-        kill -0 "$owner" 2>/dev/null || exit 0
-        launcher_event heartbeat "$phase"
+        launcher_owner_alive "$owner" || exit 0
+        if (( SECONDS >= next_tick )); then
+          launcher_event heartbeat "$phase"
+          next_tick=$((SECONDS + launcher_heartbeat))
+        fi
       done
-    ) &
+    ) </dev/null >/dev/null 9>&- &
     watcher=$!
   fi
   "$@" || rc=$?

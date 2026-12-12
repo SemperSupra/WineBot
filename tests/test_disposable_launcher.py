@@ -754,6 +754,7 @@ def test_lost_start_reservation_is_not_automatically_stolen(launcher):
     entered, release = launcher.root / "crash-entered", launcher.root / "crash-release"
     starting = launcher.run("--image", IMAGE, background=True, overrides={
         "WB_TEST_UP_ENTERED": str(entered), "WB_TEST_UP_RELEASE": str(release),
+        "WINEBOT_OPERATION_HEARTBEAT_SECONDS": "120",
     })
     try:
         deadline = time.monotonic() + 15

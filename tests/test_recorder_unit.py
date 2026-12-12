@@ -1,8 +1,34 @@
 import json
 import unittest
 
+import pytest
+
 from automation.recorder.models import Event, SessionManifest
 from automation.recorder.subtitles import SubtitleGenerator
+
+
+def test_capture_diagnostics_share_work_id_and_respect_verbosity(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    from automation.recorder.__main__ import capture_event_writer, config
+
+    monkeypatch.setenv("WINEBOT_WORK_ID", "dispatch-recording-42")
+    monkeypatch.setenv("WINEBOT_CAPTURE_OPERATION_ID", "op-000000000001")
+    monkeypatch.setattr(config, "WINEBOT_OPERATION_EVENT_LEVEL", "standard")
+    manifest = SessionManifest(
+        session_id="session-1", recording_timeline_id="timeline-1", start_time_epoch=1,
+        start_time_iso="2026-01-01T00:00:00Z", hostname="fixture", display=":99",
+        resolution="640x480", fps=5, git_sha=None,
+    )
+    emit = capture_event_writer(str(tmp_path), manifest, 1)
+    emit("heartbeat", "capture")
+    monkeypatch.setattr(config, "WINEBOT_OPERATION_EVENT_LEVEL", "summary")
+    emit("heartbeat", "paused")
+    emit("reconciled", "finalize_capture")
+    events = [json.loads(line) for line in (tmp_path / "logs/recorder-events.jsonl").read_text().splitlines()]
+    assert [entry["event"] for entry in events] == ["heartbeat", "reconciled"]
+    assert {entry["work_id"] for entry in events} == {"dispatch-recording-42"}
+    assert {entry["operation_id"] for entry in events} == {"op-000000000001"}
+    assert len({entry["capture_id"] for entry in events}) == 1
 
 
 class TestRecorderModels(unittest.TestCase):

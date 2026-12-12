@@ -104,6 +104,8 @@ Tracked API calls return `X-Request-ID`, `X-WineBot-Work-ID`, and `X-WineBot-Ope
 
 Launcher JSON events go to stderr. On verified Docker start or stop, `runtime_id` identifies the same container as the API operation records. Use it to join launcher observations to API startup, including when a start reuses a healthy container. The API also adds correlation IDs to session lifecycle and command telemetry records. The API event journal lives under `/artifacts/operations` by default, with one atomic snapshot per operation. Snapshots contain phase, timing, outcome and correlation fields. A restart marks unfinished work as interrupted, and session handover recovery can append its result to the original operation. Request bodies, raw command output, and exception detail stay out of these snapshots.
 
+An active or paused recorder emits its own capture heartbeats, including for automatic startup recording. `GET /logs/tail?source=recorder_events` reads the session’s recorder event log. The recorder includes the segment and timeline IDs, and carries the work and operation IDs when an API request starts capture.
+
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `WINEBOT_LOG_LEVEL` | `WARNING` in the disposable profile | Threshold for runtime API, Uvicorn and recorder logs. |

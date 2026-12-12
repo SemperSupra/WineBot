@@ -432,6 +432,7 @@ async def tail_logs(
     log_map = {
         "api": os.path.join(target_dir, "logs", "api.log"),
         "recorder": os.path.join(target_dir, "logs", "recorder.log"),
+        "recorder_events": os.path.join(target_dir, "logs", "recorder-events.jsonl"),
         "ahk": os.path.join(target_dir, "logs", "ahk_trace.log"),
         "x11": os.path.join(target_dir, "logs", "input_trace.log"),
         "lifecycle": os.path.join(target_dir, "logs", "lifecycle.jsonl")

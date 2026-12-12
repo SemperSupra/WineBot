@@ -13,6 +13,10 @@ import uuid
 from collections import deque
 from typing import Any
 
+from api.core.operations import correlation_id
+from api.utils.config import config
+from api.utils.files import append_trace_event
+
 from .ffmpeg import FFMpegRecorder
 from .models import Event, SessionManifest
 from .subtitles import SubtitleGenerator
@@ -33,6 +37,40 @@ FINALIZATION_FILE = "recorder.finalization.json"
 
 def get_iso_time():
     return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def capture_event_writer(session_dir: str, manifest: SessionManifest, segment: int | None):
+    capture_id = f"capture-{uuid.uuid4().hex}"
+    context = {
+        "component": "recorder",
+        "capture_id": capture_id,
+        "session_id": correlation_id(manifest.session_id),
+        "recording_timeline_id": correlation_id(manifest.recording_timeline_id),
+        "segment": segment,
+        "operation_id": correlation_id(os.getenv("WINEBOT_CAPTURE_OPERATION_ID")),
+        "work_id": correlation_id(os.getenv("WINEBOT_WORK_ID")) or capture_id,
+        "request_id": correlation_id(os.getenv("WINEBOT_CAPTURE_REQUEST_ID")),
+    }
+    path = os.path.join(session_dir, "logs", "recorder-events.jsonl")
+
+    def emit(event: str, phase: str):
+        if config.WINEBOT_OPERATION_EVENT_LEVEL == "summary" and event in {"heartbeat", "phase"}:
+            return
+        # A recorder signal handler also writes events. Avoid reacquiring the
+        # same log lock if a signal arrives during a periodic append.
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {
+            signal.SIGTERM, signal.SIGINT, signal.SIGUSR1, signal.SIGUSR2,
+        })
+        try:
+            append_trace_event(path, {**context, "event": event, "phase": phase,
+                                     "timestamp_utc": get_iso_time(),
+                                     "timestamp_epoch_ms": time.time_ns() // 1_000_000})
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        if config.WINEBOT_OPERATION_EVENT_LEVEL == "debug":
+            logger.info("capture id=%s work_id=%s event=%s phase=%s", capture_id, context["work_id"], event, phase)
+
+    return emit
 
 
 def lock_file(f):
@@ -644,6 +682,8 @@ def cmd_start(args):
             manifest = SessionManifest.from_json(f.read())
 
     segment = args.segment
+    emit_capture = capture_event_writer(session_dir, manifest, segment)
+    emit_capture("admitted", "prepare_capture")
     output_file, events_path, vtt_path, ass_path, segment_manifest_path = segment_paths(
         session_dir, segment
     )
@@ -712,7 +752,12 @@ def cmd_start(args):
         if os.path.exists(ffmpeg_pid_path):
             os.remove(ffmpeg_pid_path)
 
-    start_part()
+    emit_capture("dispatched", "capture")
+    try:
+        start_part()
+    except Exception:
+        emit_capture("failed", "capture")
+        raise
 
     # Log start event
     append_event(
@@ -744,6 +789,7 @@ def cmd_start(args):
     def cleanup(signum, _frame):
         nonlocal paused
         logger.info("Received stop signal. Cleaning up...")
+        emit_capture("reconciliation_started", "finalize_capture")
         write_finalization_state(
             session_dir,
             "begin",
@@ -769,22 +815,28 @@ def cmd_start(args):
             events_path=events_path,
         )
 
-        if not paused:
-            stop_part()
-        finalize_recording(
-            session_dir=session_dir,
-            manifest=manifest,
-            display=args.display,
-            resolution=args.resolution,
-            fps=args.fps,
-            output_file=output_file,
-            events_path=events_path,
-            vtt_path=vtt_path,
-            ass_path=ass_path,
-            parts_file=parts_file,
-            segment=segment,
-        )
-        cleanup_runtime_files(session_dir, pid_file)
+        try:
+            if not paused:
+                stop_part()
+            finalize_recording(
+                session_dir=session_dir,
+                manifest=manifest,
+                display=args.display,
+                resolution=args.resolution,
+                fps=args.fps,
+                output_file=output_file,
+                events_path=events_path,
+                vtt_path=vtt_path,
+                ass_path=ass_path,
+                parts_file=parts_file,
+                segment=segment,
+            )
+            cleanup_runtime_files(session_dir, pid_file)
+        except Exception:
+            emit_capture("failed", "finalize_capture")
+            raise
+        emit_capture("reconciled", "finalize_capture")
+        emit_capture("completed", "finalize_capture")
 
         sys.exit(0)
 
@@ -807,6 +859,7 @@ def cmd_start(args):
         )
         write_state(session_dir, "paused")
         paused = True
+        emit_capture("phase", "paused")
 
     def handle_resume(_signum, _frame):
         nonlocal paused
@@ -826,6 +879,7 @@ def cmd_start(args):
             events_path=events_path,
         )
         paused = False
+        emit_capture("phase", "capture")
 
     signal.signal(signal.SIGTERM, cleanup)
     signal.signal(signal.SIGINT, cleanup)
@@ -833,8 +887,13 @@ def cmd_start(args):
     signal.signal(signal.SIGUSR2, handle_resume)
 
     logger.info("Recording active. Waiting for signal...")
+    interval = config.WINEBOT_OPERATION_HEARTBEAT_SECONDS
+    next_heartbeat = time.monotonic() + interval
     while True:
         time.sleep(1)
+        if interval and time.monotonic() >= next_heartbeat:
+            emit_capture("heartbeat", "paused" if paused else "capture")
+            next_heartbeat = time.monotonic() + interval
 
 
 def cmd_stop(args):
