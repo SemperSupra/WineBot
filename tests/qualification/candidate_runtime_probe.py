@@ -125,13 +125,23 @@ assert request("/input/key", READONLY, {"keys": "must-not-be-delivered"})[0] == 
 TARGET_NAMES = ("winebot-target-oracle.txt", "winebot-sibling-oracle.txt")
 
 
+def target_windows():
+    # /windows maps a failed X11 listing to an empty list. A retirement
+    # witness must distinguish successful absence from observation failure.
+    status, listing = request("/health/windows", READONLY)
+    assert status == 200 and isinstance(listing, dict) and listing["error"] is None
+    windows = listing["windows"]
+    assert isinstance(windows, list) and type(listing["count"]) is int and listing["count"] == len(windows)
+    assert all(isinstance(item, dict) and isinstance(item.get("title"), str)
+               and isinstance(item.get("id"), str) and item["id"].isdigit() for item in windows)
+    return windows
+
+
 def target_inventory():
-    status, listing = request("/windows", READONLY)
-    assert status == 200 and listing["count"] == len(listing["windows"])
-    ids = {name: {item["id"] for item in listing["windows"]
-                  if name in item.get("title", "") and isinstance(item.get("id"), str)
-                  and item["id"].isdigit()} for name in TARGET_NAMES}
-    assert all(ids.values()) and ids[TARGET_NAMES[0]].isdisjoint(ids[TARGET_NAMES[1]])
+    windows = target_windows()
+    ids = {name: {item["id"] for item in windows if item["title"].startswith(name)}
+           for name in TARGET_NAMES}
+    assert all(len(value) == 1 for value in ids.values()) and ids[TARGET_NAMES[0]].isdisjoint(ids[TARGET_NAMES[1]])
     return ids
 
 
@@ -212,8 +222,7 @@ if PHASE.startswith("target_"):
         target_lease(control)
         before = target_inventory()
         absent = "WineBot synthetic absent oracle 84"
-        status, listing = request("/windows", READONLY)
-        assert status == 200 and not any(absent in item.get("title", "") for item in listing["windows"])
+        assert not any(absent in item["title"] for item in target_windows())
         problems = False
         for backend in ("xdotool", "ahk"):
             time.sleep(0.5)
@@ -239,9 +248,7 @@ if PHASE.startswith("target_"):
             target_send(name, "alt+f4")
         deadline = time.monotonic() + 10
         while True:
-            status, listing = request("/windows", READONLY)
-            assert status == 200
-            if not any(name in item.get("title", "") for name in TARGET_NAMES for item in listing["windows"]):
+            if not any(name in item["title"] for name in TARGET_NAMES for item in target_windows()):
                 break
             assert time.monotonic() < deadline
             time.sleep(0.2)
