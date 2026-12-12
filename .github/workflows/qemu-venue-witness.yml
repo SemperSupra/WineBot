@@ -166,6 +166,7 @@ jobs:
           mkdir -p /var/lib/wb-wine-state/home /var/lib/wb-wine-state/prefix
           chown -R 1000:1000 /var/lib/wb-wine-state
           test ! -e /effect/wine-receipt
+          oom_before=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
           if docker run --name wb-wine-command --pull=never --network none --read-only \
             --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
             --memory 3g --pids-limit 512 \
@@ -188,7 +189,8 @@ jobs:
               done
               test "$ready" = 1
               echo WB_CMD_STAGE prefix
-              timeout -k 10s 600s wineboot -i
+              # TCG prefix initialization has a bounded, separate budget.
+              LC_ALL=C timeout --verbose -k 10s 900s wineboot -i
               echo WB_CMD_STAGE command
               timeout -k 10s 120s wine cmd /d /c "echo winebot-v2d>Z:\effect\wine-receipt"
               echo WB_CMD_STAGE server_stop
@@ -202,6 +204,19 @@ jobs:
             rc=$?
             # Project only exact fixed markers and classified status; no raw output.
             grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' /run/wb-wine-command.log || :
+            # Classify only exact GNU timeout diagnostics; never project raw text.
+            if grep -Fxq "timeout: sending signal TERM to command 'wineboot'" /run/wb-wine-command.log; then
+              echo WB_CMD_EXIT prefix_timeout_term
+            fi
+            if grep -Fxq "timeout: sending signal KILL to command 'wineboot'" /run/wb-wine-command.log; then
+              echo WB_CMD_EXIT prefix_timeout_kill
+            fi
+            oom_after=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
+            if test -n "$oom_before" && test -n "$oom_after"; then
+              if test "$oom_after" -gt "$oom_before"; then echo WB_CMD_EXIT guest_oom_delta; fi
+            else
+              echo WB_CMD_EXIT guest_oom_unknown
+            fi
             case "$rc" in
               124) echo WB_CMD_EXIT timeout ;;
               125) echo WB_CMD_EXIT docker_error ;;

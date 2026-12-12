@@ -227,7 +227,8 @@ COMMAND_DIAGNOSTICS = {
         "version", "display", "prefix", "command", "server_stop", "server_wait",
         "complete", "container_returned", "effect_check", "retirement")),
     *("WB_CMD_EXIT " + reason for reason in (
-        "timeout", "docker_error", "exec_error", "killed", "other", "oom")),
+        "timeout", "docker_error", "exec_error", "killed", "other", "oom",
+        "prefix_timeout_term", "prefix_timeout_kill", "guest_oom_delta", "guest_oom_unknown")),
 }
 WINE_EFFECT = b"winebot-v2d\r\n"
 
@@ -297,7 +298,12 @@ def self_test():
     require(failure_diagnostics(b"WB_CMD_STAGE prefix\r\nWB_CMD_EXIT timeout\r\n")
             == ["WB_CMD_EXIT timeout", "WB_CMD_STAGE prefix"])
     require(failure_diagnostics(b"WB_CMD_EXIT arbitrary\nWB_CMD_STAGE prefix extra\n") == [])
-    print("WB_ENGINE_SELF_TEST positive=9 negative=17 scope=synthetic shell_parse=required")
+    require(failure_diagnostics(b"WB_CMD_EXIT prefix_timeout_term\r\n"
+                                b"WB_CMD_EXIT prefix_timeout_kill\r\nWB_CMD_EXIT guest_oom_delta\r\n")
+            == ["WB_CMD_EXIT guest_oom_delta", "WB_CMD_EXIT prefix_timeout_kill",
+                "WB_CMD_EXIT prefix_timeout_term"])
+    require(failure_diagnostics(b"WB_CMD_EXIT guest_oom_unknown extra\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=10 negative=18 scope=synthetic shell_parse=required")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None):
