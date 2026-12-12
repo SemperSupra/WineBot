@@ -337,3 +337,45 @@ def test_xdotool_delivery_mode_not_silently_changed(window_id, expected):
         )
     assert result["ok"] is True
     command.assert_awaited_once_with(expected, timeout=2)
+
+
+@pytest.mark.parametrize("title,window_id,error", [
+    ("", None, "ahk_target_invalid"),
+    ("  ", None, "ahk_target_invalid"),
+    ("bad\nselector", None, "ahk_target_invalid"),
+    ("bad\rselector", None, "ahk_target_invalid"),
+    ("bad\0selector", None, "ahk_target_invalid"),
+    ("bad\x7fselector", None, "ahk_target_invalid"),
+    ("a" * 1025, None, "ahk_target_invalid"),
+    (None, "12345", "ahk_native_title_required"),
+])
+def test_ahk_invalid_target_does_not_dispatch(tmp_path, title, window_id, error):
+    import asyncio
+
+    from api.routers.input import _send_keys
+
+    with patch("api.routers.input.safe_command") as command:
+        result = asyncio.run(_send_keys("z", window_id, title, "ahk", str(tmp_path), 2))
+    assert result["ok"] is False
+    assert result["error"] == error
+    command.assert_not_called()
+    assert not (tmp_path / "scripts").exists()
+
+
+@pytest.mark.parametrize("title", ["Notepad, ahk_id 123", r"bad\nselector"])
+def test_ahk_target_refusal_and_literal_binding(tmp_path, title):
+    import asyncio
+
+    from api.routers.input import _send_keys
+    with patch("api.routers.input.safe_command", return_value={"ok": False, "exit_code": 42}) as command, patch(
+        "api.routers.input.to_wine_path", side_effect=lambda path: path
+    ):
+        result = asyncio.run(_send_keys("z", "12345", title, "ahk", str(tmp_path), 2))
+    assert result == {"ok": False, "backend": "ahk", "error": "ahk_target_unresolved_or_inactive", "stderr": ""}
+    command.assert_called_once()
+    script = next((tmp_path / "scripts").glob("*.ahk")).read_text(encoding="utf-8")
+    assert title not in script
+    assert "requested := " + " . ".join(f"Chr({ord(char)})" for char in title) in script
+    assert "WinWaitActive, ahk_id %target%,, 2" in script
+    assert script.index("if (ErrorLevel)") < script.index("Send, z")
+    assert script.index('if (!WinActive("ahk_id " . target))') < script.index("Send, z")

@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+# Host-side launcher. Never run this inside the Wine workload or mount its
+# private control directory/docker socket into that workload.
+set -euo pipefail
+umask 077
+usage() {
+  cat <<'EOF'
+WineBot prebuilt disposable runtime (Linux amd64, Linux VM or WSL2 Docker host)
+
+Usage: scripts/bin/winebot-runtime start|stop|status|credentials [options]
+  --name NAME          Instance name (default: desktop)
+  --image REF@sha256:DIGEST  Exact qualified registry image
+  --local-image sha256:ID    Exact locally built image, never pulled
+  --source-revision SHA      Required with --local-image
+  --mode runtime|instrumented  Must match the selected image (default: runtime)
+  --visual human|cv    Human 144 DPI or reproducible CV 96 DPI (default: human)
+  --api-port PORT      Loopback API/dashboard port (default: 8000)
+  --viewer-port PORT   Loopback noVNC port (default: 6080)
+
+Start pulls a registry image or verifies an explicit local image, then creates
+private credentials and separate named
+state volumes, then waits for health. Stop preserves every state volume.
+Use a NEW name for independent disposable experiments. No command deletes data.
+The credentials command prints this instance's secrets only to your terminal.
+This host launcher serializes local administration; it is not a guest-accessible
+security authority or a claim of hostile-workload isolation.
+EOF
+}
+fail() { printf 'WINEBOT_RUNTIME stage=%s\n' "$1" >&2; exit 2; }
+[[ ${1:-} != --help && ${1:-} != -h ]] || { usage; exit 0; }
+action=${1:-}; shift || true
+case "$action" in start|stop|status|credentials) ;; *) usage >&2; exit 2 ;; esac
+name=desktop
+image=${WINEBOT_RUNTIME_IMAGE:-}
+mode=${WINEBOT_RUNTIME_MODE:-runtime}
+visual=human
+mode_requested=0
+image_requested=0
+local_requested=0
+source_revision=""
+unset WINEBOT_LOCAL_SOURCE_REVISION
+visual_requested=0
+api_port_requested=0
+viewer_port_requested=0
+api_port=${WINEBOT_API_PORT:-8000}
+viewer_port=${WINEBOT_VIEWER_PORT:-6080}
+while (($#)); do
+  (($# >= 2)) || fail missing_option_value
+  case "$1" in
+    --name) name=$2 ;;
+    --image) [[ $image_requested == 0 ]] || fail conflicting_image_options; image=$2; image_requested=1 ;;
+    --local-image) [[ $image_requested == 0 ]] || fail conflicting_image_options; image=$2; image_requested=1; local_requested=1 ;;
+    --source-revision) source_revision=$2 ;;
+    --mode) mode=$2; mode_requested=1 ;;
+    --visual) visual=$2; visual_requested=1 ;;
+    --api-port) api_port=$2; api_port_requested=1 ;;
+    --viewer-port) viewer_port=$2; viewer_port_requested=1 ;;
+    *) fail unknown_option ;;
+  esac
+  shift 2
+done
+[[ $name =~ ^[a-z][a-z0-9-]{1,39}$ ]] || fail invalid_instance_name
+if [[ $local_requested == 1 ]]; then
+  [[ $action == start && $image =~ ^sha256:[0-9a-f]{64}$ ]] || fail local_image_id_required
+  [[ $source_revision =~ ^[0-9a-f]{40}$ ]] || fail local_source_revision_required
+else
+  [[ -z $source_revision ]] || fail local_image_option_required
+  [[ ! $image =~ ^sha256: ]] || fail local_image_option_required
+fi
+case "$mode" in runtime|instrumented) ;; *) fail invalid_mode ;; esac
+case "$visual" in human) dpi=144 ;; cv) dpi=96 ;; *) fail invalid_visual_profile ;; esac
+for port in "$api_port" "$viewer_port"; do
+  [[ $port =~ ^[0-9]{2,5}$ ]] && ((10#$port >= 1024 && 10#$port <= 65535)) || fail invalid_port
+done
+[[ $api_port != "$viewer_port" ]] || fail duplicate_port
+script_dir=$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd "$script_dir/../.." && pwd)
+compose_file="$repo_root/compose/disposable.yml"
+[[ -f $compose_file ]] || fail compose_unavailable
+state_base=${XDG_STATE_HOME:-"$HOME/.local/state"}
+control_dir="$state_base/winebot/$name"
+[[ ! -L $state_base && ! -L $state_base/winebot && ! -L $control_dir ]] || fail control_symlink
+mkdir -p "$control_dir"
+[[ $(stat -c %u "$control_dir") == "$(id -u)" ]] || fail control_owner
+chmod 700 "$control_dir"
+env_file="$control_dir/runtime.env"
+[[ ! -L $env_file && ! -L $control_dir/operation.lock ]] || fail control_symlink
+command -v flock >/dev/null || fail host_flock_unavailable
+exec 9>"$control_dir/operation.lock"
+# STOP must not wait behind a pull, readiness wait, or crashed local caller.
+local_start_active=0
+if [[ $action == stop ]]; then
+  # Remember an in-flight start even before its daemon reservation exists.
+  # Keep the lock if available; never wait behind an active administrator.
+  flock -n 9 || local_start_active=1
+else
+  flock -n 9 || fail operation_in_progress
+fi
+control_location=$(printf '%s\n' "$(cd -P "$control_dir" && pwd)" | sha256sum | cut -d ' ' -f 1)
+private_stop="$control_dir/stop.requested"
+private_block="$control_dir/admission.blocked"
+[[ ! -L $private_stop && ! -L $private_block ]] || fail control_symlink
+latch_private() {
+  local path=$1
+  mkdir -m 700 "$path" 2>/dev/null || [[ -d $path && ! -L $path ]] || return 1
+  timeout -k 2s 5s sync "$control_dir" >/dev/null 2>&1
+}
+private_stop_failed=0
+if [[ $action == stop ]]; then
+  latch_private "$private_stop" || private_stop_failed=1
+fi
+
+if [[ $action == start && ! -e $env_file ]]; then
+  if [[ $local_requested == 0 ]]; then
+    [[ $image =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+  fi
+  token() { od -An -N24 -tx1 /dev/urandom | tr -d ' \n'; }
+  temporary=$(mktemp "$control_dir/runtime.env.XXXXXX")
+  {
+    printf 'WINEBOT_RUNTIME_IMAGE=%s\nWINEBOT_RUNTIME_MODE=%s\n' "$image" "$mode"
+    if [[ $local_requested == 1 ]]; then
+      printf 'WINEBOT_LOCAL_SOURCE_REVISION=%s\n' "$source_revision"
+    fi
+    printf 'WINEBOT_PROJECT_NAME=winebot-%s\nWINEBOT_OWNER_ID=%s\n' "$name" "$(token)"
+    printf 'WINEBOT_DPI=%s\nWINEBOT_API_PORT=%s\nWINEBOT_VIEWER_PORT=%s\n' "$dpi" "$api_port" "$viewer_port"
+    printf 'WINEBOT_API_TOKEN=%s\nWINEBOT_API_READONLY_TOKEN=%s\nWINEBOT_VNC_PASSWORD=%s\n' "$(token)" "$(token)" "$(token)"
+    for suffix in PREFIX HOME CONFIG USERDATA ARTIFACT SHARED; do
+      printf 'WINEBOT_%s_VOLUME=winebot-%s-%s\n' "$suffix" "$name" "${suffix,,}"
+    done
+  } >"$temporary"
+  chmod 600 "$temporary"
+  mv "$temporary" "$env_file"
+fi
+[[ -f $env_file && ! -L $env_file && $(stat -c %u "$env_file") == "$(id -u)" && $(stat -c %a "$env_file") == 600 ]] || fail credentials_unavailable
+if [[ $action == credentials ]]; then
+  cat "$env_file"
+  exit 0
+fi
+# Read data, never source a shell program from a mutable environment file.
+requested_image=$image
+while IFS= read -r line; do
+  [[ $line =~ ^WINEBOT_[A-Z_]+=[a-zA-Z0-9_./:@-]+$ ]] || fail invalid_private_configuration
+  export "$line"
+done <"$env_file"
+if [[ $action == start && -n $requested_image && $requested_image != "$WINEBOT_RUNTIME_IMAGE" ]]; then
+  fail image_change_requires_new_instance
+fi
+if [[ $action == start ]]; then
+  [[ $mode_requested == 0 || $mode == "$WINEBOT_RUNTIME_MODE" ]] || fail mode_change_requires_new_instance
+  [[ $visual_requested == 0 || $dpi == "$WINEBOT_DPI" ]] || fail visual_change_requires_new_instance
+  [[ $api_port_requested == 0 || $api_port == "$WINEBOT_API_PORT" ]] || fail port_change_requires_new_instance
+  [[ $viewer_port_requested == 0 || $viewer_port == "$WINEBOT_VIEWER_PORT" ]] || fail port_change_requires_new_instance
+fi
+local_image=0
+if [[ $WINEBOT_RUNTIME_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  local_image=1
+  [[ ${WINEBOT_LOCAL_SOURCE_REVISION:-} =~ ^[0-9a-f]{40}$ ]] || fail local_source_revision_required
+  [[ $local_requested == 0 || $source_revision == "$WINEBOT_LOCAL_SOURCE_REVISION" ]] || fail source_change_requires_new_instance
+else
+  [[ $WINEBOT_RUNTIME_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]] || fail image_digest_required
+  [[ -z ${WINEBOT_LOCAL_SOURCE_REVISION:-} ]] || fail unexpected_local_source_revision
+fi
+[[ ${WINEBOT_OWNER_ID:-} =~ ^[0-9a-f]{48}$ && $WINEBOT_PROJECT_NAME == "winebot-$name" ]] || fail control_binding_unavailable
+for suffix in PREFIX HOME CONFIG USERDATA ARTIFACT SHARED; do
+  variable="WINEBOT_${suffix}_VOLUME"
+  [[ ${!variable} == "$WINEBOT_PROJECT_NAME-${suffix,,}" ]] || fail volume_binding_mismatch
+done
+command -v docker >/dev/null || fail docker_unavailable
+docker compose version >/dev/null 2>&1 || fail compose_unavailable
+compose=(docker compose --env-file "$env_file" -f "$compose_file")
+
+# These never-started containers reserve names in the same Docker daemon as
+# the workload. They hold no data or secret mounts and grant no guest authority.
+# Owner survives clean stop. Unknown/stale operation reservations are not stolen.
+provider() { timeout -k 5s 30s docker "$@"; }
+marker_id=""
+marker_name() { printf '%s-control-%s' "$WINEBOT_PROJECT_NAME" "$1"; }
+load_marker() {
+  local kind=$1 found metadata
+  marker_id=""
+  found=$(provider ps -aq --no-trunc --filter "name=^/$(marker_name "$kind")$" 2>/dev/null) || return 2
+  [[ -n $found ]] || return 1
+  [[ $found =~ ^[0-9a-f]{64}$ ]] || return 2
+  metadata=$(provider inspect --format '{{index .Config.Labels "io.winebot.control.owner"}} {{index .Config.Labels "io.winebot.control.kind"}} {{index .Config.Labels "io.winebot.control.project"}} {{index .Config.Labels "io.winebot.control.location"}} {{.State.Running}}' "$found" 2>/dev/null) || return 2
+  [[ $metadata == "$WINEBOT_OWNER_ID $kind $WINEBOT_PROJECT_NAME $control_location false" ]] || return 3
+  marker_id=$found
+}
+create_marker() {
+  local kind=$1
+  provider create --pull never --name "$(marker_name "$kind")" \
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --label "io.winebot.control.owner=$WINEBOT_OWNER_ID" \
+    --label "io.winebot.control.kind=$kind" \
+    --label "io.winebot.control.project=$WINEBOT_PROJECT_NAME" \
+    --label "io.winebot.control.location=$control_location" \
+    --entrypoint /bin/true "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null
+}
+project_inventory() {
+  provider ps -aq --no-trunc --filter "label=com.docker.compose.project=$WINEBOT_PROJECT_NAME" 2>/dev/null
+}
+require_owner() {
+  local rc existing
+  if load_marker owner; then return 0; else rc=$?; fi
+  [[ $rc == 1 ]] || fail owner_mismatch
+  [[ $action == start ]] || return 1
+  existing=$(project_inventory) || fail project_inventory_unavailable
+  [[ -z $existing ]] || fail unowned_project_present
+  create_marker owner >/dev/null || true
+  load_marker owner || fail owner_mismatch
+}
+# Owner reservation is a daemon-retained immutable image witness, not a
+# generation fence or protection against another privileged Docker admin.
+owner_image_identity() {
+  local actual
+  actual=$(provider inspect --format '{{.Image}}' "$marker_id" 2>/dev/null) || return 1
+  [[ $actual =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$actual"
+}
+admission_open() {
+  local rc
+  [[ ! -e $private_stop && ! -e $private_block ]] || return 1
+  if load_marker stop; then return 1; else rc=$?; fi
+  [[ $rc == 1 ]]
+}
+block_admission() {
+  latch_private "$private_block" || true
+}
+# Only exact CIDs from the bound project, known service set and pinned image
+# are eligible. A failed guest command must never suppress engine termination.
+# STOP retains the exact daemon reservation IDs throughout this invocation.
+# These checks are continuity witnesses, not a protected kernel generation fence.
+verify_stop_authority() {
+  [[ $action == stop ]] || return 0
+  load_marker owner && [[ $marker_id == "$stop_owner_id" ]] &&
+    [[ $(owner_image_identity) == "$scope_image_id" ]] || return 1
+  if [[ -n $stop_reservation_id ]]; then
+    load_marker stop && [[ $marker_id == "$stop_reservation_id" ]] &&
+      [[ $(owner_image_identity) == "$scope_image_id" ]] || return 1
+  fi
+}
+guard_stop_authority() {
+  if ! verify_stop_authority; then
+    termination_failed=1
+    block_admission
+    return 1
+  fi
+}
+quiesce_failed=0
+termination_failed=0
+terminate_project() {
+  local inventory cid identity running remaining
+  inventory=$(project_inventory) || { termination_failed=1; return 1; }
+  guard_stop_authority || return 1
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    guard_stop_authority || return 1
+    if [[ ! $cid =~ ^[0-9a-f]{64}$ ]]; then termination_failed=1; continue; fi
+    identity=$(provider inspect --format '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || { termination_failed=1; continue; }
+    case "$identity" in
+      "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+      *) termination_failed=1; continue ;;
+    esac
+    running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
+    if [[ $running != false ]]; then
+      if [[ $running == true && $identity == *' winebot' ]]; then
+        timeout -k 5s 15s docker exec "$cid" sh -c 'wineserver -k && wineserver -w' >/dev/null 2>&1 || quiesce_failed=1
+      fi
+      guard_stop_authority || return 1
+      timeout -k 5s 20s docker stop --time 5 "$cid" >/dev/null 2>&1 || true
+      running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
+      if [[ $running != false ]]; then
+        guard_stop_authority || return 1
+        timeout -k 5s 10s docker kill "$cid" >/dev/null 2>&1 || true
+        running=$(provider inspect --format '{{.State.Running}}' "$cid" 2>/dev/null) || running=unknown
+      fi
+      [[ $running == false ]] || termination_failed=1
+    fi
+  done <<<"$inventory"
+  # Do not let broad Compose cleanup hide an unverified foreign or live CID.
+  [[ $termination_failed == 0 ]] || return 1
+  guard_stop_authority || return 1
+  timeout -k 5s 30s "${compose[@]}" down --timeout 10 >/dev/null 2>&1 || { termination_failed=1; return 1; }
+  remaining=$(project_inventory) || { termination_failed=1; return 1; }
+  [[ -z $remaining ]] || { termination_failed=1; return 1; }
+}
+
+# A successful Compose return is not an independent engine effect receipt.
+# Verify the actual image ID, not only the requested Config.Image string.
+# Unknown scope stays blocked; do not use a broad cleanup against it.
+verify_started_project() {
+  local inventory cid identity actual project service running health exit_code
+  local -A seen=()
+  inventory=$(project_inventory) || return 1
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || return 1
+    identity=$(provider inspect --format '{{.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{.State.ExitCode}}' "$cid" 2>/dev/null) || return 1
+    read -r actual project service running health exit_code <<<"$identity"
+    [[ $actual == "$resolved_image_id" && $project == "$WINEBOT_PROJECT_NAME" ]] || return 1
+    case "$service:$running:$health:$exit_code" in
+      winebot:true:healthy:0|ingress:true:healthy:0|state-init:false:none:0) ;;
+      *) return 1 ;;
+    esac
+    [[ -z ${seen[$service]:-} ]] || return 1
+    seen[$service]=1
+  done <<<"$inventory"
+  [[ ${seen[winebot]:-} == 1 && ${seen[ingress]:-} == 1 && ${seen[state-init]:-} == 1 ]]
+}
+
+if [[ $action == start ]]; then
+  [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
+  if [[ $local_image == 1 ]]; then
+    actual_identity=$(provider image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null) || fail local_image_unavailable
+    [[ $actual_identity == "$WINEBOT_RUNTIME_IMAGE $WINEBOT_LOCAL_SOURCE_REVISION" ]] || fail local_image_identity_mismatch
+  else
+    timeout -k 5s 300s docker pull "$WINEBOT_RUNTIME_IMAGE" >/dev/null || fail image_pull_failed
+  fi
+  actual_mode=$(provider image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$WINEBOT_RUNTIME_IMAGE" | sed -n 's/^WINEBOT_RUNTIME_MODE=//p')
+  [[ $actual_mode == "$WINEBOT_RUNTIME_MODE" ]] || fail image_mode_mismatch
+  resolved_image_id=$(provider image inspect --format '{{.Id}}' "$WINEBOT_RUNTIME_IMAGE" 2>/dev/null) || fail image_id_unavailable
+  [[ $resolved_image_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail image_id_invalid
+  if [[ $local_image == 1 ]]; then
+    [[ $resolved_image_id == "$WINEBOT_RUNTIME_IMAGE" ]] || fail local_image_identity_mismatch
+  fi
+  if [[ $local_image == 1 ]]; then
+    # This checks identity, not independent source provenance.
+    version=$(provider run --rm --pull never --network none --read-only --cap-drop ALL \
+      --security-opt no-new-privileges --user 1000:1000 --pids-limit 32 --memory 128m \
+      --entrypoint wine "$WINEBOT_RUNTIME_IMAGE" --version 2>/dev/null) || fail local_wine_version_unavailable
+    [[ $version =~ ^wine-([0-9]{1,3})\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]] || fail local_wine_version_invalid
+    ((10#${BASH_REMATCH[1]} >= 11)) || fail local_wine_version_floor
+  fi
+  [[ ! -e $private_stop && ! -e $private_block ]] || fail admission_blocked
+  require_owner || fail control_owner_unavailable
+  owner_reservation_id=$marker_id
+  scope_image_id=$(owner_image_identity) || fail owner_image_identity_unknown
+  [[ $scope_image_id == "$resolved_image_id" ]] || fail owner_image_identity_mismatch
+  operation_id=$(create_marker operation) || fail operation_reserved_or_unknown
+  [[ $operation_id =~ ^[0-9a-f]{64}$ ]] || fail operation_reservation_unknown
+  release_operation=1
+  finish_operation() {
+    local rc=$?
+    trap - EXIT
+    if [[ $release_operation == 1 ]]; then
+      provider rm "$operation_id" >/dev/null 2>&1 || { block_admission; rc=2; }
+    else
+      block_admission
+    fi
+    exit "$rc"
+  }
+  trap finish_operation EXIT
+  # The exact daemon IDs are continuity witnesses, not atomic fences against
+  # privileged engine administrators. Never adopt a replacement reservation.
+  verify_reservations() {
+    load_marker owner && [[ $marker_id == "$owner_reservation_id" ]] &&
+      [[ $(owner_image_identity) == "$scope_image_id" ]] &&
+      load_marker operation && [[ $marker_id == "$operation_id" ]] &&
+      [[ $(owner_image_identity) == "$scope_image_id" ]]
+  }
+  require_reservations() {
+    if ! verify_reservations; then
+      release_operation=0
+      block_admission
+      fail reservation_continuity_unknown_restart_blocked
+    fi
+  }
+  require_reservations
+  admission_open || fail admission_blocked
+  # Compose must not adopt a same-project container from an unexpected image
+  # or service. Validate exact identities before submitting any new workload.
+  existing=$(project_inventory) || fail project_inventory_unavailable
+  declare -A admitted_cids=() admitted_services=()
+  while IFS= read -r cid; do
+    [[ -n $cid ]] || continue
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || fail project_identity_unknown
+    identity=$(provider inspect --format '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$cid" 2>/dev/null) || fail project_identity_unknown
+    case "$identity" in
+      "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+      *) fail project_identity_mismatch ;;
+    esac
+    # Compose must not adopt a duplicate known service even if both CIDs
+    # have the expected image and project labels. Refuse before touching volumes.
+    service=${identity##* }
+    [[ -z ${admitted_services[$service]:-} ]] || fail project_service_duplicate
+    admitted_services[$service]=1
+    admitted_cids[$cid]=1
+  done <<<"$existing"
+  declare -A mounts=()
+  for variable in WINEBOT_PREFIX_VOLUME WINEBOT_HOME_VOLUME WINEBOT_CONFIG_VOLUME WINEBOT_USERDATA_VOLUME WINEBOT_ARTIFACT_VOLUME WINEBOT_SHARED_VOLUME; do
+    admission_open || fail admission_blocked
+    volume=${!variable}
+    provider volume inspect "$volume" >/dev/null 2>&1 || provider volume create "$volume" >/dev/null
+    driver=$(provider volume inspect --format '{{.Driver}}' "$volume")
+    options=$(provider volume inspect --format '{{json .Options}}' "$volume")
+    mount=$(provider volume inspect --format '{{.Mountpoint}}' "$volume")
+    [[ $driver == local && ( $options == null || $options == '{}' ) && $mount == /* && $mount != / && -z ${mounts[$mount]:-} ]] || fail volume_alias_or_driver
+    mounts[$mount]=1
+    inventory=$(provider ps -aq --no-trunc --filter "volume=$volume") || fail volume_user_inventory_unavailable
+    while IFS= read -r container; do
+      [[ -n $container ]] || continue
+      [[ $container =~ ^[0-9a-f]{64}$ ]] || fail volume_user_identity_unknown
+      identity=$(provider inspect --format '{{.Image}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}}' "$container" 2>/dev/null) || fail volume_user_identity_unknown
+      case "$identity" in
+        "$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME winebot"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME ingress"|"$scope_image_id $WINEBOT_RUNTIME_IMAGE $WINEBOT_PROJECT_NAME state-init") ;;
+        *) fail foreign_volume_user ;;
+      esac
+      [[ ${admitted_cids[$container]:-} == 1 ]] || fail volume_user_not_preflighted
+    done <<<"$inventory"
+  done
+  require_reservations
+  admission_open || fail admission_blocked
+  # Once submitted, a crash/error may leave external effects. Retain the
+  # reservation and block automatic replay rather than guessing completion.
+  release_operation=0
+  up_options=()
+  if [[ $local_image == 1 ]]; then up_options=(--pull never --no-build); fi
+  if ! "${compose[@]}" up "${up_options[@]}" -d --wait --wait-timeout 360; then
+    block_admission
+    require_reservations
+    terminate_project || true
+    fail runtime_start_failed
+  fi
+  require_reservations
+  if ! admission_open; then
+    block_admission
+    terminate_project || true
+    fail start_interrupted_restart_blocked
+  fi
+  if ! verify_started_project; then
+    block_admission
+    fail started_scope_unknown_restart_blocked
+  fi
+  require_reservations
+  if ! admission_open; then
+    block_admission
+    terminate_project || true
+    fail start_interrupted_restart_blocked
+  fi
+  release_operation=1
+  provider rm "$operation_id" >/dev/null 2>&1 || { release_operation=0; fail operation_release_unknown; }
+  trap - EXIT
+  printf 'WineBot ready: http://127.0.0.1:%s/ui\n' "$WINEBOT_API_PORT"
+  printf 'Credential file: %s\n' "$env_file"
+elif [[ $action == stop ]]; then
+  if ! require_owner; then
+    # A first start may still be pulling its image. The private request
+    # already prevents its later admission; no ownership is fabricated.
+    block_admission
+    fail stop_owner_unavailable_admission_blocked
+  fi
+  # Resolve the original immutable scope from the owner reservation, not
+  # from a newly pulled or re-tagged image. No image pull during STOP.
+  stop_owner_id=$marker_id
+  scope_image_id=$(owner_image_identity) || { block_admission; fail owner_image_identity_unknown; }
+  if [[ $local_image == 1 && $scope_image_id != "$WINEBOT_RUNTIME_IMAGE" ]]; then
+    block_admission
+    fail owner_image_identity_mismatch
+  fi
+  stop_marker_failed=0
+  if ! load_marker stop; then
+    create_marker stop >/dev/null || true
+    load_marker stop || stop_marker_failed=1
+  fi
+  stop_reservation_id=$marker_id
+  start_active=$local_start_active
+  if load_marker operation; then start_active=1; else [[ $? == 1 ]] || start_active=1; fi
+  terminate_project || true
+  if load_marker operation; then start_active=1; else [[ $? == 1 ]] || start_active=1; fi
+  if [[ $termination_failed != 0 ]]; then
+    block_admission
+    fail termination_unknown_restart_blocked
+  fi
+  if [[ $stop_marker_failed != 0 || $private_stop_failed != 0 ]]; then
+    block_admission
+    fail stop_latch_unknown_restart_blocked
+  fi
+  if [[ $start_active != 0 ]]; then
+    block_admission
+    fail stop_pending_start_restart_blocked
+  fi
+  if [[ $quiesce_failed != 0 ]]; then
+    block_admission
+    fail stopped_unclean_restart_blocked
+  fi
+  # Only a clean stop with no active/ambiguous dispatch permits normal restart.
+  # A preexisting dirty marker is sticky and has no automatic recovery path.
+  [[ ! -e $private_block ]] || fail stopped_admission_remains_blocked
+  if [[ -z $stop_reservation_id ]] || ! verify_stop_authority; then
+    block_admission
+    fail stop_receipt_unknown
+  fi
+  provider rm "$stop_reservation_id" >/dev/null 2>&1 || { block_admission; fail stop_release_unknown; }
+  rmdir "$private_stop" || { block_admission; fail stop_release_unknown; }
+  echo 'WineBot stopped; all external state volumes retained.'
+else
+  require_owner || fail control_owner_unavailable
+  "${compose[@]}" ps
+fi

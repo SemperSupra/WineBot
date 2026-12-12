@@ -1,5 +1,6 @@
-# Pinned to digest-based Debian Trixie base published by .github/workflows/base-image.yml.
-ARG BASE_IMAGE=ghcr.io/sempersupra/winebot-base:base-2026-05-04
+# Build the pinned Wine 11 recipe with scripts/ci/build-wine11-base.sh, or
+# supply a qualified immutable registry digest. Never fall back to Wine 10.
+ARG BASE_IMAGE=winebot-base:wine11-ci
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG SOURCE_REPO="https://github.com/SemperSupra/WineBot"
@@ -46,6 +47,7 @@ RUN bash /download_tool.sh "WinInspect" \
 FROM ${BASE_IMAGE} AS base-system
 ARG BASE_IMAGE
 ENV DEBIAN_FRONTEND=noninteractive
+RUN wine --version | grep -Eq '^wine-(1[1-9]|[2-9][0-9]|[1-9][0-9]{2})[.]'
 
 # Common Setup (Structure & User) - Ensure winebot user exists with correct UID
 RUN id -u winebot >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash winebot \
@@ -89,6 +91,13 @@ RUN pip3 install --break-system-packages --no-cache-dir -r /tmp/requirements-rel
 
 # --- Stage 2.6: Base Logic (Code Foundation) ---
 FROM base-core AS base-logic
+# Headless GUI tests still need a real window manager and its menu. Keep this
+# dependency explicit instead of inheriting accidental contents of an old base.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openbox tint2 x11-xserver-utils \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY docker/openbox/ /etc/xdg/openbox/
+COPY docker/tint2/tint2rc /etc/xdg/tint2/tint2rc
 # Copy application code
 COPY automation /automation
 COPY scripts /scripts
@@ -137,9 +146,10 @@ RUN mkdir -p /opt/winebot/hooks && \
     x86_64-w64-mingw32-gcc -shared -o /opt/winebot/hooks/shell32_64.dll /tmp/shell32_hook.c -nostartfiles -lkernel32 -luser32 -lshell32 -lole32 && \
     i686-w64-mingw32-gcc -shared -o /opt/winebot/hooks/shell32_32.dll /tmp/shell32_hook.c -nostartfiles -lkernel32 -luser32 -lshell32 -lole32
 
-# --- Stage 2.7: Base Ready (Standard foundation with prefix) ---
+# --- Stage 2.7: Base Ready (Standard tooling foundation) ---
 FROM base-logic AS base-ready
-# Prefix template is already present in /opt/winebot/prefix-template from the BASE_IMAGE
+# Prefix initialization uses writable runtime state unless a supplied base
+# explicitly includes the optional prefix template.
 COPY --from=hook-dll-builder /opt/winebot/hooks /opt/winebot/hooks
 
 # --- Stage 3: Base Interactive ---
@@ -226,4 +236,86 @@ LABEL io.winebot.version="0.9.8" \
       org.opencontainers.image.source="${SOURCE_REPO}"
 ENTRYPOINT ["/entrypoint.sh"]
 
-# Cache bust: Sun Feb 15 2026 14:00:00
+# Wine 11 disposable products. Supply the lean `runtime` target from
+# docker/base.Dockerfile as BASE_IMAGE. These targets never inherit base-core,
+# whose legacy WinInspect v0.4.4 payload is incompatible with the new adapter.
+# AHK remains a small shared input actuator: Wine keyboard delivery uses it.
+FROM base-system AS candidate-common
+ARG VCS_REF
+ARG BUILD_DATE
+ARG SOURCE_REPO
+COPY --from=builder-ahk /opt/winebot/windows-tools/AutoHotkey /opt/winebot/windows-tools/AutoHotkey
+COPY windows-tools/wrappers/ahk /usr/local/bin/ahk
+COPY requirements/requirements-rel.txt /tmp/requirements-rel.txt
+RUN pip3 install --break-system-packages --no-cache-dir -r /tmp/requirements-rel.txt \
+    && rm /tmp/requirements-rel.txt \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+      openbox x11vnc novnc websockify tint2 x11-xserver-utils fonts-noto-core \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY automation /automation
+COPY scripts /scripts
+COPY --chmod=0555 rdte/protected-control/held_state_init.py /scripts/layers/held-state-init.py
+COPY api /api
+COPY docker/entrypoint.sh /entrypoint.sh
+COPY docker/openbox/ /etc/xdg/openbox/
+COPY docker/tint2/tint2rc /etc/xdg/tint2/tint2rc
+COPY VERSION /VERSION
+RUN mkdir -p /opt/winebot/app-payload /apps \
+    && touch /opt/winebot/app-payload/.gitkeep /apps/.gitkeep \
+    && cd /opt/winebot/app-payload \
+    && sha256sum ./.gitkeep > /opt/winebot/app-manifest.sha256 \
+    && sha256sum /opt/winebot/app-manifest.sha256 | cut -c 1-64 \
+       > /apps/.winebot-app-content-sha256
+RUN chmod +x /usr/local/bin/ahk /entrypoint.sh \
+    && find /automation /scripts -type f -name '*.sh' -exec chmod +x {} + \
+    && find /automation /scripts -type f -name '*.py' -exec chmod +x {} + \
+    && test ! -d /opt/winebot/prefix-template \
+    && test ! -d /opt/winebot/windows-tools/WinSpy \
+    && test ! -d /opt/winebot/windows-tools/AutoIt \
+    && test ! -d /opt/winebot/windows-tools/Python
+ENV WINEPREFIX=/wineprefix \
+    DISPLAY=:99 \
+    SCREEN=1280x720x24 \
+    MODE=interactive \
+    INIT_PREFIX=1 \
+    ENABLE_API=1 \
+    ENABLE_VNC=1 \
+    VNC_PORT=5900 \
+    NOVNC_PORT=6080 \
+    BUILD_INTENT=rel \
+    WINEBOT_STATE_MODEL=layered \
+    WINEBOT_SOURCE_REVISION=${VCS_REF} \
+    WINEBOT_RELEASE_CHANNEL=candidate \
+    WINEBOT_COMMAND_TIMEOUT=5 \
+    WINEBOT_WININSPECT_ENABLED=0 \
+    WINEBOT_RECORD=0 \
+    WINEBOT_INPUT_TRACE=0 \
+    WINEBOT_INPUT_TRACE_WINDOWS=0 \
+    WINEBOT_INPUT_TRACE_NETWORK=0
+LABEL org.opencontainers.image.source="${SOURCE_REPO}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      io.winebot.build_intent="rel" \
+      io.winebot.release_channel="candidate" \
+      io.winebot.wine.minimum_major="11"
+WORKDIR /
+EXPOSE 8000 6080
+USER 1000:1000
+ENTRYPOINT ["/entrypoint.sh"]
+
+FROM candidate-common AS intent-runtime
+ENV WINEBOT_RUNTIME_MODE=runtime
+LABEL io.winebot.runtime_mode="runtime"
+
+FROM candidate-common AS intent-instrumented
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg gdb strace \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY --from=hook-dll-builder /opt/winebot/hooks /opt/winebot/hooks
+ENV WINEBOT_RUNTIME_MODE=instrumented \
+    WINEBOT_WININSPECT_ENABLED=1 \
+    WINEBOT_INPUT_TRACE=1 \
+    WINEBOT_INPUT_TRACE_WINDOWS=1
+LABEL io.winebot.runtime_mode="instrumented"
+USER 1000:1000

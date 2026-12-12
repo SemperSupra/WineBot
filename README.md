@@ -1,5 +1,10 @@
 # WineBot
 
+## Wine 11 disposable candidates
+
+For the slim prebuilt runtime and instrumented images, source-bound qualification, and deployment on Linux container hosts/VMs/WSL2, start with [Disposable runtime](docs/disposable-runtime.md). These candidates use explicit digests and separate persistent state; their capability report distinguishes unavailable WinInspect/provider and hardware integration from verified runtime behavior. Existing stable releases remain separate.
+
+
 > **For AI Agents & Automation:** See [AGENTS.md](AGENTS.md) for the API and programmatic control guide.
 
 WineBot is a containerized harness for running Windows GUI applications under Wine in headless or interactive modes. It provides a stable virtual desktop for automation and optional VNC/noVNC access for debugging.
@@ -419,25 +424,13 @@ Variants:
 - `scripts/smoke-test.sh --include-debug-proxy`
 - `scripts/smoke-test.sh --full --cleanup`
 
-## Releases & GHCR
+## Releases & GHCR — publication held
 
-GitHub Actions runs smoke tests and publishes images to GHCR on release:
+The active qualification target is pinned Wine 11+ in separate runtime and instrumented modes. Registry publication and release promotion are held; do not invoke the Release or Base Image publishing workflows, push or retag candidate images, or change consumer pins. Existing GHCR development objects and release/base tag conventions are historical, not current hardware or release authorization.
 
-- `ghcr.io/<owner>/winebot:<release-tag>-rel`
-- `ghcr.io/<owner>/winebot:<release-tag>-rel-runner`
-- `ghcr.io/<owner>/winebot:latest` (alias for rel)
-- `ghcr.io/<owner>/winebot:latest-rel`
-- `ghcr.io/<owner>/winebot:latest-rel-runner`
-- `ghcr.io/<owner>/winebot:sha-<short>-rel`
-- `ghcr.io/<owner>/winebot:sha-<short>-rel-runner`
+For qualification, use the existing read-only `Wine 11 Disposable Candidate Images` workflow on the exact candidate source and review both mode receipts. These are local runner image IDs, not registry digests or independent security clearance. See [Disposable Wine 11 runtime images](docs/disposable-runtime.md) for mode selection, offline qualification, and the historical deployment boundary.
 
-Manual runs are supported via Actions → Release → Run workflow. Provide `image_tag` or it defaults to `manual-<sha>`.
-
-Use the `Base Image` workflow to publish versioned base images:
-
-- `ghcr.io/<owner>/winebot-base:<base-version>`
-- `ghcr.io/<owner>/winebot-base:base-latest`
-- optional `ghcr.io/<owner>/winebot-base:base-stable`
+A successful qualification run does not authorize publication. Publication requires explicit admission through the owning release, hardware, security and evidence-custody gates.
 
 ## Documentation
 

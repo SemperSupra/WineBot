@@ -1,0 +1,80 @@
+name: Wine 11 Disposable Candidate Images
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/wine11-candidate-images.yml'
+      - 'docker/**'
+      - 'api/**'
+      - 'automation/**'
+      - 'compose/disposable.yml'
+      - 'compose/candidate-browser-probe.yml'
+      - 'requirements/requirements-rel.txt'
+      - 'scripts/init/**'
+      - 'scripts/layers/**'
+      - 'rdte/protected-control/held_state_init.py'
+      - 'scripts/internal/**'
+      - 'scripts/ci/*candidate*'
+      - 'scripts/ci/test.sh'
+      - 'scripts/bin/winebot-runtime'
+      - 'scripts/diagnostics/runtime-ready.py'
+      - 'tests/**'
+
+permissions: {}
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+
+concurrency:
+  group: wine11-candidate-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  qualify:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'SemperSupra/WineBot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      CANDIDATE_SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Checkout exact public candidate source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Assert closed publication boundary before building
+        run: |
+          if output="$(env GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/rdte/r066-installer-integrated-20261127 bash scripts/ci/publish-candidate-images.sh 2>&1)"; then
+            echo 'Publication unexpectedly admitted' >&2
+            exit 1
+          fi
+          test "$output" = 'WINE11_CANDIDATE stage=pre_hardware_admission_required result=fail'
+      - name: Free disposable runner build space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+      - name: Build isolated project test runner
+        run: docker compose -f compose/docker-compose.yml --profile test --profile interactive build test-runner
+      - name: Run the complete required unit suite before image qualification
+        run: docker compose -f compose/docker-compose.yml --profile test --profile interactive run --rm --no-deps test-runner scripts/ci/test.sh
+      - name: Build and qualify both final image objects
+        run: bash scripts/ci/qualify-candidate-images.sh
+      - name: Scan tested objects and generate package inventories
+        id: scan
+        run: bash scripts/ci/scan-candidate-images.sh
+      - name: Preserve bounded qualification receipt only
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: wine11-candidate-qualification-${{ github.run_id }}
+          path: artifacts/candidate-images/qualification.json
+          if-no-files-found: error
+          retention-days: 14
+

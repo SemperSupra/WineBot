@@ -1,0 +1,178 @@
+# Minimal prebuilt Wine 11 deployment on a Linux amd64 container host.
+# The same recipe runs inside Linux VMs, WSL2 and on bare-metal Linux.
+# State is external: replacing/downing the container cannot delete volumes.
+name: ${WINEBOT_PROJECT_NAME:-winebot-disposable}
+services:
+  state-init:
+    image: ${WINEBOT_RUNTIME_IMAGE:?set a qualified WineBot image digest}
+    entrypoint: ["/bin/sh", "/scripts/layers/prepare-state.sh"]
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    restart: "no"
+    # Do not let Docker populate persistent state before initializer preflight.
+    volumes:
+      - type: volume
+        source: prefix
+        target: /state/prefix
+        volume: {nocopy: true}
+      - type: volume
+        source: home
+        target: /state/home
+        volume: {nocopy: true}
+      - type: volume
+        source: config
+        target: /state/config
+        volume: {nocopy: true}
+      - type: volume
+        source: userdata
+        target: /state/userdata
+        volume: {nocopy: true}
+      - type: volume
+        source: artifacts
+        target: /state/artifacts
+        volume: {nocopy: true}
+      - type: volume
+        source: shared
+        target: /state/shared
+        volume: {nocopy: true}
+
+  winebot:
+    image: ${WINEBOT_RUNTIME_IMAGE:?set a qualified WineBot image digest}
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 512
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2
+    shm_size: 128m
+    stop_grace_period: 30s
+    restart: "no"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777,size=256m
+      - /run:rw,nosuid,nodev,mode=0755,size=64m
+      - /var/tmp:rw,nosuid,nodev,mode=1777,size=64m
+    depends_on:
+      state-init:
+        condition: service_completed_successfully
+    environment:
+      HOME: /home/winebot
+      WINEPREFIX: /wineprefix
+      WINEARCH: win64
+      DISPLAY: ":99"
+      SCREEN: ${WINEBOT_SCREEN:-1280x720x24}
+      MODE: interactive
+      BUILD_INTENT: rel
+      WINEBOT_RUNTIME_MODE: ${WINEBOT_RUNTIME_MODE:-runtime}
+      WINEBOT_STATE_MODEL: layered
+      WINEBOT_CONFIG_ROOT: /config
+      WINEBOT_SYNC_OPENBOX_CONFIG: "0"
+      WINEBOT_INSTANCE_CONTROL_MODE: ${WINEBOT_CONTROL_MODE:-hybrid}
+      WINEBOT_SESSION_CONTROL_MODE: ${WINEBOT_CONTROL_MODE:-hybrid}
+      WINE_DPI: ${WINEBOT_DPI:-144}
+      WINE_FONT_SMOOTHING: grayscale
+      ENABLE_API: "1"
+      ENABLE_VNC: "1"
+      INIT_PREFIX: "1"
+      WINEBOT_LOADOUT: ""
+      WINE_WINETRICKS: ""
+      WINE_INSTALL_MS_FONTS: "0"
+      API_TOKEN: ${WINEBOT_API_TOKEN:?provide an API control token}
+      API_READONLY_TOKEN: ${WINEBOT_API_READONLY_TOKEN:-}
+      VNC_PASSWORD: ${WINEBOT_VNC_PASSWORD:?provide a VNC password}
+    networks: [session]
+    volumes:
+      - type: volume
+        source: prefix
+        target: /wineprefix
+        volume: {nocopy: true}
+      - type: volume
+        source: home
+        target: /home/winebot
+        volume: {nocopy: true}
+      - type: volume
+        source: config
+        target: /config
+        volume: {nocopy: true}
+      - type: volume
+        source: userdata
+        target: /userdata
+        volume: {nocopy: true}
+      - type: volume
+        source: artifacts
+        target: /artifacts
+        volume: {nocopy: true}
+      - type: volume
+        source: shared
+        target: /winebot-shared
+        volume: {nocopy: true}
+    healthcheck:
+      test: ["CMD", "python3", "/scripts/diagnostics/runtime-ready.py"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 30s
+
+  # Internal-only networks have no gateway through which Docker can publish
+  # ports. This fixed-destination relay exposes the two services while the
+  # Wine process remains on the offline network. It receives no credentials
+  # or persistent volumes and does not start Wine or the API itself.
+  ingress:
+    image: ${WINEBOT_RUNTIME_IMAGE:?set a qualified WineBot image digest}
+    entrypoint: ["python3", "-B", "/scripts/internal/disposable-ingress.py"]
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    restart: "no"
+    depends_on:
+      winebot:
+        condition: service_healthy
+    networks: [session, front]
+    ports:
+      - "127.0.0.1:${WINEBOT_API_PORT:-8000}:8000"
+      - "127.0.0.1:${WINEBOT_VIEWER_PORT:-6080}:6080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; [socket.create_connection(('127.0.0.1', p), 2).close() for p in (8000, 6080)]"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+networks:
+  session:
+    internal: true
+  front: {}
+
+volumes:
+  prefix:
+    external: true
+    name: ${WINEBOT_PREFIX_VOLUME:?set the persistent prefix volume}
+  home:
+    external: true
+    name: ${WINEBOT_HOME_VOLUME:?set the persistent home volume}
+  config:
+    external: true
+    name: ${WINEBOT_CONFIG_VOLUME:?set the persistent config volume}
+  userdata:
+    external: true
+    name: ${WINEBOT_USERDATA_VOLUME:?set the persistent user files volume}
+  artifacts:
+    external: true
+    name: ${WINEBOT_ARTIFACT_VOLUME:?set the persistent evidence volume}
+  shared:
+    external: true
+    name: ${WINEBOT_SHARED_VOLUME:?set the persistent shared state volume}

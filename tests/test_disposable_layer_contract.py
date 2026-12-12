@@ -61,6 +61,37 @@ class DisposableAppBundleSourceTests(unittest.TestCase):
         self.assertNotIn("    build:", source)
         self.assertNotIn("actions/upload-artifact@", source)
 
+    def test_disposable_initializer_mounts_never_copy_image_state(self):
+        source = (ROOT / "compose/disposable.yml").read_text(encoding="utf-8")
+        init = source.split("  state-init:\n", 1)[1].split("\n  winebot:\n", 1)[0]
+        mounts = init.split("    volumes:\n", 1)[1].splitlines()
+        expected = []
+        for name in ("prefix", "home", "config", "userdata", "artifacts", "shared"):
+            expected.extend([
+                "      - type: volume",
+                f"        source: {name}",
+                f"        target: /state/{name}",
+                "        volume: {nocopy: true}",
+            ])
+        self.assertEqual(mounts, expected)
+
+    def test_live_resource_envelope_is_explicit_and_rechecked(self):
+        compose = (ROOT / "compose/layered.yml").read_text(encoding="utf-8")
+        script = (ROOT / "scripts/ci/qualify-mvp-windows-workloads.sh").read_text(
+            encoding="utf-8"
+        )
+        for marker in ("mem_limit: 3g", "memswap_limit: 3g", "cpus: 2",
+                       "pids_limit: 512", "cap_drop: [ALL]",
+                       "no-new-privileges:true"):
+            self.assertIn(marker, compose)
+        for marker in ("cpu.max", "memory.max", "memory.swap.max", "pids.max",
+                       "CapEff:", "CapBnd:", "NoNewPrivs:",
+                       "effective_resource_envelope_pass"):
+            self.assertIn(marker, script)
+        self.assertEqual(script.count("verify_runtime_envelope || fail "), 2)
+        self.assertIn("fail resource_envelope_initial", script)
+        self.assertIn("fail resource_envelope_recreated", script)
+
     def test_layered_api_is_enabled_without_unauthenticated_fallback(self):
         compose = (ROOT / "compose/layered.yml").read_text(encoding="utf-8")
         start = (ROOT / "scripts/init/30-start-services.sh").read_text(
@@ -243,6 +274,86 @@ class Wine11RuntimeAdmissionTests(unittest.TestCase):
                 source.index("/scripts/internal/require-wine11.sh"),
                 source.index("up -d") if "up -d" in source else source.index("up --no-build"),
             )
+
+
+
+class StateInitializerPreflightTests(unittest.TestCase):
+    def test_invalid_last_volume_refuses_before_mutation(self):
+        source = (ROOT / "scripts/layers/prepare-state.sh").read_text(
+            encoding="utf-8"
+        )
+        names = ("prefix", "home", "config", "userdata", "artifacts", "shared")
+        cases = (
+            ("foreign", 1, "unexpected_ownership", 0),
+            ("badmode", 1, "permissions_failed", 0),
+            ("missing", 1, "mount_unavailable", 0),
+            ("symlink", 1, "mount_unavailable", 0),
+            ("fresh", 0, "ready", 12),
+            ("existing", 0, "ready", 0),
+        )
+        for scenario, status, stage, mutations in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                state.mkdir()
+                for name in names:
+                    if name != "shared" or scenario not in ("missing", "symlink"):
+                        (state / name).mkdir()
+                if scenario == "symlink":
+                    (state / "shared").symlink_to(state / "prefix")
+                binary = root / "bin"
+                binary.mkdir()
+                trace = root / "trace"
+                trace.touch()
+                wrappers = {
+                    "id": "#!/bin/sh\nprintf '0\\n'\n",
+                    "stat": (
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        "  %u:%g)\n"
+                        '    case "$FIXTURE_CASE:$3" in\n'
+                        "      foreign:*/shared) echo 2000:2000 ;;\n"
+                        "      badmode:*/shared|existing:*) echo 1000:1000 ;;\n"
+                        "      *) echo 0:0 ;;\n"
+                        "    esac ;;\n"
+                        "  %A)\n"
+                        '    case "$FIXTURE_CASE:$3" in\n'
+                        "      badmode:*/shared) echo dr-x------ ;;\n"
+                        "      *) echo drwx------ ;;\n"
+                        "    esac ;;\n"
+                        "  *) exit 2 ;;\n"
+                        "esac\n"
+                    ),
+                    "chmod": '#!/bin/sh\nprintf "chmod\\n" >> "$FIXTURE_TRACE"\n',
+                    "chown": '#!/bin/sh\nprintf "chown\\n" >> "$FIXTURE_TRACE"\n',
+                }
+                for name, body in wrappers.items():
+                    path = binary / name
+                    path.write_text(body, encoding="utf-8")
+                    path.chmod(0o700)
+                fixture = root / "prepare-state.sh"
+                fixture.write_text(
+                    source.replace("/state/", str(state) + "/"), encoding="utf-8"
+                )
+                result = subprocess.run(
+                    ["/bin/sh", str(fixture)],
+                    env={
+                        **os.environ,
+                        "PATH": str(binary),
+                        "FIXTURE_CASE": scenario,
+                        "FIXTURE_TRACE": str(trace),
+                    },
+                    capture_output=True, text=True, timeout=8, check=False,
+                )
+                self.assertEqual(result.returncode, status)
+                self.assertIn(
+                    f"STATE_LAYER_DIAGNOSTIC stage={stage}",
+                    result.stdout + result.stderr,
+                )
+                self.assertEqual(
+                    trace.read_text(encoding="utf-8").splitlines(),
+                    ["chmod", "chown"] * (mutations // 2),
+                )
 
 
 if __name__ == "__main__":
