@@ -40,6 +40,7 @@ pytest \
   tests/test_lifecycle_cancel_window.py \
   tests/test_health_system_memory.py \
   tests/test_health_network_observation.py \
+  tests/test_candidate_resource_probe.py \
   tests/test_disposable_launcher.py \
   tests/test_disposable_layer_contract.py \
   tests/test_layered_volume_preflight.py \
