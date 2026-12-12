@@ -116,6 +116,9 @@ def wait_for(predicate, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         result = predicate()
+        # Do not qualify a condition first observed after the observation budget.
+        if time.monotonic() >= deadline:
+            break
         if result:
             return result
         time.sleep(0.5)

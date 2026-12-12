@@ -48,6 +48,9 @@ def _poll(call, session, predicate, *, attempts, sleep):
         if time.monotonic() >= deadline:
             break
         status = _status(call, session)
+        # A response arriving at or after the cutoff cannot qualify the transition.
+        if time.monotonic() >= deadline:
+            break
         if predicate(status):
             return
         if index < attempts - 1:

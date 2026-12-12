@@ -75,6 +75,25 @@ class LifecycleTests(unittest.TestCase):
             subject.witness(call, SESSION, sleep=lambda _: None)
         self.assertEqual(len(call.calls), 5)
 
+    def test_positive_stop_readback_at_or_after_deadline_never_restarts(self):
+        for end in (112, 113):
+            call = Scripted(valid_replies())
+            with (
+                self.subTest(end=end),
+                patch.object(subject.time, "monotonic", side_effect=[100, 100, end]),
+                self.assertRaisesRegex(subject.SamplerWitnessError, "transition_unverified"),
+            ):
+                subject.witness(call, SESSION, sleep=lambda _: None)
+            self.assertEqual(len(call.calls), 5)
+            self.assertFalse(any(x[2].endswith("/start") for x in call.calls))
+
+    def test_positive_readback_before_deadline_qualifies(self):
+        call = Scripted([status(running=False, state="stopped")])
+        with patch.object(subject.time, "monotonic", side_effect=[100, 100, 111.999]):
+            subject._poll(call, SESSION, lambda obj: obj["state"] == "stopped",
+                          attempts=1, sleep=lambda _: None)
+        self.assertEqual(len(call.calls), 1)
+
     def test_invalid_sessions_do_not_contact_guest(self):
         for value in ("", ".", "..", "a..b", "../escape", "a b", "a?b", "x" * 129, None, 7):
             call = Scripted([])

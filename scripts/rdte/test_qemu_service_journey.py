@@ -65,6 +65,23 @@ def verify_observation_once(predicate, _seconds):
 
 
 class EditorJourneyTests(unittest.TestCase):
+    def test_positive_condition_at_or_after_deadline_is_refused(self):
+        for end in (112, 113):
+            predicate = Mock(return_value="observed")
+            with (
+                self.subTest(end=end),
+                patch.object(probe.time, "monotonic", side_effect=[100, 100, end]),
+                self.assertRaises(probe.ConditionDeadline),
+            ):
+                probe.wait_for(predicate, 12)
+            predicate.assert_called_once_with()
+
+    def test_positive_condition_before_deadline_qualifies(self):
+        predicate = Mock(return_value="observed")
+        with patch.object(probe.time, "monotonic", side_effect=[100, 100, 111.999]):
+            self.assertEqual(probe.wait_for(predicate, 12), "observed")
+        predicate.assert_called_once_with()
+
     def test_native_window_receipt_drives_targeted_keys(self):
         title = f"{probe.TITLE} - Notepad"
         effect = Mock()
