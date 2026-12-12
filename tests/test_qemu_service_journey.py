@@ -1,0 +1,80 @@
+"""Synthetic regression tests for the QEMU guest's editor launch receipt."""
+
+import io
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import Mock, patch
+
+from scripts.rdte import qemu_service_journey as probe
+
+CONTROL = "/sessions/synthetic-session"
+
+
+def responses(launch):
+    return [
+        (200, {"sessions": [{"active": True, "session_id": "synthetic-session"}]}),
+        (200, {"token": "challenge"}),
+        (200, {}),
+        launch,
+    ]
+
+
+class EditorJourneyTests(unittest.TestCase):
+    def test_native_launch_receipt_drives_targeted_keys(self):
+        title = f"{probe.TITLE} - Notepad"
+        effect = Mock()
+        effect.read_bytes.side_effect = [b"seed\n", probe.TEXT.encode(), probe.TEXT.encode()]
+        reply = responses((200, {"status": "ok", "stdout": title + "\r\n"}))
+        reply.extend([
+            *((200, {"backend": "ahk"}) for _ in range(3)),
+            (200, {"events": [
+                {"tool": "ahk_hook", "window_title": title, "event": event}
+                for event in ("keydown", "keyup")
+            ]}),
+            (200, {}),
+            (423, None),
+        ])
+        with patch.object(probe, "request", side_effect=reply) as request, patch.object(
+            probe.time, "sleep"
+        ), redirect_stdout(io.StringIO()) as output:
+            probe.journey("writer", "observer", effect)
+
+        calls = request.call_args_list
+        self.assertEqual([call.args[0] for call in calls[:4]], [
+            "/sessions", CONTROL + "/control/challenge", CONTROL + "/control/grant", "/run/ahk",
+        ])
+        self.assertEqual(calls[3].args[1], "writer")
+        self.assertEqual(calls[3].args[2], {"script": probe.OPEN_EDITOR})
+        self.assertEqual([call.args[2] for call in calls[4:7]], [
+            {"keys": key, "window_title": title, "backend": "ahk"}
+            for key in ("ctrl+a", probe.TEXT, "ctrl+s")
+        ])
+        self.assertEqual(output.getvalue().splitlines()[:4], [
+            "WB_SERVICE_API_STAGE lease", "WB_SERVICE_API_STAGE launch",
+            "WB_SERVICE_API_STAGE window", "WB_SERVICE_API_STAGE keyboard",
+        ])
+
+    def test_failed_or_unexpected_launch_never_sends_input(self):
+        for launch, reason, error in (
+            ((200, {"status": "failed", "exit_code": 41}), "editor_launch_failed", ValueError),
+            ((200, {"status": "failed", "exit_code": 42}), "editor_window_timeout", ValueError),
+            ((200, {"status": "failed", "exit_code": 43}), "editor_title_ambiguous", ValueError),
+            ((200, {"status": "failed", "exit_code": 44}), "editor_identity_mismatch", ValueError),
+            ((423, None), "editor_automation_failed", ValueError),
+            ((200, {"status": "ok", "stdout": f"{probe.TITLE}\nother"}), "editor_title_unexpected", ValueError),
+            (TimeoutError(), "editor_receipt_unavailable", TimeoutError),
+        ):
+            with self.subTest(reason=reason):
+                effect = Mock()
+                effect.read_bytes.return_value = b"seed\n"
+                with patch.object(probe, "request", side_effect=responses(launch)) as request, patch.object(
+                    probe.time, "sleep"
+                ), redirect_stdout(io.StringIO()) as output, self.assertRaises(error):
+                    probe.journey("writer", "observer", effect)
+
+                self.assertEqual(request.call_count, 4)
+                self.assertTrue(output.getvalue().endswith(f"WB_SERVICE_DIAGNOSTIC {reason}\n"))
+
+
+if __name__ == "__main__":
+    unittest.main()

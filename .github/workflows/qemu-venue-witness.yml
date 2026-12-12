@@ -8,6 +8,7 @@ on:
       - 'scripts/rdte/qemu_engine_witness.py'
       - 'scripts/rdte/qemu_service_probe.sh'
       - 'scripts/rdte/qemu_service_journey.py'
+      - 'tests/test_qemu_service_journey.py'
 
 permissions: {}
 
@@ -40,6 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          python3 -m unittest discover -s tests -p test_qemu_service_journey.py
           python3 scripts/rdte/qemu_venue_witness.py --self-test
           timeout --kill-after=10s 100s python3 scripts/rdte/qemu_venue_witness.py
       - name: Materialize occurrence-local Linux boot inputs

@@ -12,6 +12,34 @@ from pathlib import Path
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+OPEN_EDITOR = rf"""#NoEnv
+#NoTrayIcon
+SetTitleMatchMode, 1
+Run, %A_WinDir%\system32\notepad.exe Z:\userdata\{TITLE},, UseErrorLevel, editor_pid
+if (ErrorLevel = "ERROR" || !editor_pid)
+    ExitApp, 41
+selector := "{TITLE} ahk_class Notepad ahk_pid " . editor_pid
+WinWait, %selector%,, 18
+if (ErrorLevel)
+    ExitApp, 42
+WinGet, matches, List, {TITLE}
+if (matches != 1)
+    ExitApp, 43
+window := matches1
+WinGet, actual_pid, PID, ahk_id %window%
+WinGetClass, window_class, ahk_id %window%
+if (actual_pid != editor_pid || window_class != "Notepad")
+    ExitApp, 44
+WinGetTitle, title, ahk_id %window%
+FileAppend, % title . "`n", *
+ExitApp, 0
+"""
+EDITOR_FAILURES = {
+    41: "editor_launch_failed",
+    42: "editor_window_timeout",
+    43: "editor_title_ambiguous",
+    44: "editor_identity_mismatch",
+}
 
 
 def stage(name):
@@ -23,7 +51,7 @@ def require(condition):
         raise ValueError("synthetic service assertion failed")
 
 
-def request(path, token, body=None):
+def request(path, token, body=None, *, timeout=30):
     headers = {"X-API-Key": token} if token else {}
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -33,7 +61,7 @@ def request(path, token, body=None):
         headers=headers,
     )
     try:
-        with CLIENT.open(query, timeout=30) as response:
+        with CLIENT.open(query, timeout=timeout) as response:
             return response.status, json.loads(response.read(1048576))
     except urllib.error.HTTPError as error:
         return error.code, None
@@ -68,15 +96,6 @@ def wait_for(predicate, seconds):
 
 
 def journey(writer, observer, effect):
-    stage("window")
-
-    def find_title():
-        windows = expect("/health/windows", observer)["windows"]
-        titles = [window["title"] for window in windows if window["title"].startswith(TITLE)]
-        require(len(titles) <= 1)
-        return titles[0] if titles else None
-
-    title = wait_for(find_title, 90)
     require(saved_text(effect) == "seed\n")
     stage("lease")
     sessions = expect("/sessions", writer)["sessions"]
@@ -84,11 +103,34 @@ def journey(writer, observer, effect):
     require(len(active) == 1 and re.fullmatch(r"[a-zA-Z0-9._-]+", active[0]))
     control = f"/sessions/{active[0]}"
     token = expect(control + "/control/challenge", writer, {})["token"]
+    time.sleep(0.2)
     expect(control + "/control/grant", writer, {
         "lease_seconds": 180, "user_ack": True, "challenge_token": token,
     })
 
+    stage("launch")
+    time.sleep(0.2)
+    try:
+        status, launched = request("/run/ahk", writer, {"script": OPEN_EDITOR}, timeout=40)
+    except (OSError, ValueError):
+        print("WB_SERVICE_DIAGNOSTIC editor_receipt_unavailable", flush=True)
+        raise
+    if status != 200 or not isinstance(launched, dict) or launched.get("status") != "ok":
+        exit_code = launched.get("exit_code") if isinstance(launched, dict) else None
+        reason = "editor_automation_failed"
+        if type(exit_code) is int:
+            reason = EDITOR_FAILURES.get(exit_code, reason)
+        print(f"WB_SERVICE_DIAGNOSTIC {reason}", flush=True)
+        raise ValueError("synthetic editor launch did not complete")
+    title = launched.get("stdout")
+    if not isinstance(title, str) or title.strip() not in (TITLE, f"{TITLE} - Notepad"):
+        print("WB_SERVICE_DIAGNOSTIC editor_title_unexpected", flush=True)
+        raise ValueError("synthetic editor title is outside the expected forms")
+    title = title.strip()
+    stage("window")
+
     stage("keyboard")
+    time.sleep(0.2)
     for keys in ("ctrl+a", TEXT, "ctrl+s"):
         result = expect("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
         require(result["backend"] == "ahk")

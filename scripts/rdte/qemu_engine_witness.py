@@ -267,7 +267,7 @@ SERVICE_MARKERS = (
     "WB_SERVICE_RETIRED",
 )
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
-    "contract", "window", "lease", "keyboard", "save", "trace", "stop", "observe",
+    "contract", "lease", "launch", "window", "keyboard", "save", "trace", "stop", "observe",
 ))
 SERVICE_RETIREMENT = (
     "WB_SERVICE_DIAGNOSTIC retired_by_api",
@@ -289,6 +289,9 @@ SERVICE_DIAGNOSTICS = {
         "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
         "health_invariants", "health_degraded", "health_auth", "health_http_error",
         "health_timeout", "health_unreachable", "health_unparseable", "api_journey_failed",
+        "editor_launch_failed", "editor_window_timeout", "editor_title_ambiguous",
+        "editor_identity_mismatch", "editor_automation_failed", "editor_title_unexpected",
+        "editor_receipt_unavailable",
     )),
 }
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
