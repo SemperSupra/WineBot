@@ -1,0 +1,588 @@
+"""Stock-QEMU full userspace and offline Docker Engine prerequisite.
+
+Optional same-job Wine image command or service witness; no connected CRE, network,
+publication or physical qualification.
+The host checks a separate effect disk after clean guest retirement.
+"""
+import hashlib
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from qemu_venue_witness import QMP, initramfs, require, storage_modules, wait_for
+
+EARLY_INIT = b"""#!/bin/busybox sh
+set -eu
+b=/bin/busybox
+stage=mounts
+trap 'echo WB_BOOT_FAIL stage=$stage; $b poweroff -f' EXIT
+echo WB_BOOT_BEGIN
+$b mount -t devtmpfs devtmpfs /dev
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+stage=modules
+for module in /modules/*.ko; do
+    test -f "$module" || continue
+    $b insmod "$module"
+done
+echo WB_BOOT_MODULES
+stage=root_disk
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    test ! -b /dev/vda || break
+    $b sleep 1
+done
+$b mkdir /newroot
+test -b /dev/vda
+$b mount -t ext4 /dev/vda /newroot
+test -x /newroot/usr/local/sbin/wb-engine-init
+echo WB_BOOT_ROOT_MOUNTED
+stage=move_mounts
+for dir in dev proc sys; do
+    test -d "/newroot/$dir"
+    $b mount -o move "/$dir" "/newroot/$dir"
+done
+# Retain the already executing static initramfs PID1. Chroot the worker
+# explicitly instead of execing a script via a renamed BusyBox interpreter.
+stage=worker
+echo WB_BOOT_SUPERVISOR
+if $b chroot /newroot /bin/sh /usr/local/sbin/wb-engine-init worker; then
+    echo WB_ENGINE_WORKER_OK
+else
+    echo WB_BOOT_WORKER_FAILED
+fi
+$b sync
+trap - EXIT
+$b poweroff -f
+echo WB_BOOT_POWEROFF_RETURNED
+while :; do $b sleep 1; done
+"""
+
+GUEST_INIT = """#!/bin/sh
+# The initramfs supervisor retains PID1; this script is only the worker.
+test "$#" = 1 && test "$1" = worker || exit 2
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+stage=mount_run
+daemon=
+finish() {
+    rc=$?
+    trap - EXIT
+    set +e
+    if [ "$rc" != 0 ]; then
+        echo "WB_ENGINE_FAIL stage=$stage"
+        # Raw daemon logs remain in the disposable guest.
+    fi
+    if [ -n "$daemon" ]; then kill "$daemon" 2>/dev/null || :; wait "$daemon" || :; fi
+    sync
+    exit "$rc"
+}
+trap finish EXIT
+echo WB_BOOT_USERSPACE
+mount -t tmpfs -o mode=0755 tmpfs /run
+echo WB_BOOT_RUN_MOUNTED
+stage=mount_cgroup
+mount -t cgroup2 none /sys/fs/cgroup
+echo WB_BOOT_CGROUP_MOUNTED
+stage=mount_devices
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+echo WB_BOOT_DEVICES_MOUNTED
+stage=mount_effect
+mkdir -p /effect /run/fixture/bin
+test -b /dev/vdb
+mount -t ext4 /dev/vdb /effect
+chmod 0777 /effect
+test ! -e /effect/receipt
+stage=userspace
+. /etc/os-release
+test "$ID" = ubuntu
+test "$VERSION_ID" = 24.04
+echo "WB_ENGINE_USERSPACE ubuntu=24.04"
+stage=engine
+driver=vfs
+if test -x /usr/local/sbin/wb-wine-worker; then driver=overlay2; fi
+dockerd --host=unix:///run/wb-docker.sock --data-root=/var/lib/wb-docker \
+    --exec-root=/run/wb-docker --pidfile=/run/wb-docker.pid --storage-driver="$driver" \
+    --iptables=false --ip6tables=false --bridge=none --ip-forward=false \
+    --ip-masq=false > /run/wb-engine.log 2>&1 &
+daemon=$!
+export DOCKER_HOST=unix:///run/wb-docker.sock
+ready=0
+for attempt in $(seq 1 90); do
+    kill -0 "$daemon"
+    if docker info --format '{{.Driver}}' 2>/dev/null | grep -qx "$driver"; then ready=1; break; fi
+    sleep 1
+done
+test "$ready" = 1
+echo "WB_ENGINE_DAEMON driver=$driver"
+stage=container
+cp /usr/local/bin/wb-busybox /run/fixture/bin/busybox
+tar -C /run/fixture -cf /run/fixture.tar .
+docker import /run/fixture.tar wb-engine-fixture:local >/dev/null
+docker run --name wb-engine-fixture --pull=never --network none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+    --mount type=bind,src=/effect,dst=/effect \
+    wb-engine-fixture:local /bin/busybox sh -ec \
+    'if (echo denied > /forbidden) 2>/dev/null; then exit 1; fi; echo winebot-engine-effect-v1 > /effect/receipt'
+test "$(docker inspect --format '{{.State.ExitCode}}:{{.State.Running}}' wb-engine-fixture)" = 0:false
+test "$(docker inspect --format '{{.HostConfig.NetworkMode}}:{{.HostConfig.ReadonlyRootfs}}' wb-engine-fixture)" = none:true
+docker rm wb-engine-fixture >/dev/null
+test -z "$(docker ps -aq)"
+echo "WB_ENGINE_CONTAINER effect=written root_write=refused retired=true"
+if test -x /usr/local/sbin/wb-wine-worker; then
+    stage=wine
+    /bin/sh /usr/local/sbin/wb-wine-worker
+fi
+stage=retirement
+kill "$daemon"
+wait "$daemon"
+daemon=
+sync
+umount /effect
+echo "WB_ENGINE_COMPLETE"
+trap - EXIT
+exit 0
+"""
+
+EFFECT = b"winebot-engine-effect-v1\n"
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_effect(value):
+    require(value == EFFECT)
+
+
+def verify_serial(raw, wine=False):
+    require(0 < len(raw) <= 2 * 1024 * 1024)
+    lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
+    markers = [line for line in lines if line.startswith("WB_ENGINE_")]
+    require(markers == [
+        "WB_ENGINE_USERSPACE ubuntu=24.04",
+        "WB_ENGINE_DAEMON driver=" + ("overlay2" if wine else "vfs"),
+        "WB_ENGINE_CONTAINER effect=written root_write=refused retired=true",
+        "WB_ENGINE_COMPLETE",
+        "WB_ENGINE_WORKER_OK",
+    ])
+
+
+BOOT_MARKERS = {
+    "WB_BOOT_BEGIN", "WB_BOOT_MODULES", "WB_BOOT_ROOT_MOUNTED",
+    "WB_BOOT_SWITCH_ROOT", "WB_BOOT_USERSPACE", "WB_BOOT_SUPERVISOR",
+    "WB_BOOT_WORKER_FAILED", "WB_BOOT_POWEROFF_RETURNED",
+    "WB_BOOT_RUN_MOUNTED", "WB_BOOT_CGROUP_MOUNTED", "WB_BOOT_DEVICES_MOUNTED",
+    *("WB_BOOT_FAIL stage=" + stage for stage in
+      ("mounts", "modules", "root_disk", "move_mounts", "switch_root", "worker")),
+    *("WB_ENGINE_FAIL stage=" + stage for stage in
+      ("mount_run", "mount_cgroup", "mount_devices", "mount_effect",
+       "userspace", "engine", "container", "wine", "retirement")),
+}
+
+
+def failure_diagnostics(raw):
+    """Fixed allowlisted labels only; never export guest text or daemon logs."""
+    lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
+    markers = sorted(set(lines) & BOOT_MARKERS)
+    for label, signature in (
+        ("kernel_panic", "Kernel panic - not syncing:"),
+        ("init_killed", "Attempted to kill init!"),
+        ("init_exec_failure", "Failed to execute"),
+        ("root_mount_failure", "Unable to mount root fs"),
+        ("busybox_applet_missing", "applet not found"),
+    ):
+        if any(signature in line for line in lines):
+            markers.append("WB_BOOT_DIAG " + label)
+    # Only a fixed classification, never raw panic text or exit-code payload.
+    for label, code in (("init_exit_zero", "00000000"), ("init_sigsegv", "0000000b"),
+                        ("init_sigill", "00000004"), ("init_exit_one", "00000100")):
+        if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
+               for line in lines):
+            markers.append("WB_BOOT_DIAG " + label)
+    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS)
+                          | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
+                          | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS)))
+    return markers
+
+
+WINE_MARKERS = (
+    "WB_WINE_MEDIA_READ_ONLY",
+    "WB_WINE_WRONG_DIGEST_REFUSED",
+    "WB_WINE_ARCHIVE_VERIFIED",
+    "WB_WINE_IMAGE_VERIFIED",
+    "WB_WINE_VERSION_11",
+    "WB_WINE_COMMAND_EFFECT",
+    "WB_WINE_RETIRED",
+)
+COMMAND_DIAGNOSTICS = {
+    *("WB_CMD_STAGE " + stage for stage in (
+        "version", "display", "prefix", "command", "server_stop", "server_wait",
+        "complete", "container_returned", "effect_check", "retirement")),
+    *("WB_CMD_EXIT " + reason for reason in (
+        "timeout", "docker_error", "exec_error", "killed", "other", "oom",
+        "prefix_timeout_term", "prefix_timeout_kill", "guest_oom_delta", "guest_oom_unknown",
+        "guest_oom_no_delta")),
+}
+SIGNAL_DIAGNOSTICS = {
+    *("WB_SIGNAL_TRACE " + label for label in (
+        "control_pass", "unavailable", "collect_failed", "no_signal", "no_wine_target",
+        "loss_unknown", "loss_observed", "loss_zero_reported")),
+    *("WB_SIGNAL_TRACE first_" + target + "_from_" + sender
+      for target in ("any", "wine")
+      for sender in ("timeout", "wine", "runtime", "kernel", "other", "python", "shell", "windows")),
+}
+WATCHDOG_DIAGNOSTICS = {
+    "WB_PREFIX_WATCHDOG " + label for label in (
+        "control_pass", "control_failed", "deadline", "term_sent", "kill_sent",
+        "child_signaled", "child_success", "child_nonzero")
+}
+PREFIX_CAUSAL_DIAGNOSTICS = {
+    *("WB_SIGNAL_ORIGIN " + x for x in ("user", "tkill", "kernel", "other", "unknown")),
+    *("WB_SIGNAL_RELATION " + x for x in ("self", "other", "unknown")),
+    *("WB_EXEC_TRACE " + x for x in ("control_pass", "unavailable", "target_negative_before",
+                                     "target_negative_after", "target_negative_not_observed")),
+    *("WB_SIGNAL_PRECURSOR " + x for x in ("sigill", "sigabrt", "sigsegv", "sigsys")),
+    *("WB_WINE_ERROR " + x for x in ("error_channel", "no_error_channel", "loader_hint",
+                                      "permission_hint", "exception_hint")),
+}
+WINE_EFFECT = b"winebot-v2d\r\n"
+SERVICE_MARKERS = (
+    "WB_SERVICE_STATE_READY",
+    "WB_SERVICE_PREFIX_PREPARED",
+    "WB_SERVICE_STARTED",
+    "WB_SERVICE_HEALTH_READY",
+    "WB_SERVICE_GUI_AND_TRACE_READY",
+    "WB_SERVICE_OBSERVER_OFF",
+    "WB_SERVICE_OBSERVER_ON",
+    "WB_SERVICE_RETIRED",
+)
+SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
+    "contract", "lease", "window", "window_verified", "keyboard", "save", "trace", "stop", "observe",
+))
+SERVICE_RETIREMENT = (
+    "WB_SERVICE_DIAGNOSTIC retired_by_api",
+    "WB_SERVICE_DIAGNOSTIC host_retirement_required",
+)
+SERVICE_DIAGNOSTICS = {
+    *SERVICE_API_STAGES,
+    *SERVICE_RETIREMENT,
+    "WB_SERVICE_API_STAGE shutdown",
+    *("WB_SERVICE_FAIL stage=" + stage for stage in (
+        "state", "prefix_prepare", "launch", "readiness", "api_contract", "gui",
+        "observer_off", "observer_on", "shutdown",
+    )),
+    *("WB_SERVICE_DIAGNOSTIC " + label for label in (
+        "prefix_init_failed", "entrypoint_failed", "reached_services", "reached_wine",
+        "reached_infrastructure", "startup_stage_unknown", "container_exited", "container_oom",
+        "inspection_failed", "api_startup_failed", "api_startup_complete", "api_startup_unknown",
+        "api_log_unavailable", "health_ready_on_final_check",
+        "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
+        "health_invariants", "health_degraded", "health_auth", "health_http_error",
+        "health_timeout", "health_unreachable", "health_unparseable", "api_journey_failed",
+        "editor_window_timeout", "editor_title_ambiguous",
+        "editor_identity_mismatch", "editor_title_unexpected", "editor_receipt_malformed",
+        "editor_api_request_rejected", "editor_api_auth_rejected", "editor_api_route_unavailable",
+        "editor_api_preflight_failed", "editor_api_policy_denied", "editor_api_unavailable",
+        "editor_api_server_error", "editor_api_unexpected_status", "editor_client_timeout",
+        "editor_client_transport_failed", "editor_process_signaled", "editor_process_nonzero",
+        "editor_process_timeout", "editor_process_unavailable", "editor_process_failure_unknown",
+    )),
+}
+SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
+
+
+def verify_wine_serial(raw, service=False):
+    lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
+    observed = [line for line in lines if line.startswith(("WB_WINE_", "WB_SERVICE_"))]
+    expected = WINE_MARKERS
+    if service:
+        stages = [line for line in observed if line.startswith("WB_SERVICE_API_STAGE ")]
+        retirement = [line for line in observed if line in SERVICE_RETIREMENT]
+        require(stages == list(SERVICE_API_STAGES) and len(retirement) == 1)
+        observed = [line for line in observed if line not in SERVICE_API_STAGES]
+        expected = (*WINE_MARKERS[:4], *SERVICE_MARKERS[:-1], *retirement, SERVICE_MARKERS[-1])
+    require(observed == list(expected))
+
+
+def verify_wine_effect(value):
+    require(value == WINE_EFFECT)
+
+
+def verify_service_effect(value):
+    # Match the saved-text contract of the pinned probe, including Notepad BOMs.
+    encoding = "utf-16" if value.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    require(value.decode(encoding) == SERVICE_EFFECT)
+
+
+def self_test():
+    for script in (EARLY_INIT, GUEST_INIT.encode("utf-8")):
+        subprocess.run(["/bin/sh", "-n"], input=script, check=True, timeout=5)
+    good = b"WB_ENGINE_USERSPACE ubuntu=24.04\nWB_ENGINE_DAEMON driver=vfs\nWB_ENGINE_CONTAINER effect=written root_write=refused retired=true\nWB_ENGINE_COMPLETE\nWB_ENGINE_WORKER_OK\n"
+    verify_serial(good)
+    verify_effect(EFFECT)
+    negatives = (
+        good.replace(b"vfs", b"overlay2"),
+        good.replace(b"refused", b"allowed"),
+        good.replace(b"retired=true", b"retired=false"),
+        good.replace(b"WB_ENGINE_COMPLETE\n", b""),
+        good + b"WB_ENGINE_COMPLETE\n",
+        good.replace(b"WB_ENGINE_WORKER_OK\n", b""),
+        good + b"WB_ENGINE_FAIL stage=retirement\n",
+    )
+    for bad in negatives:
+        try:
+            verify_serial(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid serial accepted")
+    for bad in (b"", EFFECT + b"x", EFFECT[:-1]):
+        try:
+            verify_effect(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid effect accepted")
+    require(failure_diagnostics(b"WB_BOOT_BEGIN\nKernel panic - not syncing: private text\n")
+            == ["WB_BOOT_BEGIN", "WB_BOOT_DIAG kernel_panic"])
+    require(failure_diagnostics(b"WB_BOOT_FAIL stage=secret\nWB_BOOT_BEGIN injected\n") == [])
+    require(failure_diagnostics(b"WB_BOOT_SUPERVISOR\nWB_BOOT_WORKER_FAILED\n"
+                                b"Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b\n")
+            == ["WB_BOOT_SUPERVISOR", "WB_BOOT_WORKER_FAILED", "WB_BOOT_DIAG kernel_panic",
+                "WB_BOOT_DIAG init_killed", "WB_BOOT_DIAG init_sigsegv"])
+    require(failure_diagnostics(b"wb-busybox: applet not found\r\nWB_BOOT_SUPERVISOR\r\n")
+            == ["WB_BOOT_SUPERVISOR", "WB_BOOT_DIAG busybox_applet_missing"])
+    wine_good = ("\n".join(WINE_MARKERS) + "\n").encode()
+    verify_wine_serial(wine_good)
+    verify_wine_effect(WINE_EFFECT)
+    verify_serial(good.replace(b"vfs", b"overlay2"), wine=True)
+    for bad in (wine_good[:-len(WINE_MARKERS[-1])-1], wine_good + wine_good,
+                wine_good.replace(b"WRONG_DIGEST_REFUSED", b"WRONG_DIGEST_ACCEPTED")):
+        try:
+            verify_wine_serial(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid Wine serial accepted")
+    for bad in (b"", WINE_EFFECT[:-1]):
+        try:
+            verify_wine_effect(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid Wine effect accepted")
+    require(failure_diagnostics(b"WB_CMD_STAGE prefix\r\nWB_CMD_EXIT timeout\r\n")
+            == ["WB_CMD_EXIT timeout", "WB_CMD_STAGE prefix"])
+    require(failure_diagnostics(b"WB_CMD_EXIT arbitrary\nWB_CMD_STAGE prefix extra\n") == [])
+    require(failure_diagnostics(b"WB_CMD_EXIT prefix_timeout_term\r\n"
+                                b"WB_CMD_EXIT prefix_timeout_kill\r\nWB_CMD_EXIT guest_oom_delta\r\n")
+            == ["WB_CMD_EXIT guest_oom_delta", "WB_CMD_EXIT prefix_timeout_kill",
+                "WB_CMD_EXIT prefix_timeout_term"])
+    require(failure_diagnostics(b"WB_CMD_EXIT guest_oom_unknown extra\n") == [])
+    require(failure_diagnostics(b"WB_SIGNAL_TRACE control_pass\r\n"
+                                b"WB_SIGNAL_TRACE first_wine_from_runtime\r\n"
+                                b"WB_SIGNAL_TRACE loss_zero_reported\r\n")
+            == ["WB_SIGNAL_TRACE control_pass", "WB_SIGNAL_TRACE first_wine_from_runtime",
+                "WB_SIGNAL_TRACE loss_zero_reported"])
+    require(failure_diagnostics(b"WB_SIGNAL_TRACE first_wine_from_secret\n"
+                                b"WB_SIGNAL_TRACE control_pass extra\n") == [])
+    require(failure_diagnostics(b"WB_PREFIX_WATCHDOG control_pass\r\n"
+                                b"WB_PREFIX_WATCHDOG deadline\r\n")
+            == ["WB_PREFIX_WATCHDOG control_pass", "WB_PREFIX_WATCHDOG deadline"])
+    require(failure_diagnostics(b"WB_PREFIX_WATCHDOG arbitrary\n"
+                                b"WB_PREFIX_WATCHDOG deadline extra\n") == [])
+    require(failure_diagnostics(b"WB_SIGNAL_ORIGIN user\nWB_SIGNAL_PRECURSOR sigsys\n"
+                                b"WB_WINE_ERROR permission_hint\n")
+            == ["WB_SIGNAL_ORIGIN user", "WB_SIGNAL_PRECURSOR sigsys",
+                "WB_WINE_ERROR permission_hint"])
+    require(failure_diagnostics(b"WB_SIGNAL_ORIGIN raw text\nWB_WINE_ERROR exception_hint extra\n"
+                                b"WB_SIGNAL_PRECURSOR 99\n") == [])
+    require(failure_diagnostics(b"WB_EXEC_TRACE control_pass\nWB_SIGNAL_RELATION self\n"
+                                b"WB_EXEC_TRACE target_negative_after\n")
+            == ["WB_EXEC_TRACE control_pass", "WB_EXEC_TRACE target_negative_after",
+                "WB_SIGNAL_RELATION self"])
+    require(failure_diagnostics(b"WB_EXEC_TRACE raw pid=1\nWB_SIGNAL_RELATION self extra\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
+    service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_API_STAGES, *SERVICE_MARKERS[:-1],
+                              SERVICE_RETIREMENT[0], SERVICE_MARKERS[-1])) + "\n").encode()
+    verify_wine_serial(service_good, service=True)
+    for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+        verify_service_effect(SERVICE_EFFECT.encode(encoding))
+    for bad in (service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b""),
+                service_good + b"WB_SERVICE_FAIL stage=shutdown\n",
+                service_good + b"WB_SERVICE_RETIRED\n", wine_good):
+        try:
+            verify_wine_serial(bad, service=True)
+        except ValueError:
+            continue
+        raise ValueError("invalid service serial accepted")
+    for bad in (b"", b"seed\n", b"must-not-be-delivered", b"\xff\xfe\xff",
+                (SERVICE_EFFECT + "\n").encode()):
+        try:
+            verify_service_effect(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid service effect accepted")
+    require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
+            == ["WB_SERVICE_FAIL stage=gui"])
+    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC editor_process_timeout\n"
+                                b"WB_SERVICE_API_STAGE keyboard\n"
+                                b"WB_SERVICE_API_STAGE keyboard private\n"
+                                b"WB_SERVICE_API_STAGE private\n")
+            == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC editor_process_timeout"])
+    print("WB_SERVICE_SELF_TEST positive=7 negative=11 scope=synthetic")
+
+
+def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=False):
+    require(cpu_model in ("max", "Nehalem"))
+    require(transfer is not None or cpu_model == "max")
+    require(not service or (transfer is not None and cpu_model == "Nehalem"))
+    print(f"WB_ENGINE_CPU model={cpu_model} accel=tcg", flush=True)
+    stage = "inputs"
+    process = None
+    try:
+        require(kernel.is_file() and busybox.is_file() and rootfs.is_file())
+        require(0 < rootfs.stat().st_size <= (12 if transfer else 4) * 1024**3)
+        transfer_before = None
+        if transfer:
+            require(transfer.is_file() and not transfer.is_symlink())
+            require(0 < transfer.stat().st_size <= 8 * 1024**3)
+            transfer_before = file_digest(transfer)
+            print(f"WB_WINE_MEDIA input_sha256={transfer_before}")
+        qemu = shutil.which("qemu-system-x86_64")
+        require(qemu is not None)
+        before = file_digest(rootfs)
+        print(f"WB_ENGINE_INPUT rootfs_sha256={before} kernel_sha256={file_digest(kernel)}")
+        with tempfile.TemporaryDirectory(prefix="wb-engine-") as directory:
+            root = Path(directory)
+            archive = root / "initramfs.gz"
+            archive.write_bytes(initramfs(busybox.read_bytes(), storage_modules(release), EARLY_INIT))
+            overlay = root / "root.qcow2"
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "raw",
+                            "-b", str(rootfs.resolve()), str(overlay)], check=True, timeout=30)
+            effect = root / "effect.ext4"
+            with effect.open("wb") as stream:
+                stream.truncate(16 * 1024**2)
+            subprocess.run(["mke2fs", "-q", "-t", "ext4", "-F", str(effect)], check=True, timeout=30)
+            initial_effect = file_digest(effect)
+            serial = root / "serial"
+            qmp_path = root / "qmp"
+            stage = "boot"
+            extra = ["-drive", f"file={transfer},format=raw,if=none,id=transfer,readonly=on",
+                     "-device", "virtio-blk-pci,drive=transfer"] if transfer else []
+            process = subprocess.Popen([
+                qemu, "-no-user-config", "-nodefaults", "-machine", "q35,accel=tcg",
+                "-cpu", cpu_model, "-m", "4096M" if transfer else "2048M", "-smp", "2", "-display", "none",
+                "-monitor", "none", "-nic", "none", "-no-reboot", "-S",
+                "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+                "-drive", f"file={overlay},format=qcow2,if=none,id=root",
+                "-device", "virtio-blk-pci,drive=root",
+                "-drive", f"file={effect},format=raw,if=none,id=effect",
+                "-device", "virtio-blk-pci,drive=effect",
+                *extra,
+                "-kernel", str(kernel), "-initrd", str(archive),
+                "-append", "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=3",
+            ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                wait_for(qmp_path.exists, process)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(10)
+                    connection.connect(str(qmp_path))
+                    qmp = QMP(connection)
+                    try:
+                        qmp.command("qmp_capabilities")
+                        require(qmp.command("query-kvm")["enabled"] is False)
+                        qmp.command("cont")
+                        require(qmp.command("query-status")["running"] is True)
+                        stage = "guest_shutdown"
+                        connection.settimeout(2100 if service else 1500 if transfer else 420)
+                        for _ in range(128):
+                            event = qmp.read()
+                            if event.get("event") == "SHUTDOWN":
+                                reason = event.get("data", {}).get("reason")
+                                known = ("guest-shutdown", "guest-reset", "guest-panic",
+                                         "host-error", "host-qmp-quit", "host-signal")
+                                print("WB_BOOT_QMP_SHUTDOWN reason=" +
+                                      (reason if reason in known else "other"))
+                                require(event.get("data", {}).get("guest") is True)
+                                require(event["data"].get("reason") == "guest-shutdown")
+                                break
+                        else:
+                            raise TimeoutError("shutdown event limit")
+                    finally:
+                        qmp.close()
+                require(process.wait(timeout=30) == 0)
+                stage = "serial"
+                require(serial.stat().st_size <= 2 * 1024 * 1024)
+                raw = serial.read_bytes()
+                # Public-safe fixed fixture; only emit scoped stage markers.
+                verify_serial(raw, wine=bool(transfer))
+                if transfer:
+                    verify_wine_serial(raw, service=service)
+                for line in raw.decode("ascii", errors="replace").splitlines():
+                    if line.startswith("WB_ENGINE_"):
+                        print(line)
+                stage = "independent_effect"
+                value = subprocess.check_output(["debugfs", "-R", "cat /receipt", str(effect)],
+                                                stderr=subprocess.DEVNULL, timeout=15)
+                verify_effect(value)
+                require(file_digest(effect) != initial_effect)
+                require(file_digest(rootfs) == before)
+                print("WB_ENGINE_EFFECT host_readback=pass base_unchanged=true")
+                if transfer:
+                    effect_path = "/userdata/winebot-candidate-probe.txt" if service else "/wine-receipt"
+                    wine_value = subprocess.check_output(
+                        ["debugfs", "-R", f"cat {effect_path}", str(effect)],
+                        stderr=subprocess.DEVNULL, timeout=15)
+                    require(file_digest(transfer) == transfer_before)
+                    if service:
+                        bootstrap_value = subprocess.check_output(
+                            ["debugfs", "-R", "cat /bootstrap/wine-receipt", str(effect)],
+                            stderr=subprocess.DEVNULL, timeout=15)
+                        verify_wine_effect(bootstrap_value)
+                        verify_service_effect(wine_value)
+                        print("WB_SERVICE_PREFIX_EFFECT host_readback=pass")
+                        print("WB_SERVICE_EFFECT host_readback=pass transfer_unchanged=true")
+                    else:
+                        verify_wine_effect(wine_value)
+                        print("WB_WINE_EFFECT host_readback=pass transfer_unchanged=true")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+                if serial.is_file() and serial.stat().st_size <= 2 * 1024 * 1024:
+                    for marker in failure_diagnostics(serial.read_bytes()):
+                        print(marker)
+        require(not os.path.exists(directory))
+        if service:
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_prepared_prefix_service wine=true cre=false")
+        elif transfer:
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false")
+        else:
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_offline_engine_synthetic wine=false cre=false")
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print(f"WB_ENGINE_RESULT fail stage={stage}")
+        return 1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+    elif sys.argv[1:] == ["--guest-init"]:
+        print(GUEST_INIT)
+    elif len(sys.argv) in (5, 6, 7, 8):
+        model = sys.argv[6] if len(sys.argv) >= 7 else "max"
+        service = len(sys.argv) == 8
+        if model not in ("max", "Nehalem") or (service and (sys.argv[7] != "--service" or model != "Nehalem")):
+            sys.exit(2)
+        sys.exit(witness(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]),
+                         Path(sys.argv[5]) if len(sys.argv) >= 6 else None, model, service))
+    else:
+        sys.exit(2)

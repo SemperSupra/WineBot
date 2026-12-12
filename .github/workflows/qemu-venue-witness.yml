@@ -1,0 +1,544 @@
+name: QEMU TCG Synthetic Venue Witness
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/qemu-venue-witness.yml'
+      - 'scripts/rdte/qemu_venue_witness.py'
+      - 'scripts/rdte/qemu_engine_witness.py'
+      - 'scripts/rdte/qemu_service_probe.sh'
+      - 'scripts/rdte/qemu_service_journey.py'
+      - 'scripts/rdte/test_qemu_service_journey.py'
+
+permissions: {}
+
+jobs:
+  witness:
+    if: >-
+      github.repository == 'SemperSupra/WineBot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact public source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install distribution QEMU and binutils
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 binutils
+          dpkg-query -W qemu-system-x86 binutils
+      - name: Execute isolated synthetic TCG guest and QMP witness
+        shell: bash
+        env:
+          EXPECTED_SOURCE: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          python3 -m unittest discover -s scripts/rdte -p test_qemu_service_journey.py
+          python3 scripts/rdte/qemu_venue_witness.py --self-test
+          timeout --kill-after=10s 100s python3 scripts/rdte/qemu_venue_witness.py
+      - name: Materialize occurrence-local Linux boot inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends busybox-static kmod zstd e2fsprogs
+          release="$(uname -r)"
+          dpkg-query -S "/boot/vmlinuz-$release" "/boot/config-$release"
+          dpkg-query -W busybox-static
+          install -d -m 0700 "$RUNNER_TEMP/winebot-linux"
+          sudo install -m 0644 "/boot/vmlinuz-$release" "$RUNNER_TEMP/winebot-linux/kernel"
+          sudo install -m 0644 "/boot/config-$release" "$RUNNER_TEMP/winebot-linux/config"
+      - name: Boot real Linux and verify tracefs, cgroup and read-only storage controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=10s 210s python3 scripts/rdte/qemu_venue_witness.py --linux \
+            "$RUNNER_TEMP/winebot-linux/kernel" "$RUNNER_TEMP/winebot-linux/config" \
+            "$(command -v busybox)" "$(uname -r)"
+      - name: Materialize signed snapshot Linux userspace and Docker Engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends mmdebstrap qemu-utils
+          root="$RUNNER_TEMP/winebot-linux/rootfs"
+          sudo mmdebstrap --variant=minbase \
+            --include=docker.io,ca-certificates,kmod,iproute2,python3 \
+            noble "$root" \
+            "deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20250115T000000Z/ noble main universe"
+          sudo install -d "$root/usr/local/sbin" "$root/usr/local/bin"
+          python3 scripts/rdte/qemu_engine_witness.py --guest-init > "$RUNNER_TEMP/winebot-linux/guest-init"
+          sudo install -m 0755 "$RUNNER_TEMP/winebot-linux/guest-init" "$root/usr/local/sbin/wb-engine-init"
+          sudo install -m 0755 "$(command -v busybox)" "$root/usr/local/bin/wb-busybox"
+          sudo chroot "$root" dpkg-query -W | LC_ALL=C sort | sha256sum
+          sudo chroot "$root" dpkg-query -W docker.io containerd runc
+          disk="$RUNNER_TEMP/winebot-linux/rootfs.ext4"
+          truncate -s 2G "$disk"
+          sudo mke2fs -q -t ext4 -F -d "$root" "$disk"
+      - name: Boot full Linux and independently verify offline Docker effect
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/rdte/qemu_engine_witness.py --self-test
+          timeout --kill-after=10s 550s python3 scripts/rdte/qemu_engine_witness.py \
+            "$RUNNER_TEMP/winebot-linux/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$RUNNER_TEMP/winebot-linux/rootfs.ext4"
+
+      - name: Checkout pinned integrated WineBot source for offline guest transfer
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: fbbc57072d4f36d24864f9d8755a8aa6eb6bf9e1
+          path: winebot-candidate-source
+          persist-credentials: false
+      - name: Build exact-source instrumented candidate and prepare read-only transfer
+        shell: bash
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+          CANDIDATE_SOURCE: fbbc57072d4f36d24864f9d8755a8aa6eb6bf9e1
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          verifier="$GITHUB_WORKSPACE/scripts/rdte/qemu_venue_witness.py"
+          (
+            cd winebot-candidate-source
+            test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE"
+            git diff --quiet --exit-code
+            docker build --file docker/base.Dockerfile --target runtime \
+              --tag winebot-base:v2d . >"$stage/base-build.log" 2>&1 || {
+                python3 scripts/ci/project-candidate-build-log.py "$stage/base-build.log" || :
+                exit 1
+              }
+            docker build --file docker/Dockerfile --target intent-instrumented \
+              --build-arg BASE_IMAGE=winebot-base:v2d \
+              --build-arg "VCS_REF=$CANDIDATE_SOURCE" \
+              --build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --build-arg SOURCE_REPO=https://github.com/SemperSupra/WineBot \
+              --tag winebot:v2d-instrumented . >"$stage/image-build.log" 2>&1 || {
+                python3 scripts/ci/project-candidate-build-log.py "$stage/image-build.log" || :
+                exit 1
+              }
+          )
+          image="$(docker image inspect --format '{{.Id}}' winebot:v2d-instrumented)"
+          docker image inspect "$image" > "$stage/image-inspect.json"
+          python3 "$verifier" --verify-loaded-image "$stage/image-inspect.json" "$image" "$CANDIDATE_SOURCE"
+          install -d -m 0700 "$stage/transfer"
+          docker save winebot:v2d-instrumented | gzip -1 > "$stage/transfer/image.tar.gz"
+          digest="$(sha256sum "$stage/transfer/image.tar.gz" | cut -c1-64)"
+          size="$(stat -c %s "$stage/transfer/image.tar.gz")"
+          python3 "$verifier" --verify-transfer-bytes "$stage/transfer/image.tar.gz" "$digest" "$size"
+          printf 'WB_WINE_INPUT source=%s image=%s archive_sha256=%s bytes=%s\n' "$CANDIDATE_SOURCE" "$image" "$digest" "$size"
+          disk="$stage/transfer.ext4"
+          truncate -s "$((size + 256*1024*1024))" "$disk"
+          mke2fs -q -t ext4 -F -d "$stage/transfer" "$disk"
+          rm -- "$stage/transfer/image.tar.gz"
+          root="$stage/rootfs"
+          sudo install -d "$root/usr/local/lib/wb-witness" "$root/usr/local/etc"
+          sudo install -m 0644 "$verifier" "$root/usr/local/lib/wb-witness/qemu_venue_witness.py"
+          sh -n scripts/rdte/qemu_service_probe.sh
+          sudo install -m 0755 scripts/rdte/qemu_service_probe.sh "$root/usr/local/sbin/wb-service-probe"
+          sudo install -m 0644 scripts/rdte/qemu_service_journey.py \
+            "$root/usr/local/lib/wb-witness/qemu_service_journey.py"
+          printf '%s\n' "$image" "$CANDIDATE_SOURCE" "$digest" "$size" > "$stage/wine-expected"
+          sudo install -m 0644 "$stage/wine-expected" "$root/usr/local/etc/wb-wine-expected"
+          cat > "$stage/wine-worker" <<'WB_WORKER'
+          #!/bin/sh
+          set -eu
+          verifier=/usr/local/lib/wb-witness/qemu_venue_witness.py
+          expected=/usr/local/etc/wb-wine-expected
+          image=$(sed -n '1p' "$expected")
+          source=$(sed -n '2p' "$expected")
+          digest=$(sed -n '3p' "$expected")
+          size=$(sed -n '4p' "$expected")
+          mkdir -p /transfer
+          test "$(blockdev --getro /dev/vdc)" = 1
+          mount -t ext4 -o ro,noload /dev/vdc /transfer
+          echo WB_WINE_MEDIA_READ_ONLY
+          archive=/transfer/image.tar.gz
+          if docker image inspect "$image" >/dev/null 2>&1; then exit 1; fi
+          wrong=$(printf '%064d' 0)
+          test "$wrong" != "$digest"
+          if python3 "$verifier" --verify-transfer-bytes "$archive" "$wrong" "$size" >/dev/null; then exit 1; fi
+          echo WB_WINE_WRONG_DIGEST_REFUSED
+          python3 "$verifier" --verify-transfer-bytes "$archive" "$digest" "$size" >/dev/null
+          echo WB_WINE_ARCHIVE_VERIFIED
+          docker load --input "$archive" >/run/wb-wine-load.log 2>&1
+          docker image inspect "$image" > /run/wb-wine-image.json
+          python3 "$verifier" --verify-loaded-image /run/wb-wine-image.json "$image" "$source" >/dev/null
+          echo WB_WINE_IMAGE_VERIFIED
+          if test -x /usr/local/sbin/wb-service-probe; then
+            /bin/sh /usr/local/sbin/wb-service-probe "$image" "$source"
+            umount /transfer
+            exit 0
+          fi
+          mkdir -p /var/lib/wb-wine-state/home /var/lib/wb-wine-state/prefix
+          chown -R 1000:1000 /var/lib/wb-wine-state
+          test ! -e /effect/wine-receipt
+          # Scoped, bounded guest signal witness. No raw trace is projected.
+          sigtrace=/sys/kernel/tracing/instances/wb-wine-sigkill
+          trace_active=0
+          exec_trace_active=0
+          trace_prepare() {
+            if ! mountpoint -q /sys/kernel/tracing; then
+              mount -t tracefs tracefs /sys/kernel/tracing || return 1
+            fi
+            mkdir "$sigtrace" || return 1
+            echo 0 > "$sigtrace/tracing_on" &&
+              echo 256 > "$sigtrace/buffer_size_kb" &&
+              echo global > "$sigtrace/trace_clock" &&
+              echo 'sig == 9 || sig == 4 || sig == 6 || sig == 11 || sig == 31' > "$sigtrace/events/signal/signal_generate/filter" &&
+              echo 1 > "$sigtrace/events/signal/signal_generate/enable" &&
+              : > "$sigtrace/trace" &&
+              echo 1 > "$sigtrace/tracing_on" || return 1
+            sleep 60 &
+            control=$!
+            sleep 1
+            kill -KILL "$control" || return 1
+            wait "$control" 2>/dev/null || :
+            echo 0 > "$sigtrace/tracing_on" || return 1
+            grep -Eq 'signal_generate: sig=9 .*comm=sleep ' "$sigtrace/trace" || return 1
+            echo WB_SIGNAL_TRACE control_pass
+            # A separate, harmless ENOENT exec control verifies syscall tracing.
+            # No executable path, PID, or raw trace is emitted outside the guest.
+            exec_event="$sigtrace/events/syscalls/sys_exit_execve"
+            if test -w "$exec_event/filter" &&
+                echo 'ret < 0' > "$exec_event/filter" &&
+                echo 1 > "$exec_event/enable" &&
+                : > "$sigtrace/trace" &&
+                echo 1 > "$sigtrace/tracing_on"; then
+              sh -c 'exec /__wb_v2d_nonexistent_exec_control__' >/dev/null 2>&1 &
+              exec_control=$!
+              exec_rc=0
+              wait "$exec_control" || exec_rc=$?
+              echo 0 > "$sigtrace/tracing_on" || return 1
+              if test "$exec_rc" = 127 &&
+                  grep -E "[-]$exec_control[[:space:]]+\[" "$sigtrace/trace" |
+                    grep -Eq 'sys_execve[[:space:]]+->'; then
+                exec_trace_active=1
+                echo WB_EXEC_TRACE control_pass
+              fi
+            fi
+            if test "$exec_trace_active" != 1; then
+              echo WB_EXEC_TRACE unavailable
+              if test -w "$exec_event/enable"; then echo 0 > "$exec_event/enable" || :; fi
+            fi
+            : > "$sigtrace/trace" &&
+              echo 1 > "$sigtrace/tracing_on" || return 1
+          }
+          trace_collect() {
+            test "$trace_active" = 1 || return 0
+            echo 0 > "$sigtrace/tracing_on" || return 1
+            # Comm classes are hints, not process identity or causal attribution.
+            awk -v exec_active="$exec_trace_active" '
+              function taskpid(line, part) {
+                if (!match(line, /-[0-9]+[[:space:]]+\[/)) return ""
+                part=substr(line, RSTART+1, RLENGTH-1)
+                sub(/[[:space:]].*$/, "", part)
+                return part
+              }
+              /sys_execve[[:space:]]+->/ && exec_active == 1 {
+                p=taskpid($0)
+                if (p != "") {
+                  failed[p]=1
+                  if (p == wine_pid && !prior) later=1
+                }
+              }
+              /signal_generate: sig=(4|6|9|11|31) / {
+                sender=$0; sub(/^[[:space:]]+/, "", sender)
+                sub(/-[0-9]+[[:space:]].*$/, "", sender)
+                target=$0; sub(/^.* comm=/, "", target)
+                sub(/ pid=[0-9]+.*$/, "", target)
+                kind="other"
+                if (sender ~ /^timeout$/) kind="timeout"
+                else if (sender ~ /^(wine|wineserver)/) kind="wine"
+                else if (sender ~ /^(docker|containerd|runc)/) kind="runtime"
+                else if (sender ~ /^(kworker|kthreadd|kswapd|oom_reaper)/) kind="kernel"
+                else if (sender ~ /^python[0-9.]*$/) kind="python"
+                else if (sender ~ /^(sh|bash|dash)$/) kind="shell"
+                else if (sender ~ /^(ntdll|services\.exe|explorer\.exe|rpcss\.exe|cmd\.exe)/) kind="windows"
+                sig=$0; sub(/^.*signal_generate: sig=/, "", sig); sub(/ .*/, "", sig)
+                iswine=(target ~ /^(wine|wineserver|ntdll|services\.exe|explorer\.exe|rpcss\.exe|cmd\.exe)/)
+                if (sig == 9) {
+                  if (!any++) print "WB_SIGNAL_TRACE first_any_from_" kind
+                  if (iswine && !wine++) {
+                    print "WB_SIGNAL_TRACE first_wine_from_" kind
+                    code=$0; sub(/^.* code=/, "", code); sub(/ .*/, "", code)
+                    origin="unknown"
+                    if (code == "0") origin="user"
+                    else if (code == "-6") origin="tkill"
+                    else if (code == "128") origin="kernel"
+                    else if (code ~ /^-?[0-9]+$/) origin="other"
+                    print "WB_SIGNAL_ORIGIN " origin
+                    sender_pid=taskpid($0)
+                    wine_pid=""
+                    if (match($0, / pid=[0-9]+/))
+                      wine_pid=substr($0, RSTART+5, RLENGTH-5)
+                    if (sender_pid == "" || wine_pid == "")
+                      print "WB_SIGNAL_RELATION unknown"
+                    else if (sender_pid == wine_pid)
+                      print "WB_SIGNAL_RELATION self"
+                    else
+                      print "WB_SIGNAL_RELATION other"
+                    if (wine_pid != "" && failed[wine_pid]) prior=1
+                  }
+                } else if (iswine && !fatal[sig]++) {
+                  if (sig == 4) print "WB_SIGNAL_PRECURSOR sigill"
+                  else if (sig == 6) print "WB_SIGNAL_PRECURSOR sigabrt"
+                  else if (sig == 11) print "WB_SIGNAL_PRECURSOR sigsegv"
+                  else if (sig == 31) print "WB_SIGNAL_PRECURSOR sigsys"
+                }
+              }
+              END {
+                if (!any) print "WB_SIGNAL_TRACE no_signal"
+                if (!wine) print "WB_SIGNAL_TRACE no_wine_target"
+                if (exec_active == 1 && wine_pid != "") {
+                  if (prior) print "WB_EXEC_TRACE target_negative_before"
+                  else if (later) print "WB_EXEC_TRACE target_negative_after"
+                  else print "WB_EXEC_TRACE target_negative_not_observed"
+                }
+              }
+            ' "$sigtrace/trace" || return 1
+            awk -F: '
+              $1 ~ /^[[:space:]]*(overrun|dropped events)$/ {
+                seen++; if (($2+0)>0) lost=1
+              }
+              END {
+                if (!seen) print "WB_SIGNAL_TRACE loss_unknown"
+                else if (lost) print "WB_SIGNAL_TRACE loss_observed"
+                else print "WB_SIGNAL_TRACE loss_zero_reported"
+              }
+            ' "$sigtrace"/per_cpu/cpu*/stats || echo WB_SIGNAL_TRACE loss_unknown
+            echo 0 > "$sigtrace/events/signal/signal_generate/enable" || return 1
+            if test "$exec_trace_active" = 1; then
+              echo 0 > "$sigtrace/events/syscalls/sys_exit_execve/enable" || return 1
+            fi
+          }
+          if trace_prepare; then
+            trace_active=1
+          else
+            if test -w "$sigtrace/tracing_on"; then echo 0 > "$sigtrace/tracing_on" || :; fi
+            echo WB_SIGNAL_TRACE unavailable
+          fi
+          oom_before=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
+          if docker run --name wb-wine-command --pull=never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --memory 3g --pids-limit 512 \
+            --tmpfs /tmp:rw,mode=1777,size=256m \
+            --mount type=bind,src=/var/lib/wb-wine-state,dst=/state \
+            --mount type=bind,src=/effect,dst=/effect \
+            -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
+            -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+            --entrypoint /bin/sh "$image" -ec '
+              echo WB_CMD_STAGE version
+              test "$(wine --version)" = wine-11.0
+              echo WB_CMD_STAGE display
+              Xvfb :99 -screen 0 1024x768x24 -noreset >/tmp/xvfb.log 2>&1 &
+              xvfb=$!
+              trap "kill $xvfb 2>/dev/null || :" EXIT
+              ready=0
+              for i in $(seq 1 30); do
+                if xdpyinfo -display :99 >/dev/null 2>&1; then ready=1; break; fi
+                sleep 1
+              done
+              test "$ready" = 1
+              echo WB_CMD_STAGE prefix
+              # Isolate the deadline controller from its child process group.
+              # Python wait uses monotonic elapsed time; never signal our own group.
+              LC_ALL=C python3 - <<\PY_WATCHDOG
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          def run(argv, budget, grace, report):
+              child = subprocess.Popen(argv, start_new_session=True)
+              def emit(label):
+                  if report:
+                      print("WB_PREFIX_WATCHDOG " + label, flush=True)
+              def send(sig, label):
+                  try:
+                      os.killpg(child.pid, sig)
+                      emit(label)
+                  except ProcessLookupError:
+                      pass
+              try:
+                  rc = child.wait(timeout=budget)
+              except subprocess.TimeoutExpired:
+                  emit("deadline")
+                  send(signal.SIGTERM, "term_sent")
+                  try:
+                      child.wait(timeout=grace)
+                  except subprocess.TimeoutExpired:
+                      send(signal.SIGKILL, "kill_sent")
+                      child.wait(timeout=5)
+                  return 124
+              if rc < 0:
+                  emit("child_signaled")
+                  return 128 - rc
+              emit("child_success" if rc == 0 else "child_nonzero")
+              return rc
+
+          # Same interpreter and supervision primitive; no Wine state touched.
+          if (run([sys.executable, "-c", "pass"], 10, 2, False) != 0
+                  or run([sys.executable, "-c", "raise SystemExit(7)"], 10, 2, False) != 7
+                  or run(["sleep", "60"], 1, 2, False) != 124):
+              print("WB_PREFIX_WATCHDOG control_failed", flush=True)
+              raise SystemExit(1)
+          print("WB_PREFIX_WATCHDOG control_pass", flush=True)
+          raise SystemExit(run(["wineboot", "-i"], 900, 10, True))
+          PY_WATCHDOG
+              echo WB_CMD_STAGE command
+              timeout -k 10s 120s wine cmd /d /c "echo winebot-v2d>Z:\effect\wine-receipt"
+              echo WB_CMD_STAGE server_stop
+              wineserver -k
+              echo WB_CMD_STAGE server_wait
+              timeout 30s wineserver -w
+              echo WB_CMD_STAGE complete
+            ' >/run/wb-wine-command.log 2>&1; then
+            trace_collect || echo WB_SIGNAL_TRACE collect_failed
+          else
+            rc=$?
+            trace_collect || echo WB_SIGNAL_TRACE collect_failed
+            # Project only exact fixed markers and classified status; no raw output.
+            grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' /run/wb-wine-command.log || :
+            grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' /run/wb-wine-command.log || :
+            # Error-only Wine output remains inside the disposable guest. Emit fixed
+            # hints, not raw strings, and do not infer a root cause from a match.
+            if grep -Eq 'err:[[:alnum:]_]+:' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR error_channel
+            else
+              echo WB_WINE_ERROR no_error_channel
+            fi
+            if grep -Eiq 'failed to load|could not load|cannot load' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR loader_hint
+            fi
+            if grep -Eiq 'permission denied|operation not permitted|access denied' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR permission_hint
+            fi
+            if grep -Eiq 'unhandled exception|page fault|assertion failed' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR exception_hint
+            fi
+            oom_after=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
+            if test -n "$oom_before" && test -n "$oom_after"; then
+              if test "$oom_after" -gt "$oom_before"; then
+                echo WB_CMD_EXIT guest_oom_delta
+              else
+                echo WB_CMD_EXIT guest_oom_no_delta
+              fi
+            else
+              echo WB_CMD_EXIT guest_oom_unknown
+            fi
+            case "$rc" in
+              124) echo WB_CMD_EXIT timeout ;;
+              125) echo WB_CMD_EXIT docker_error ;;
+              126|127) echo WB_CMD_EXIT exec_error ;;
+              137) echo WB_CMD_EXIT killed ;;
+              *) echo WB_CMD_EXIT other ;;
+            esac
+            if test "$(docker inspect --format '{{.State.OOMKilled}}' wb-wine-command 2>/dev/null)" = true; then
+              echo WB_CMD_EXIT oom
+            fi
+            exit "$rc"
+          fi
+          echo WB_CMD_STAGE container_returned
+          test "$(docker inspect --format '{{.Image}}:{{.State.ExitCode}}:{{.State.Running}}' wb-wine-command)" = "$image:0:false"
+          echo WB_WINE_VERSION_11
+          echo WB_CMD_STAGE effect_check
+          test -s /effect/wine-receipt
+          echo WB_WINE_COMMAND_EFFECT
+          echo WB_CMD_STAGE retirement
+          docker rm wb-wine-command >/dev/null
+          test -z "$(docker ps -aq)"
+          umount /transfer
+          echo WB_WINE_RETIRED
+          WB_WORKER
+          sh -n "$stage/wine-worker"
+          # Extract the same command used in the two successful Nehalem trials.
+          python3 - "$stage/wine-worker" "$stage/wine-command" <<'PY_CONTROL'
+          import hashlib
+          import pathlib
+          import sys
+
+          worker = pathlib.Path(sys.argv[1]).read_text()
+          start = '--entrypoint /bin/sh "$image" -ec ' + chr(39)
+          end = chr(39) + ' >/run/wb-wine-command.log'
+          if worker.count(start) != 1 or worker.count(end) != 1:
+              raise SystemExit("ambiguous command extraction")
+          data = worker.split(start, 1)[1].split(end, 1)[0].encode()
+          digest = hashlib.sha256(data).hexdigest()
+          if digest != "711255b2954e76a025dd8196e5d2f3b8c20ef47539f0d1f845a27887890d6b84":
+              raise SystemExit("command differs from the qualified predecessor")
+          pathlib.Path(sys.argv[2]).write_bytes(data)
+          print("WB_NATIVE_CONTROL command_sha256=" + digest)
+          PY_CONTROL
+          sh -n "$stage/wine-command"
+          sudo install -m 0644 "$stage/wine-command" "$root/usr/local/lib/wb-witness/wine-command"
+          sudo install -m 0755 "$stage/wine-worker" "$root/usr/local/sbin/wb-wine-worker"
+          # Sparse base/overlay; fail rather than consume unadmitted capacity.
+          test "$(df --output=avail -B1 "$stage" | tail -1)" -ge $((7*1024*1024*1024))
+          truncate -s 10G "$stage/wine-rootfs.ext4"
+          sudo mke2fs -q -t ext4 -F -d "$root" "$stage/wine-rootfs.ext4"
+      - name: Matched same-image Linux container control before QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          control=$(mktemp -d "$stage/native-control.XXXXXXXX")
+          name=wb-v2d-native-control
+          image=$(docker image inspect --format '{{.Id}}' winebot:v2d-instrumented)
+          test "$image" = "$(sed -n '1p' "$stage/wine-expected")"
+          sudo install -d -m 0700 -o 1000 -g 1000 "$control/state" \
+            "$control/state/home" "$control/state/prefix" "$control/effect"
+          sudo test ! -e "$control/effect/wine-receipt"
+          if docker container inspect "$name" >/dev/null 2>&1; then
+            echo WB_NATIVE_CONTROL collision
+            exit 1
+          fi
+          # Create first so cleanup is scoped to the exact occurrence-local ID.
+          id=$(docker create --name "$name" --pull=never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --memory 3g --pids-limit 512 \
+            --tmpfs /tmp:rw,mode=1777,size=256m \
+            --mount "type=bind,src=$control/state,dst=/state" \
+            --mount "type=bind,src=$control/effect,dst=/effect" \
+            -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
+            -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+            --entrypoint /bin/sh "$image" -ec "$(cat "$stage/wine-command")")
+          trap 'docker rm -f "$id" >/dev/null 2>&1 || :' EXIT
+          rc=0
+          timeout -k 10s 1100s docker start -a "$id" >"$control/output" 2>&1 || rc=$?
+          grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' "$control/output" || :
+          grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' "$control/output" || :
+          state=$(docker inspect --format '{{.Image}}:{{.State.ExitCode}}:{{.State.Running}}' "$id")
+          if test "$rc" = 0 && test "$state" = "$image:0:false" &&
+             printf 'winebot-v2d\r\n' | sudo cmp -s - "$control/effect/wine-receipt"; then
+            echo WB_NATIVE_CONTROL pass
+          else
+            case "$rc" in
+              124) echo WB_NATIVE_CONTROL deadline ;;
+              137) echo WB_NATIVE_CONTROL killed ;;
+              *) echo WB_NATIVE_CONTROL failed ;;
+            esac
+          fi
+          docker rm -f "$id" >/dev/null
+          trap - EXIT
+          if docker inspect "$id" >/dev/null 2>&1; then exit 1; fi
+          echo WB_NATIVE_CONTROL retired
+      - name: Boot the prepared-prefix instrumented service and independently verify the GUI effect
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          sha256sum "$stage/kernel" "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" > "$stage/contrast-inputs.sha256"
+          rc=0
+          timeout --kill-after=10s 2250s python3 scripts/rdte/qemu_engine_witness.py \
+            "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service || rc=$?
+          sha256sum --status -c "$stage/contrast-inputs.sha256"
+          echo WB_SERVICE_INPUTS_UNCHANGED
+          exit "$rc"

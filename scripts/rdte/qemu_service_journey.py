@@ -1,0 +1,232 @@
+"""Exercise the normal WineBot API from the guest's isolated loopback client."""
+
+import http.client
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+TITLE = "winebot-candidate-probe.txt"
+TEXT = "WineBot disposable Wine 11 qualification"
+CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+VERIFY_EDITOR = rf"""#ErrorStdOut
+#NoEnv
+#NoTrayIcon
+SetTitleMatchMode, 1
+selector := "{TITLE} ahk_class Notepad"
+WinWait, %selector%,, 18
+if (ErrorLevel)
+    ExitApp, 42
+WinGet, matches, List, {TITLE}
+if (matches != 1)
+    ExitApp, 43
+window := matches1
+WinGet, editor_pid, PID, ahk_id %window%
+WinGet, image_name, ProcessName, ahk_id %window%
+WinGetClass, window_class, ahk_id %window%
+if (!editor_pid || image_name != "notepad.exe" || window_class != "Notepad")
+    ExitApp, 44
+WinGetTitle, title, ahk_id %window%
+if (title != "{TITLE}" && title != "{TITLE} - Notepad")
+    ExitApp, 45
+FileAppend, % title . "`n", *
+ExitApp, 0
+"""
+EDITOR_FAILURES = {
+    42: "editor_window_timeout",
+    43: "editor_title_ambiguous",
+    44: "editor_identity_mismatch",
+    45: "editor_title_unexpected",
+}
+EDITOR_HTTP_FAILURES = {
+    400: "editor_api_request_rejected",
+    401: "editor_api_auth_rejected",
+    403: "editor_api_auth_rejected",
+    404: "editor_api_route_unavailable",
+    405: "editor_api_route_unavailable",
+    409: "editor_api_preflight_failed",
+    413: "editor_api_request_rejected",
+    415: "editor_api_request_rejected",
+    422: "editor_api_request_rejected",
+    423: "editor_api_policy_denied",
+    429: "editor_api_unavailable",
+    503: "editor_api_unavailable",
+}
+
+
+def stage(name):
+    print(f"WB_SERVICE_API_STAGE {name}", flush=True)
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("synthetic service assertion failed")
+
+
+def request(path, token, body=None, *, timeout=30):
+    headers = {"X-API-Key": token} if token else {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    query = urllib.request.Request(
+        "http://127.0.0.1:8000" + path,
+        data=None if body is None else json.dumps(body).encode(),
+        headers=headers,
+    )
+    try:
+        with CLIENT.open(query, timeout=timeout) as response:
+            return response.status, json.loads(response.read(1048576))
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+def expect(path, token, body=None):
+    status, data = request(path, token, body)
+    require(status == 200 and isinstance(data, dict))
+    return data
+
+
+def discovery(observer, source):
+    info = expect("/health/runtime", observer)
+    require(info["contract"] == "winebot.runtime/1" and info["mode"] == "instrumented")
+    require(info["source_revision"] == source and info["release_channel"] == "candidate")
+
+
+def saved_text(path):
+    value = path.read_bytes()
+    encoding = "utf-16" if value.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return value.decode(encoding)
+
+
+def wait_for(predicate, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.5)
+    raise TimeoutError("synthetic service condition did not converge")
+
+
+def editor_failure(status, receipt):
+    if status != 200:
+        default = "editor_api_server_error" if 500 <= status < 600 else "editor_api_unexpected_status"
+        return EDITOR_HTTP_FAILURES.get(status, default)
+    if not isinstance(receipt, dict) or receipt.get("status") != "failed":
+        return "editor_receipt_malformed"
+    code = receipt.get("exit_code")
+    if type(code) is int and code != 0:
+        default = "editor_process_signaled" if code < 0 else "editor_process_nonzero"
+        return EDITOR_FAILURES.get(code, default)
+    # These are fixed safe_command messages from the pinned candidate. Never
+    # echo process output, error bodies or arbitrary response values.
+    if receipt.get("stderr") == "timeout":
+        return "editor_process_timeout"
+    if receipt.get("stderr") == "command not found":
+        return "editor_process_unavailable"
+    return "editor_process_failure_unknown"
+
+
+def verify_editor_window(writer):
+    stage("window")
+    time.sleep(0.2)
+    try:
+        status, receipt = request("/run/ahk", writer, {"script": VERIFY_EDITOR}, timeout=40)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        if isinstance(cause, TimeoutError):
+            reason = "editor_client_timeout"
+        elif isinstance(error, ValueError):
+            reason = "editor_receipt_malformed"
+        else:
+            reason = "editor_client_transport_failed"
+        print(f"WB_SERVICE_DIAGNOSTIC {reason}", flush=True)
+        raise ValueError("synthetic editor window response unavailable") from error
+    if status != 200 or not isinstance(receipt, dict) or receipt.get("status") != "ok":
+        print(f"WB_SERVICE_DIAGNOSTIC {editor_failure(status, receipt)}", flush=True)
+        raise ValueError("synthetic editor window verification did not complete")
+    title = receipt.get("stdout")
+    if not isinstance(title, str) or title.strip() not in (TITLE, f"{TITLE} - Notepad"):
+        print("WB_SERVICE_DIAGNOSTIC editor_title_unexpected", flush=True)
+        raise ValueError("synthetic editor title is outside the expected forms")
+    stage("window_verified")
+    return title.strip()
+
+
+def journey(writer, observer, effect):
+    require(saved_text(effect) == "seed\n")
+    stage("lease")
+    sessions = expect("/sessions", writer)["sessions"]
+    active = [session["session_id"] for session in sessions if session["active"] is True]
+    require(len(active) == 1 and re.fullmatch(r"[a-zA-Z0-9._-]+", active[0]))
+    control = f"/sessions/{active[0]}"
+    token = expect(control + "/control/challenge", writer, {})["token"]
+    time.sleep(0.2)
+    expect(control + "/control/grant", writer, {
+        "lease_seconds": 180, "user_ack": True, "challenge_token": token,
+    })
+
+    title = verify_editor_window(writer)
+
+    stage("keyboard")
+    time.sleep(0.2)
+    for keys in ("ctrl+a", TEXT, "ctrl+s"):
+        result = expect("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
+        require(result["backend"] == "ahk")
+        time.sleep(0.2)
+    stage("save")
+    wait_for(lambda: saved_text(effect) == TEXT, 25)
+
+    stage("trace")
+
+    def captured_input():
+        events = expect("/input/events?source=windows&limit=200", observer)["events"]
+        kinds = {event.get("event") for event in events if event.get("tool") == "ahk_hook"
+                 and TITLE in event.get("window_title", "")}
+        return {"keydown", "keyup"} <= kinds
+
+    wait_for(captured_input, 20)
+    stage("stop")
+    expect(control + "/user_intent", writer, {"intent": "STOP_NOW"})
+    require(request("/input/key", writer, {"keys": "must-not-be-delivered"})[0] == 423)
+    require(saved_text(effect) == TEXT)
+
+
+def run(phase, source, effect):
+    writer = os.environ.get("WB_WITNESS_TOKEN")
+    observer = os.environ.get("WB_OBSERVER_TOKEN")
+    if phase == "contract":
+        stage("contract")
+        discovery(observer, source)
+        require(request("/health/runtime", None)[0] in (401, 403))
+        require(request("/input/key", observer, {"keys": "must-not-be-delivered"})[0] == 403)
+    elif phase == "journey":
+        journey(writer, observer, effect)
+    elif phase == "observe":
+        stage("observe")
+        require(writer is None)
+        before = effect.read_bytes()
+        for _ in range(30):
+            discovery(observer, source)
+            trace = expect("/input/trace/windows/status", observer)
+            require(trace["running"] is True and trace["backend"] == "ahk")
+            require(request("/input/key", observer, {"keys": "must-not-be-delivered"})[0] == 403)
+            time.sleep(1)
+        require(effect.read_bytes() == before and saved_text(effect) == TEXT)
+    elif phase == "shutdown":
+        stage("shutdown")
+        result = expect("/lifecycle/shutdown?delay=1", writer, {})
+        require(result.get("status") == "shutting_down")
+    else:
+        raise ValueError("unsupported probe phase")
+
+
+if __name__ == "__main__":
+    try:
+        run(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print("WB_SERVICE_DIAGNOSTIC api_journey_failed", flush=True)
+        sys.exit(1)
