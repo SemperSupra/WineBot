@@ -8,15 +8,24 @@ same isolated session and independently checks GUI/file effects.
 import re
 import time
 from urllib.parse import quote
+from pathlib import PurePosixPath
 
 
 class SamplerWitnessError(ValueError):
     """Fixed safe failure, with no guest logs, paths, or credentials."""
 
 
+def _same_session(obj, session):
+    directory = obj.get("session_dir") if isinstance(obj, dict) else None
+    if not isinstance(directory, str) or not directory.startswith("/"):
+        return False
+    parts = PurePosixPath(directory).parts
+    return ".." not in directory.split("/") and parts[-1] == session
+
+
 def _status(call, session):
     status, obj = call("observer", "GET", "/input/trace/windows/status?session_id=" + quote(session, safe=""), None)
-    if status != 200 or not isinstance(obj, dict):
+    if status != 200 or not isinstance(obj, dict) or not _same_session(obj, session):
         raise SamplerWitnessError("sampler_status_unavailable")
     return obj
 
@@ -66,14 +75,15 @@ def witness(call, session, *, attempts=20, sleep=time.sleep):
         raise SamplerWitnessError("sampler_initial_state_invalid")
 
     stopped_code, stopped = call("writer", "POST", "/input/trace/windows/stop", {"session_id": session})
-    if stopped_code != 200 or not isinstance(stopped, dict) or stopped.get("status") != "stopped":
+    if (stopped_code != 200 or not _same_session(stopped, session)
+            or stopped.get("status") != "stopped"):
         raise SamplerWitnessError("sampler_stop_refused")
     _poll(call, session, _stopped, attempts=attempts, sleep=sleep)
 
     started_code, started = call("writer", "POST", "/input/trace/windows/start",
                                  {"session_id": session, "backend": "ahk"})
     new_pid = _pid(started) if isinstance(started, dict) else None
-    if (started_code != 200 or not isinstance(started, dict)
+    if (started_code != 200 or not _same_session(started, session)
             or started.get("status") != "started" or started.get("backend") != "ahk"
             or new_pid is None or new_pid == original_pid):
         raise SamplerWitnessError("sampler_restart_refused")
