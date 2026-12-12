@@ -13,14 +13,11 @@ from pathlib import Path
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-OPEN_EDITOR = rf"""#ErrorStdOut
+VERIFY_EDITOR = rf"""#ErrorStdOut
 #NoEnv
 #NoTrayIcon
 SetTitleMatchMode, 1
-Run, %A_WinDir%\system32\notepad.exe Z:\userdata\{TITLE},, UseErrorLevel, editor_pid
-if (ErrorLevel = "ERROR" || !editor_pid)
-    ExitApp, 41
-selector := "{TITLE} ahk_class Notepad ahk_pid " . editor_pid
+selector := "{TITLE} ahk_class Notepad"
 WinWait, %selector%,, 18
 if (ErrorLevel)
     ExitApp, 42
@@ -28,19 +25,22 @@ WinGet, matches, List, {TITLE}
 if (matches != 1)
     ExitApp, 43
 window := matches1
-WinGet, actual_pid, PID, ahk_id %window%
+WinGet, editor_pid, PID, ahk_id %window%
+WinGet, image_name, ProcessName, ahk_id %window%
 WinGetClass, window_class, ahk_id %window%
-if (actual_pid != editor_pid || window_class != "Notepad")
+if (!editor_pid || image_name != "notepad.exe" || window_class != "Notepad")
     ExitApp, 44
 WinGetTitle, title, ahk_id %window%
+if (title != "{TITLE}" && title != "{TITLE} - Notepad")
+    ExitApp, 45
 FileAppend, % title . "`n", *
 ExitApp, 0
 """
 EDITOR_FAILURES = {
-    41: "editor_launch_failed",
     42: "editor_window_timeout",
     43: "editor_title_ambiguous",
     44: "editor_identity_mismatch",
+    45: "editor_title_unexpected",
 }
 EDITOR_HTTP_FAILURES = {
     400: "editor_api_request_rejected",
@@ -130,11 +130,11 @@ def editor_failure(status, receipt):
     return "editor_process_failure_unknown"
 
 
-def launch_editor(writer):
-    stage("launch")
+def verify_editor_window(writer):
+    stage("window")
     time.sleep(0.2)
     try:
-        status, receipt = request("/run/ahk", writer, {"script": OPEN_EDITOR}, timeout=40)
+        status, receipt = request("/run/ahk", writer, {"script": VERIFY_EDITOR}, timeout=40)
     except (OSError, http.client.HTTPException, ValueError) as error:
         cause = error.reason if isinstance(error, urllib.error.URLError) else error
         if isinstance(cause, TimeoutError):
@@ -144,15 +144,15 @@ def launch_editor(writer):
         else:
             reason = "editor_client_transport_failed"
         print(f"WB_SERVICE_DIAGNOSTIC {reason}", flush=True)
-        raise ValueError("synthetic editor launch response unavailable") from error
+        raise ValueError("synthetic editor window response unavailable") from error
     if status != 200 or not isinstance(receipt, dict) or receipt.get("status") != "ok":
         print(f"WB_SERVICE_DIAGNOSTIC {editor_failure(status, receipt)}", flush=True)
-        raise ValueError("synthetic editor launch did not complete")
+        raise ValueError("synthetic editor window verification did not complete")
     title = receipt.get("stdout")
     if not isinstance(title, str) or title.strip() not in (TITLE, f"{TITLE} - Notepad"):
         print("WB_SERVICE_DIAGNOSTIC editor_title_unexpected", flush=True)
         raise ValueError("synthetic editor title is outside the expected forms")
-    stage("window")
+    stage("window_verified")
     return title.strip()
 
 
@@ -169,7 +169,7 @@ def journey(writer, observer, effect):
         "lease_seconds": 180, "user_ack": True, "challenge_token": token,
     })
 
-    title = launch_editor(writer)
+    title = verify_editor_window(writer)
 
     stage("keyboard")
     time.sleep(0.2)

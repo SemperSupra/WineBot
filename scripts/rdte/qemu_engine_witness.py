@@ -267,7 +267,7 @@ SERVICE_MARKERS = (
     "WB_SERVICE_RETIRED",
 )
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
-    "contract", "lease", "launch", "window", "keyboard", "save", "trace", "stop", "observe",
+    "contract", "lease", "window", "window_verified", "keyboard", "save", "trace", "stop", "observe",
 ))
 SERVICE_RETIREMENT = (
     "WB_SERVICE_DIAGNOSTIC retired_by_api",
@@ -289,7 +289,7 @@ SERVICE_DIAGNOSTICS = {
         "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
         "health_invariants", "health_degraded", "health_auth", "health_http_error",
         "health_timeout", "health_unreachable", "health_unparseable", "api_journey_failed",
-        "editor_launch_failed", "editor_window_timeout", "editor_title_ambiguous",
+        "editor_window_timeout", "editor_title_ambiguous",
         "editor_identity_mismatch", "editor_title_unexpected", "editor_receipt_malformed",
         "editor_api_request_rejected", "editor_api_auth_rejected", "editor_api_route_unavailable",
         "editor_api_preflight_failed", "editor_api_policy_denied", "editor_api_unavailable",

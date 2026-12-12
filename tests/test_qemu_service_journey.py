@@ -1,4 +1,4 @@
-"""Synthetic regression tests for the QEMU guest's editor launch receipt."""
+"""Synthetic regression tests for the QEMU guest's editor window receipt."""
 
 import io
 import unittest
@@ -11,17 +11,17 @@ from scripts.rdte import qemu_service_journey as probe
 CONTROL = "/sessions/synthetic-session"
 
 
-def responses(launch):
+def responses(window):
     return [
         (200, {"sessions": [{"active": True, "session_id": "synthetic-session"}]}),
         (200, {"token": "challenge"}),
         (200, {}),
-        launch,
+        window,
     ]
 
 
 class EditorJourneyTests(unittest.TestCase):
-    def test_native_launch_receipt_drives_targeted_keys(self):
+    def test_native_window_receipt_drives_targeted_keys(self):
         title = f"{probe.TITLE} - Notepad"
         effect = Mock()
         effect.read_bytes.side_effect = [b"seed\n", probe.TEXT.encode(), probe.TEXT.encode()]
@@ -45,22 +45,23 @@ class EditorJourneyTests(unittest.TestCase):
             "/sessions", CONTROL + "/control/challenge", CONTROL + "/control/grant", "/run/ahk",
         ])
         self.assertEqual(calls[3].args[1], "writer")
-        self.assertEqual(calls[3].args[2], {"script": probe.OPEN_EDITOR})
+        self.assertEqual(calls[3].args[2], {"script": probe.VERIFY_EDITOR})
+        self.assertNotRegex(calls[3].args[2]["script"], r"(?mi)^\s*Run(?:Wait)?\s*,")
         self.assertEqual([call.args[2] for call in calls[4:7]], [
             {"keys": key, "window_title": title, "backend": "ahk"}
             for key in ("ctrl+a", probe.TEXT, "ctrl+s")
         ])
         self.assertEqual(output.getvalue().splitlines()[:4], [
-            "WB_SERVICE_API_STAGE lease", "WB_SERVICE_API_STAGE launch",
-            "WB_SERVICE_API_STAGE window", "WB_SERVICE_API_STAGE keyboard",
+            "WB_SERVICE_API_STAGE lease", "WB_SERVICE_API_STAGE window",
+            "WB_SERVICE_API_STAGE window_verified", "WB_SERVICE_API_STAGE keyboard",
         ])
 
-    def test_failed_or_unexpected_launch_never_sends_input(self):
-        for launch, reason in (
-            ((200, {"status": "failed", "exit_code": 41}), "editor_launch_failed"),
+    def test_failed_or_unexpected_window_never_sends_input(self):
+        for window, reason in (
             ((200, {"status": "failed", "exit_code": 42}), "editor_window_timeout"),
             ((200, {"status": "failed", "exit_code": 43}), "editor_title_ambiguous"),
             ((200, {"status": "failed", "exit_code": 44}), "editor_identity_mismatch"),
+            ((200, {"status": "failed", "exit_code": 45}), "editor_title_unexpected"),
             ((401, None), "editor_api_auth_rejected"),
             ((403, None), "editor_api_auth_rejected"),
             ((404, None), "editor_api_route_unavailable"),
@@ -85,7 +86,7 @@ class EditorJourneyTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 effect = Mock()
                 effect.read_bytes.return_value = b"seed\n"
-                with patch.object(probe, "request", side_effect=responses(launch)) as request, patch.object(
+                with patch.object(probe, "request", side_effect=responses(window)) as request, patch.object(
                     probe.time, "sleep"
                 ), redirect_stdout(io.StringIO()) as output, self.assertRaises(ValueError):
                     probe.journey("writer", "observer", effect)

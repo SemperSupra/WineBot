@@ -209,6 +209,7 @@ container=$(docker create --name "$name" --pull=never --network none --read-only
     -e WINEBOT_CONFIG_ROOT=/config -e WINEBOT_SYNC_OPENBOX_CONFIG=0 \
     -e WINEBOT_INSTANCE_CONTROL_MODE=hybrid -e WINEBOT_SESSION_CONTROL_MODE=hybrid \
     -e WINE_DPI=144 -e WINE_FONT_SMOOTHING=grayscale -e INIT_PREFIX=1 \
+    -e APP_EXE=notepad.exe -e 'APP_ARGS=Z:\userdata\winebot-candidate-probe.txt' \
     -e ENABLE_API=1 -e ENABLE_VNC=1 -e WINE_INSTALL_MS_FONTS=0 \
     -e VNC_PASSWORD=synthetic-qemu-vnc-local-only \
     -e "API_TOKEN=$writer" -e "API_READONLY_TOKEN=$observer" "$image")
