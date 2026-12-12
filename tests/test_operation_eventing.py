@@ -18,7 +18,12 @@ from fastapi.testclient import TestClient
 from api import server
 from api.core import operations
 from api.core.operation_journal import OperationJournal
-from api.core.recorder_capture import begin_capture, capture_phase, current_capture, write_capture_phase
+from api.core.recorder_capture import (
+    begin_capture,
+    capture_phase,
+    current_capture,
+    write_capture_phase,
+)
 from api.routers import automation, lifecycle, recording
 from api.utils.files import append_lifecycle_event, ensure_recording_timeline_id
 

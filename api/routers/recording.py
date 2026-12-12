@@ -73,9 +73,7 @@ def _recording_stop_outcome(session_dir: str, capture: RecorderCapture) -> bool 
 def _recording_resume_outcome(session_dir: str, capture: RecorderCapture) -> bool | ObservationFailure:
     if current_capture(session_dir) != capture:
         return ObservationFailure("Recorder capture ended or was replaced before resume was observed")
-    if capture_phase(session_dir, capture) == "recording" and current_capture(session_dir) == capture:
-        return True
-    return False
+    return capture_phase(session_dir, capture) == "recording" and current_capture(session_dir) == capture
 
 DEFAULT_SESSION_ROOT = "/artifacts/sessions"
 

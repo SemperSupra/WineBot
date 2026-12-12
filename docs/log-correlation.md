@@ -106,6 +106,8 @@ Launcher JSON events go to stderr. On verified Docker start or stop, `runtime_id
 
 An active or paused recorder emits its own capture heartbeats, including for automatic startup recording. `GET /logs/tail?source=recorder_events` reads the session’s recorder event log. The recorder includes the segment and timeline IDs, and carries the work and operation IDs when an API request starts capture.
 
+For a managed recorder, stop and resume operation events include the bound `capture_id` from dispatch onward. Join it to the same field in the recorder event log. Stop reconciles against that capture’s finalization receipt even after another recorder starts in the session. Resume requires the original capture to reach recording. An older PID-only recorder can receive a stop, but its operation cannot confirm finalization without a matching receipt.
+
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `WINEBOT_LOG_LEVEL` | `WARNING` in the disposable profile | Threshold for runtime API, Uvicorn and recorder logs. |
