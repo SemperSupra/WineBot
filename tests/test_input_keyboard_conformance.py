@@ -342,7 +342,10 @@ def test_xdotool_delivery_mode_not_silently_changed(window_id, expected):
 @pytest.mark.parametrize("title,window_id,error", [
     ("", None, "ahk_target_invalid"),
     ("  ", None, "ahk_target_invalid"),
-    ("bad\\nselector", None, "ahk_target_invalid"),
+    ("bad\nselector", None, "ahk_target_invalid"),
+    ("bad\rselector", None, "ahk_target_invalid"),
+    ("bad\0selector", None, "ahk_target_invalid"),
+    ("bad\x7fselector", None, "ahk_target_invalid"),
     ("a" * 1025, None, "ahk_target_invalid"),
     (None, "12345", "ahk_native_title_required"),
 ])
@@ -359,12 +362,11 @@ def test_ahk_invalid_target_does_not_dispatch(tmp_path, title, window_id, error)
     assert not (tmp_path / "scripts").exists()
 
 
-def test_ahk_target_refusal_and_literal_binding(tmp_path):
+@pytest.mark.parametrize("title", ["Notepad, ahk_id 123", r"bad\nselector"])
+def test_ahk_target_refusal_and_literal_binding(tmp_path, title):
     import asyncio
 
     from api.routers.input import _send_keys
-
-    title = "Notepad, ahk_id 123"
     with patch("api.routers.input.safe_command", return_value={"ok": False, "exit_code": 42}) as command, patch(
         "api.routers.input.to_wine_path", side_effect=lambda path: path
     ):
