@@ -1,0 +1,183 @@
+#!/bin/sh
+# Run inside the existing offline QEMU guest after image admission.
+set -eu
+image=$1
+source=$2
+probe=/usr/local/lib/wb-witness/candidate_runtime_probe.py
+state=/var/lib/wb-service
+name=wb-wine-service
+writer=synthetic-qemu-writer-local-only
+observer=synthetic-qemu-observer-local-only
+stage=state
+container=
+
+shutdown() {
+    timeout -k 5s 45s docker exec -i "$container" python3 - <<'PY'
+import json
+import os
+import urllib.request
+
+request = urllib.request.Request(
+    "http://127.0.0.1:8000/lifecycle/shutdown?delay=1",
+    data=b"", headers={"X-API-Key": os.environ["API_TOKEN"]}, method="POST",
+)
+with urllib.request.urlopen(request, timeout=30) as response:
+    result = json.loads(response.read(16384))
+    if response.status != 200 or result.get("status") != "shutting_down":
+        raise SystemExit(1)
+PY
+}
+
+cleanup() {
+    rc=$?
+    trap - EXIT
+    if [ "$rc" -ne 0 ]; then
+        printf 'WB_SERVICE_FAIL stage=%s\n' "$stage"
+        if [ -n "$container" ]; then
+            if [ "$stage" = readiness ]; then
+                docker logs --tail 200 "$container" >/run/wb-service.log 2>&1 || :
+                if grep -Fxq 'WINE_PREFIX_DIAGNOSTIC stage=init_failed' /run/wb-service.log; then
+                    echo WB_SERVICE_DIAGNOSTIC prefix_init_failed
+                elif grep -Eq '^WINEBOT_STARTUP_ERROR stage=(configuration|infrastructure|wine|services)(/[^[:space:]]+)? rc=[0-9]+$' /run/wb-service.log; then
+                    echo WB_SERVICE_DIAGNOSTIC entrypoint_failed
+                else
+                    echo WB_SERVICE_DIAGNOSTIC readiness_unclassified
+                fi
+            fi
+            shutdown >/dev/null 2>&1 || :
+            timeout -k 5s 45s docker rm -f "$container" >/dev/null 2>&1 || :
+        fi
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+test ! -e "$state" && test ! -e /effect/userdata
+mkdir -m 0700 "$state" /effect/userdata
+for dir in prefix home config artifacts shared; do
+    mkdir -m 0700 "$state/$dir"
+done
+timeout -k 5s 30s docker run --rm --pull=never --network none --read-only \
+    --user 0:0 --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
+    --pids-limit 32 --memory 128m \
+    --mount "type=bind,src=$state/prefix,dst=/state/prefix" \
+    --mount "type=bind,src=$state/home,dst=/state/home" \
+    --mount "type=bind,src=$state/config,dst=/state/config" \
+    --mount type=bind,src=/effect/userdata,dst=/state/userdata \
+    --mount "type=bind,src=$state/artifacts,dst=/state/artifacts" \
+    --mount "type=bind,src=$state/shared,dst=/state/shared" \
+    --entrypoint /bin/sh "$image" /scripts/layers/prepare-state.sh >/run/wb-init.log 2>&1
+echo WB_SERVICE_STATE_READY
+
+stage=launch
+container=$(docker create --name "$name" --pull=never --network none --read-only \
+    --user 1000:1000 --init --cap-drop ALL --security-opt no-new-privileges \
+    --pids-limit 512 --memory 3g --memory-swap 3g --cpus 2 --shm-size 128m \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+    --tmpfs /run:rw,nosuid,nodev,mode=0755,size=64m \
+    --tmpfs /var/tmp:rw,nosuid,nodev,mode=1777,size=64m \
+    --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
+    --mount "type=bind,src=$state/home,dst=/home/winebot" \
+    --mount "type=bind,src=$state/config,dst=/config" \
+    --mount type=bind,src=/effect/userdata,dst=/userdata \
+    --mount "type=bind,src=$state/artifacts,dst=/artifacts" \
+    --mount "type=bind,src=$state/shared,dst=/winebot-shared" \
+    -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 \
+    -e DISPLAY=:99 -e SCREEN=1280x720x24 -e MODE=interactive -e BUILD_INTENT=rel \
+    -e WINEBOT_RUNTIME_MODE=instrumented -e WINEBOT_STATE_MODEL=layered \
+    -e WINEBOT_CONFIG_ROOT=/config -e WINEBOT_SYNC_OPENBOX_CONFIG=0 \
+    -e WINEBOT_INSTANCE_CONTROL_MODE=hybrid -e WINEBOT_SESSION_CONTROL_MODE=hybrid \
+    -e WINE_DPI=144 -e WINE_FONT_SMOOTHING=grayscale -e INIT_PREFIX=1 \
+    -e ENABLE_API=1 -e ENABLE_VNC=1 -e WINE_INSTALL_MS_FONTS=0 \
+    -e VNC_PASSWORD=synthetic-qemu-vnc-local-only \
+    -e "API_TOKEN=$writer" -e "API_READONLY_TOKEN=$observer" "$image")
+test "$(docker inspect --format '{{.Image}}:{{.Path}}:{{.Config.User}}:{{.HostConfig.NetworkMode}}:{{.HostConfig.ReadonlyRootfs}}' "$container")" \
+    = "$image:/entrypoint.sh:1000:1000:none:true"
+docker start "$container" >/dev/null
+echo WB_SERVICE_STARTED
+
+stage=readiness
+ready=0
+deadline=$(($(date +%s) + 540))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+    test "$(docker inspect --format '{{.State.Running}}' "$container")" = true
+    if timeout 10s docker exec "$container" python3 /scripts/diagnostics/runtime-ready.py >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 5
+done
+test "$ready" = 1
+timeout -k 5s 40s docker exec -i "$container" python3 - instrumented health \
+    < "$probe" >/run/wb-health.log 2>&1
+grep -Fxq 'WINE11_CANDIDATE mode=instrumented phase=health result=pass' /run/wb-health.log
+echo WB_SERVICE_HEALTH_READY
+
+stage=gui
+timeout -k 5s 150s docker exec -i "$container" python3 - instrumented journey \
+    < "$probe" >/run/wb-journey.log 2>&1
+grep -Fxq 'WINE11_CANDIDATE mode=instrumented phase=journey result=pass' /run/wb-journey.log
+grep -Fxq 'WINE11_CANDIDATE_TRACE mode=instrumented result=pass' /run/wb-journey.log
+echo WB_SERVICE_GUI_AND_TRACE_READY
+
+# The separate API client shares the loopback namespace only. It receives no
+# writable state mounts or writer credential. Sample once per second after
+# a matching 30-second quiet interval, allowing for the HTTP request time.
+for observation in off on; do
+    stage="observer_$observation"
+    timeout -k 5s 150s docker run --rm -i --pull=never --network "container:$container" \
+        --read-only --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 32 --memory 128m --entrypoint python3 "$image" - \
+        "$source" "$observation" "$observer" >/run/wb-observer.log 2>&1 <<'PY'
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+source, observation, token = sys.argv[1:]
+
+
+def request(path, headers, body=None):
+    request = urllib.request.Request("http://127.0.0.1:8000" + path, data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return response.status, json.loads(response.read(262144))
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+if request("/health/runtime", {})[0] not in (401, 403):
+    raise SystemExit(1)
+if observation == "off":
+    time.sleep(30)
+else:
+    read_headers = {"X-API-Key": token}
+    write_headers = {**read_headers, "Content-Type": "application/json"}
+    for _ in range(30):
+        status, data = request("/health/runtime", read_headers)
+        if status != 200 or data["source_revision"] != source or data["mode"] != "instrumented":
+            raise SystemExit(1)
+        status, data = request("/input/trace/windows/status", read_headers)
+        if status != 200 or data["running"] is not True or data["backend"] != "ahk":
+            raise SystemExit(1)
+        if request("/input/key", write_headers, b'{"keys":"must-not-be-delivered"}')[0] != 403:
+            raise SystemExit(1)
+        time.sleep(1)
+PY
+    timeout -k 5s 40s docker exec -i "$container" python3 - instrumented replay \
+        < "$probe" >/run/wb-replay.log 2>&1
+    grep -Fxq 'WINE11_CANDIDATE mode=instrumented phase=replay result=pass' /run/wb-replay.log
+    printf 'WB_SERVICE_OBSERVER_%s\n' "$(printf '%s' "$observation" | tr 'a-z' 'A-Z')"
+done
+
+stage=shutdown
+shutdown >/run/wb-shutdown.log 2>&1
+exit_status=$(timeout -k 5s 90s docker wait "$container")
+# The accepted API operation terminates PID 1 with SIGTERM; the Docker init
+# process may preserve that status rather than translate it to zero.
+case "$exit_status" in 0|143) ;; *) exit 1 ;; esac
+test "$(docker inspect --format '{{.State.Running}}:{{.State.OOMKilled}}' "$container")" = false:false
+docker rm "$container" >/dev/null
+container=
+test -z "$(docker ps -aq)"
+echo WB_SERVICE_RETIRED

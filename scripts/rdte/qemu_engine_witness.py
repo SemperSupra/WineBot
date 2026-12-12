@@ -1,6 +1,6 @@
 """Stock-QEMU full userspace and offline Docker Engine prerequisite.
 
-Optional same-job Wine image command witness; no connected CRE, network,
+Optional same-job Wine image command or service witness; no connected CRE, network,
 publication or physical qualification.
 The host checks a separate effect disk after clean guest retirement.
 """
@@ -209,7 +209,9 @@ def failure_diagnostics(raw):
         if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
                for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
-    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS | PREFIX_CAUSAL_DIAGNOSTICS)))
+    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS)
+                          | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
+                          | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS)))
     return markers
 
 
@@ -254,15 +256,41 @@ PREFIX_CAUSAL_DIAGNOSTICS = {
                                       "permission_hint", "exception_hint")),
 }
 WINE_EFFECT = b"winebot-v2d\r\n"
+SERVICE_MARKERS = (
+    "WB_SERVICE_STATE_READY",
+    "WB_SERVICE_STARTED",
+    "WB_SERVICE_HEALTH_READY",
+    "WB_SERVICE_GUI_AND_TRACE_READY",
+    "WB_SERVICE_OBSERVER_OFF",
+    "WB_SERVICE_OBSERVER_ON",
+    "WB_SERVICE_RETIRED",
+)
+SERVICE_DIAGNOSTICS = {
+    *("WB_SERVICE_FAIL stage=" + stage for stage in (
+        "state", "launch", "readiness", "gui", "observer_off", "observer_on", "shutdown",
+    )),
+    "WB_SERVICE_DIAGNOSTIC prefix_init_failed",
+    "WB_SERVICE_DIAGNOSTIC entrypoint_failed",
+    "WB_SERVICE_DIAGNOSTIC readiness_unclassified",
+}
+SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
 
 
-def verify_wine_serial(raw):
+def verify_wine_serial(raw, service=False):
     lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
-    require([line for line in lines if line.startswith("WB_WINE_")] == list(WINE_MARKERS))
+    expected = (*WINE_MARKERS[:4], *SERVICE_MARKERS) if service else WINE_MARKERS
+    observed = [line for line in lines if line.startswith(("WB_WINE_", "WB_SERVICE_"))]
+    require(observed == list(expected))
 
 
 def verify_wine_effect(value):
     require(value == WINE_EFFECT)
+
+
+def verify_service_effect(value):
+    # Match the saved-text contract of the pinned probe, including Notepad BOMs.
+    encoding = "utf-16" if value.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    require(value.decode(encoding) == SERVICE_EFFECT)
 
 
 def self_test():
@@ -350,11 +378,34 @@ def self_test():
                 "WB_SIGNAL_RELATION self"])
     require(failure_diagnostics(b"WB_EXEC_TRACE raw pid=1\nWB_SIGNAL_RELATION self extra\n") == [])
     print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
+    service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_MARKERS)) + "\n").encode()
+    verify_wine_serial(service_good, service=True)
+    for encoding in ("utf-8", "utf-8-sig", "utf-16"):
+        verify_service_effect(SERVICE_EFFECT.encode(encoding))
+    for bad in (service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b""),
+                service_good + b"WB_SERVICE_FAIL stage=shutdown\n",
+                service_good + b"WB_SERVICE_RETIRED\n", wine_good):
+        try:
+            verify_wine_serial(bad, service=True)
+        except ValueError:
+            continue
+        raise ValueError("invalid service serial accepted")
+    for bad in (b"", b"seed\n", b"must-not-be-delivered", b"\xff\xfe\xff",
+                (SERVICE_EFFECT + "\n").encode()):
+        try:
+            verify_service_effect(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid service effect accepted")
+    require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
+            == ["WB_SERVICE_FAIL stage=gui"])
+    print("WB_SERVICE_SELF_TEST positive=5 negative=9 scope=synthetic")
 
 
-def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max"):
+def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=False):
     require(cpu_model in ("max", "Nehalem"))
     require(transfer is not None or cpu_model == "max")
+    require(not service or (transfer is not None and cpu_model == "Nehalem"))
     print(f"WB_ENGINE_CPU model={cpu_model} accel=tcg", flush=True)
     stage = "inputs"
     process = None
@@ -436,7 +487,7 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max"):
                 # Public-safe fixed fixture; only emit scoped stage markers.
                 verify_serial(raw, wine=bool(transfer))
                 if transfer:
-                    verify_wine_serial(raw)
+                    verify_wine_serial(raw, service=service)
                 for line in raw.decode("ascii", errors="replace").splitlines():
                     if line.startswith("WB_ENGINE_"):
                         print(line)
@@ -448,12 +499,17 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max"):
                 require(file_digest(rootfs) == before)
                 print("WB_ENGINE_EFFECT host_readback=pass base_unchanged=true")
                 if transfer:
+                    effect_path = "/userdata/winebot-candidate-probe.txt" if service else "/wine-receipt"
                     wine_value = subprocess.check_output(
-                        ["debugfs", "-R", "cat /wine-receipt", str(effect)],
+                        ["debugfs", "-R", f"cat {effect_path}", str(effect)],
                         stderr=subprocess.DEVNULL, timeout=15)
-                    verify_wine_effect(wine_value)
                     require(file_digest(transfer) == transfer_before)
-                    print("WB_WINE_EFFECT host_readback=pass transfer_unchanged=true")
+                    if service:
+                        verify_service_effect(wine_value)
+                        print("WB_SERVICE_EFFECT host_readback=pass transfer_unchanged=true")
+                    else:
+                        verify_wine_effect(wine_value)
+                        print("WB_WINE_EFFECT host_readback=pass transfer_unchanged=true")
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -462,7 +518,9 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max"):
                     for marker in failure_diagnostics(serial.read_bytes()):
                         print(marker)
         require(not os.path.exists(directory))
-        if transfer:
+        if service:
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_service wine=true cre=false")
+        elif transfer:
             print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false")
         else:
             print("WB_ENGINE_RESULT pass scope=stock_qemu_offline_engine_synthetic wine=false cre=false")
@@ -477,11 +535,12 @@ if __name__ == "__main__":
         self_test()
     elif sys.argv[1:] == ["--guest-init"]:
         print(GUEST_INIT)
-    elif len(sys.argv) in (5, 6, 7):
-        model = sys.argv[6] if len(sys.argv) == 7 else "max"
-        if model not in ("max", "Nehalem"):
+    elif len(sys.argv) in (5, 6, 7, 8):
+        model = sys.argv[6] if len(sys.argv) >= 7 else "max"
+        service = len(sys.argv) == 8
+        if model not in ("max", "Nehalem") or (service and (sys.argv[7] != "--service" or model != "Nehalem")):
             sys.exit(2)
         sys.exit(witness(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]),
-                         Path(sys.argv[5]) if len(sys.argv) >= 6 else None, model))
+                         Path(sys.argv[5]) if len(sys.argv) >= 6 else None, model, service))
     else:
         sys.exit(2)

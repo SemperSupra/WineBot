@@ -6,6 +6,7 @@ on:
       - '.github/workflows/qemu-venue-witness.yml'
       - 'scripts/rdte/qemu_venue_witness.py'
       - 'scripts/rdte/qemu_engine_witness.py'
+      - 'scripts/rdte/qemu_service_probe.sh'
 
 permissions: {}
 
@@ -136,6 +137,10 @@ jobs:
           root="$stage/rootfs"
           sudo install -d "$root/usr/local/lib/wb-witness" "$root/usr/local/etc"
           sudo install -m 0644 "$verifier" "$root/usr/local/lib/wb-witness/qemu_venue_witness.py"
+          sh -n scripts/rdte/qemu_service_probe.sh
+          sudo install -m 0755 scripts/rdte/qemu_service_probe.sh "$root/usr/local/sbin/wb-service-probe"
+          sudo install -m 0644 winebot-candidate-source/tests/qualification/candidate_runtime_probe.py \
+            "$root/usr/local/lib/wb-witness/candidate_runtime_probe.py"
           printf '%s\n' "$image" "$CANDIDATE_SOURCE" "$digest" "$size" > "$stage/wine-expected"
           sudo install -m 0644 "$stage/wine-expected" "$root/usr/local/etc/wb-wine-expected"
           cat > "$stage/wine-worker" <<'WB_WORKER'
@@ -163,6 +168,11 @@ jobs:
           docker image inspect "$image" > /run/wb-wine-image.json
           python3 "$verifier" --verify-loaded-image /run/wb-wine-image.json "$image" "$source" >/dev/null
           echo WB_WINE_IMAGE_VERIFIED
+          if test -x /usr/local/sbin/wb-service-probe; then
+            /bin/sh /usr/local/sbin/wb-service-probe "$image" "$source"
+            umount /transfer
+            exit 0
+          fi
           mkdir -p /var/lib/wb-wine-state/home /var/lib/wb-wine-state/prefix
           chown -R 1000:1000 /var/lib/wb-wine-state
           test ! -e /effect/wine-receipt
@@ -514,32 +524,16 @@ jobs:
           trap - EXIT
           if docker inspect "$id" >/dev/null 2>&1; then exit 1; fi
           echo WB_NATIVE_CONTROL retired
-      - name: Boot exact instrumented image offline and independently verify Wine command
+      - name: Boot exact instrumented service offline and independently verify the GUI effect
         shell: bash
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
           sha256sum "$stage/kernel" "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" > "$stage/contrast-inputs.sha256"
-          run_model() {
-            timeout --kill-after=10s 1650s python3 scripts/rdte/qemu_engine_witness.py \
-              "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
-              "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" "$1"
-          }
-          # R234 demonstrated an exact Wine effect on Nehalem; max remains a recorded negative.
-          # Require independent clean results on two fresh overlays; no fallback or skipped pass.
-          for trial in 1 2; do
-            rc=0
-            run_model Nehalem > "$stage/cpu-nehalem-$trial.log" 2>&1 || rc=$?
-            cat "$stage/cpu-nehalem-$trial.log"
-            sha256sum --status -c "$stage/contrast-inputs.sha256"
-            echo "WB_CPU_REPEAT trial=$trial inputs_unchanged"
-            if test "$rc" != 0 ||
-               ! grep -Fxq 'WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false' "$stage/cpu-nehalem-$trial.log" ||
-               ! grep -Fxq 'WB_WINE_EFFECT host_readback=pass transfer_unchanged=true' "$stage/cpu-nehalem-$trial.log" ||
-               ! grep -Fxq 'WB_WINE_RETIRED' "$stage/cpu-nehalem-$trial.log"; then
-              echo "WB_CPU_REPEAT trial=$trial fail"
-              exit 1
-            fi
-            echo "WB_CPU_REPEAT trial=$trial pass"
-          done
-          echo WB_CPU_REPEAT both_pass
+          rc=0
+          timeout --kill-after=10s 1650s python3 scripts/rdte/qemu_engine_witness.py \
+            "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service || rc=$?
+          sha256sum --status -c "$stage/contrast-inputs.sha256"
+          echo WB_SERVICE_INPUTS_UNCHANGED
+          exit "$rc"
