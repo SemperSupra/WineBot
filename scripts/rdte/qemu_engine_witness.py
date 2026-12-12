@@ -289,6 +289,15 @@ SERVICE_DIAGNOSTICS = {
         "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
         "health_invariants", "health_degraded", "health_auth", "health_http_error",
         "health_timeout", "health_unreachable", "health_unparseable", "api_journey_failed",
+        "window_http_failure", "window_listing_invalid", "window_listing_failed",
+        "window_target_ambiguous", "window_target_title_variant", "window_title_unresolved",
+        "window_target_missing", "window_transport_failure", "window_seed_missing",
+        "window_seed_invalid", "window_seed_changed", "window_launch_marker_seen",
+        "window_launch_marker_not_seen", "window_launch_log_unavailable",
+        "window_native_display_ready", "window_native_display_unavailable",
+        "window_native_target_seen", "window_native_target_not_observed",
+        "window_native_process_seen", "window_native_process_not_observed",
+        "window_native_probe_unavailable",
     )),
 }
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
@@ -429,7 +438,13 @@ def self_test():
                                 b"WB_SERVICE_API_STAGE keyboard private\n"
                                 b"WB_SERVICE_API_STAGE private\n")
             == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC health_storage"])
-    print("WB_SERVICE_SELF_TEST positive=7 negative=11 scope=synthetic")
+    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC window_listing_failed\n"
+                                b"WB_SERVICE_DIAGNOSTIC window_native_target_seen\n"
+                                b"WB_SERVICE_DIAGNOSTIC window_target_missing private-title\n"
+                                b"WB_SERVICE_DIAGNOSTIC window_native_pid_1234\n")
+            == ["WB_SERVICE_DIAGNOSTIC window_listing_failed",
+                "WB_SERVICE_DIAGNOSTIC window_native_target_seen"])
+    print("WB_SERVICE_SELF_TEST positive=8 negative=12 scope=synthetic")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=False):
