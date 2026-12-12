@@ -61,11 +61,21 @@ if [ "${INIT_PREFIX:-1}" = "1" ] && [ ! -f "$WINEPREFIX/system.reg" ]; then
         # A missing Wine 11 prefix needs creation, not an update of an
         # already initialized prefix. Keep the mature/legacy paths unchanged.
         WINEBOT_STARTUP_STAGE="wine/prefix-init"
-        if ! timeout -k 5s 90s env WINEDLLOVERRIDES=mscoree,mshtml= wineboot -i >/dev/null 2>&1; then
+        if timeout -k 5s 90s env WINEDLLOVERRIDES=mscoree,mshtml= wineboot -i >/dev/null 2>&1; then
+            WINEBOT_STARTUP_STAGE="wine"
+        else
+            prefix_init_rc=$?
+            case "$prefix_init_rc" in
+                124) prefix_init_status=deadline_status ;;
+                137) prefix_init_status=kill_status ;;
+                125) prefix_init_status=wrapper_status ;;
+                126|127) prefix_init_status=spawn_status ;;
+                *) prefix_init_status=nonzero_status ;;
+            esac
             printf 'WINE_PREFIX_DIAGNOSTIC stage=init_failed\n' >&2
+            printf 'WINE_PREFIX_DIAGNOSTIC stage=init_status branch=wine11 class=%s\n' "$prefix_init_status" >&2
             exit 1
         fi
-        WINEBOT_STARTUP_STAGE="wine"
     elif [ -d "/opt/winebot/prefix-template" ] && [ -f "/opt/winebot/prefix-template/system.reg" ]; then
         echo "--> Populating WINEPREFIX from template..."
         WINEBOT_STARTUP_STAGE="wine/prefix-clone"
