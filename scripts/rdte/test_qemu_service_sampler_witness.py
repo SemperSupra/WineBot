@@ -9,7 +9,8 @@ SESSION = "fixture-1"
 
 
 def status(*, pid=40, running=True, state="running", backend="ahk"):
-    return (200, {"pid": pid, "running": running, "state": state, "backend": backend})
+    return (200, {"session_dir": "/artifacts/sessions/" + SESSION,
+                  "pid": pid, "running": running, "state": state, "backend": backend})
 
 
 class Scripted:
@@ -25,9 +26,10 @@ class Scripted:
 
 
 def valid_replies():
-    return [status(), (200, {"status": "stopped"}),
+    return [status(), (200, {"status": "stopped", "session_dir": "/artifacts/sessions/" + SESSION}),
             status(pid=40, running=False, state="stopped"),
-            (200, {"status": "started", "pid": 41, "backend": "ahk"}),
+            (200, {"status": "started", "pid": 41, "backend": "ahk",
+                   "session_dir": "/artifacts/sessions/" + SESSION}),
             status(pid=41)]
 
 
@@ -44,16 +46,17 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(call.calls[3][3], {"session_id": SESSION, "backend": "ahk"})
 
     def test_stop_must_wait_for_actual_exit(self):
-        call = Scripted([status(), (200, {"status": "stopped"}),
+        call = Scripted([status(), (200, {"status": "stopped", "session_dir": "/artifacts/sessions/" + SESSION}),
                          status(pid=40, running=True, state="stopped"),
                          status(pid=40, running=False, state="stopped"),
-                         (200, {"status": "started", "pid": 41, "backend": "ahk"}), status(pid=41)])
+                         (200, {"status": "started", "pid": 41, "backend": "ahk",
+                   "session_dir": "/artifacts/sessions/" + SESSION}), status(pid=41)])
         self.assertEqual(subject.witness(call, SESSION, sleep=lambda _: None),
                          "sampler_lifecycle_verified")
         self.assertEqual(len(call.calls), 6)
 
     def test_running_without_transition_refuses_start(self):
-        call = Scripted([status(), (200, {"status": "stopped"}),
+        call = Scripted([status(), (200, {"status": "stopped", "session_dir": "/artifacts/sessions/" + SESSION}),
                          status(pid=40, running=True, state="stopped")])
         with self.assertRaisesRegex(subject.SamplerWitnessError, "transition_unverified"):
             subject.witness(call, SESSION, attempts=1, sleep=lambda _: None)
@@ -68,7 +71,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_invalid_attempts_refused_before_retry(self):
         for value in (0, 51, True, 1.0):
-            call = Scripted([status(), (200, {"status": "stopped"})])
+            call = Scripted([status(), (200, {"status": "stopped", "session_dir": "/artifacts/sessions/" + SESSION})])
             with self.subTest(value=value), self.assertRaises(subject.SamplerWitnessError):
                 subject.witness(call, SESSION, attempts=value, sleep=lambda _: None)
             self.assertEqual(call.calls, [])
@@ -93,17 +96,33 @@ class LifecycleTests(unittest.TestCase):
     def test_status_ambiguity_refuses_restart(self):
         for case in ((200, {}), (200, {"running": True, "state": "stopped"}),
                      (200, {"running": 0, "state": "stopped"}), (503, None)):
-            call = Scripted([status(), (200, {"status": "stopped"}), case])
+            call = Scripted([status(), (200, {"status": "stopped", "session_dir": "/artifacts/sessions/" + SESSION}), case])
             with self.subTest(case=case), self.assertRaises(subject.SamplerWitnessError):
                 subject.witness(call, SESSION, attempts=1, sleep=lambda _: None)
             self.assertFalse(any(x[2].endswith("/start") for x in call.calls))
 
+    def test_other_session_status_refused_before_mutation(self):
+        foreign = dict(status()[1], session_dir="/artifacts/sessions/other")
+        traversal = dict(status()[1], session_dir="/artifacts/../sessions/" + SESSION)
+        for case in ((200, foreign), (200, traversal),
+                     (200, dict(status()[1], session_dir=None))):
+            call = Scripted([case])
+            with self.subTest(case=case), self.assertRaises(subject.SamplerWitnessError):
+                subject.witness(call, SESSION)
+            self.assertEqual(len(call.calls), 1)
+
+    def test_other_session_stop_receipt_refused(self):
+        call = Scripted([status(), (200, {"status": "stopped", "session_dir": "/artifacts/sessions/other"})])
+        with self.assertRaises(subject.SamplerWitnessError):
+            subject.witness(call, SESSION)
+        self.assertEqual(len(call.calls), 2)
+
     def test_restart_negative_controls(self):
         for case in ((403, None), (200, {"status": "already_running", "pid": 41, "backend": "ahk"}),
-                     (200, {"status": "started", "pid": 40, "backend": "ahk"}),
-                     (200, {"status": "started", "pid": True, "backend": "ahk"}),
-                     (200, {"status": "started", "pid": 41, "backend": "hook"}),
-                     (200, {"status": "started", "pid": 41}), (200, []) ):
+                     (200, {"status": "started", "pid": 40, "backend": "ahk", "session_dir": "/artifacts/sessions/" + SESSION}),
+                     (200, {"status": "started", "pid": True, "backend": "ahk", "session_dir": "/artifacts/sessions/" + SESSION}),
+                     (200, {"status": "started", "pid": 41, "backend": "hook", "session_dir": "/artifacts/sessions/" + SESSION}),
+                     (200, {"status": "started", "pid": 41, "session_dir": "/artifacts/sessions/" + SESSION}), (200, []) ):
             call = Scripted(valid_replies()[:3] + [case])
             with self.subTest(case=case), self.assertRaises(subject.SamplerWitnessError):
                 subject.witness(call, SESSION, sleep=lambda _: None)
