@@ -169,13 +169,14 @@ jobs:
           # Scoped, bounded guest signal witness. No raw trace is projected.
           sigtrace=/sys/kernel/tracing/instances/wb-wine-sigkill
           trace_active=0
+          exec_trace_active=0
           trace_prepare() {
             if ! mountpoint -q /sys/kernel/tracing; then
               mount -t tracefs tracefs /sys/kernel/tracing || return 1
             fi
             mkdir "$sigtrace" || return 1
             echo 0 > "$sigtrace/tracing_on" &&
-              echo 64 > "$sigtrace/buffer_size_kb" &&
+              echo 256 > "$sigtrace/buffer_size_kb" &&
               echo global > "$sigtrace/trace_clock" &&
               echo 'sig == 9 || sig == 4 || sig == 6 || sig == 11 || sig == 31' > "$sigtrace/events/signal/signal_generate/filter" &&
               echo 1 > "$sigtrace/events/signal/signal_generate/enable" &&
@@ -188,15 +189,52 @@ jobs:
             wait "$control" 2>/dev/null || :
             echo 0 > "$sigtrace/tracing_on" || return 1
             grep -Eq 'signal_generate: sig=9 .*comm=sleep ' "$sigtrace/trace" || return 1
+            echo WB_SIGNAL_TRACE control_pass
+            # A separate, harmless ENOENT exec control verifies syscall tracing.
+            # No executable path, PID, or raw trace is emitted outside the guest.
+            exec_event="$sigtrace/events/syscalls/sys_exit_execve"
+            if test -w "$exec_event/filter" &&
+                echo 'ret < 0' > "$exec_event/filter" &&
+                echo 1 > "$exec_event/enable" &&
+                : > "$sigtrace/trace" &&
+                echo 1 > "$sigtrace/tracing_on"; then
+              sh -c 'exec /__wb_v2d_nonexistent_exec_control__' >/dev/null 2>&1 &
+              exec_control=$!
+              exec_rc=0
+              wait "$exec_control" || exec_rc=$?
+              echo 0 > "$sigtrace/tracing_on" || return 1
+              if test "$exec_rc" = 127 &&
+                  grep -E "[-]$exec_control[[:space:]]+\[" "$sigtrace/trace" |
+                    grep -Eq 'sys_execve[[:space:]]+->'; then
+                exec_trace_active=1
+                echo WB_EXEC_TRACE control_pass
+              fi
+            fi
+            if test "$exec_trace_active" != 1; then
+              echo WB_EXEC_TRACE unavailable
+              if test -w "$exec_event/enable"; then echo 0 > "$exec_event/enable" || :; fi
+            fi
             : > "$sigtrace/trace" &&
               echo 1 > "$sigtrace/tracing_on" || return 1
-            echo WB_SIGNAL_TRACE control_pass
           }
           trace_collect() {
             test "$trace_active" = 1 || return 0
             echo 0 > "$sigtrace/tracing_on" || return 1
             # Comm classes are hints, not process identity or causal attribution.
-            awk '
+            awk -v exec_active="$exec_trace_active" '
+              function taskpid(line, part) {
+                if (!match(line, /-[0-9]+[[:space:]]+\[/)) return ""
+                part=substr(line, RSTART+1, RLENGTH-1)
+                sub(/[[:space:]].*$/, "", part)
+                return part
+              }
+              /sys_execve[[:space:]]+->/ && exec_active == 1 {
+                p=taskpid($0)
+                if (p != "") {
+                  failed[p]=1
+                  if (p == wine_pid && !prior) later=1
+                }
+              }
               /signal_generate: sig=(4|6|9|11|31) / {
                 sender=$0; sub(/^[[:space:]]+/, "", sender)
                 sub(/-[0-9]+[[:space:]].*$/, "", sender)
@@ -223,6 +261,17 @@ jobs:
                     else if (code == "128") origin="kernel"
                     else if (code ~ /^-?[0-9]+$/) origin="other"
                     print "WB_SIGNAL_ORIGIN " origin
+                    sender_pid=taskpid($0)
+                    wine_pid=""
+                    if (match($0, / pid=[0-9]+/))
+                      wine_pid=substr($0, RSTART+5, RLENGTH-5)
+                    if (sender_pid == "" || wine_pid == "")
+                      print "WB_SIGNAL_RELATION unknown"
+                    else if (sender_pid == wine_pid)
+                      print "WB_SIGNAL_RELATION self"
+                    else
+                      print "WB_SIGNAL_RELATION other"
+                    if (wine_pid != "" && failed[wine_pid]) prior=1
                   }
                 } else if (iswine && !fatal[sig]++) {
                   if (sig == 4) print "WB_SIGNAL_PRECURSOR sigill"
@@ -234,6 +283,11 @@ jobs:
               END {
                 if (!any) print "WB_SIGNAL_TRACE no_signal"
                 if (!wine) print "WB_SIGNAL_TRACE no_wine_target"
+                if (exec_active == 1 && wine_pid != "") {
+                  if (prior) print "WB_EXEC_TRACE target_negative_before"
+                  else if (later) print "WB_EXEC_TRACE target_negative_after"
+                  else print "WB_EXEC_TRACE target_negative_not_observed"
+                }
               }
             ' "$sigtrace/trace" || return 1
             awk -F: '
@@ -247,6 +301,9 @@ jobs:
               }
             ' "$sigtrace"/per_cpu/cpu*/stats || echo WB_SIGNAL_TRACE loss_unknown
             echo 0 > "$sigtrace/events/signal/signal_generate/enable" || return 1
+            if test "$exec_trace_active" = 1; then
+              echo 0 > "$sigtrace/events/syscalls/sys_exit_execve/enable" || return 1
+            fi
           }
           if trace_prepare; then
             trace_active=1
@@ -422,7 +479,7 @@ jobs:
           sh -n "$control/command"
           sudo install -d -m 0700 -o 1000 -g 1000 "$control/state" \
             "$control/state/home" "$control/state/prefix" "$control/effect"
-          test ! -e "$control/effect/wine-receipt"
+          sudo test ! -e "$control/effect/wine-receipt"
           if docker container inspect "$name" >/dev/null 2>&1; then
             echo WB_NATIVE_CONTROL collision
             exit 1

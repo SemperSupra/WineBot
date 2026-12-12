@@ -246,6 +246,9 @@ WATCHDOG_DIAGNOSTICS = {
 }
 PREFIX_CAUSAL_DIAGNOSTICS = {
     *("WB_SIGNAL_ORIGIN " + x for x in ("user", "tkill", "kernel", "other", "unknown")),
+    *("WB_SIGNAL_RELATION " + x for x in ("self", "other", "unknown")),
+    *("WB_EXEC_TRACE " + x for x in ("control_pass", "unavailable", "target_negative_before",
+                                     "target_negative_after", "target_negative_not_observed")),
     *("WB_SIGNAL_PRECURSOR " + x for x in ("sigill", "sigabrt", "sigsegv", "sigsys")),
     *("WB_WINE_ERROR " + x for x in ("error_channel", "no_error_channel", "loader_hint",
                                       "permission_hint", "exception_hint")),
@@ -341,7 +344,12 @@ def self_test():
                 "WB_WINE_ERROR permission_hint"])
     require(failure_diagnostics(b"WB_SIGNAL_ORIGIN raw text\nWB_WINE_ERROR exception_hint extra\n"
                                 b"WB_SIGNAL_PRECURSOR 99\n") == [])
-    print("WB_ENGINE_SELF_TEST positive=13 negative=21 scope=synthetic shell_parse=required")
+    require(failure_diagnostics(b"WB_EXEC_TRACE control_pass\nWB_SIGNAL_RELATION self\n"
+                                b"WB_EXEC_TRACE target_negative_after\n")
+            == ["WB_EXEC_TRACE control_pass", "WB_EXEC_TRACE target_negative_after",
+                "WB_SIGNAL_RELATION self"])
+    require(failure_diagnostics(b"WB_EXEC_TRACE raw pid=1\nWB_SIGNAL_RELATION self extra\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None):
