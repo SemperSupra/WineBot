@@ -34,6 +34,8 @@ class OperationJournal:
                 self._warn()
                 return
             data = {field: record[field] for field in _FIELDS}
+            if "capture_id" in record:
+                data["capture_id"] = record["capture_id"]
             # Use atomic, durable file replacement for process and container restart.
             _atomic_write_json(str(self.path / f"{record['operation_id']}.json"), data)
             self._unavailable = False
@@ -73,6 +75,9 @@ class OperationJournal:
                             or any(not isinstance(event, dict) or type(event.get("sequence")) is not int
                                    or not isinstance(event.get("event"), str) for event in item["events"])):
                         raise ValueError("Invalid operation snapshot")
+                    capture_id = data.get("capture_id")
+                    if isinstance(capture_id, str) and re.fullmatch(r"capture-[0-9a-f]{32}", capture_id):
+                        item["capture_id"] = capture_id
                 except (OSError, ValueError, TypeError, KeyError):
                     logger.warning("Skipped an unreadable operation event snapshot.")
                     continue

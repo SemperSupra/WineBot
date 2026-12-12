@@ -2,9 +2,12 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,8 +18,9 @@ from fastapi.testclient import TestClient
 from api import server
 from api.core import operations
 from api.core.operation_journal import OperationJournal
-from api.routers import automation, lifecycle
-from api.utils.files import append_lifecycle_event
+from api.core.recorder_capture import begin_capture, capture_phase, current_capture, write_capture_phase
+from api.routers import automation, lifecycle, recording
+from api.utils.files import append_lifecycle_event, ensure_recording_timeline_id
 
 
 @pytest.fixture
@@ -241,6 +245,109 @@ def test_cancelled_heartbeat_cannot_overwrite_durable_completion(operation_runti
         ]
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").is_file(), reason="Linux recorder process identity")
+@pytest.mark.parametrize(("action", "old_phase", "replace", "terminal"), [
+    ("resume", "recording", False, "reconciled"),
+    ("resume", "paused", True, "reconciliation_failed"),
+    ("stop", "finalized", False, "reconciled"),
+    ("stop", "finalized", True, "reconciled"),
+    ("stop", "failed", True, "reconciliation_failed"),
+    ("stop", "finalizing", True, "reconciliation_timeout"),
+    ("stop", "legacy", False, "reconciliation_failed"),
+])
+def test_deferred_recorder_result_is_for_the_admitted_capture(
+    action, old_phase, replace, terminal, operation_runtime, monkeypatch,
+):
+    session = str(operation_runtime)
+    pid_file = operation_runtime / "recorder.pid"
+    state_file = operation_runtime / "recorder.state"
+    timeline = ensure_recording_timeline_id(session)
+    observe = threading.Event()
+    real_watch = recording.watch_operation
+    monkeypatch.setattr(recording, "read_session_dir", lambda: session)
+    monkeypatch.setattr(recording, "recorder_lock", asyncio.Lock())
+    monkeypatch.setattr(recording, "config", SimpleNamespace(
+        WINEBOT_RECORDING_STATE_SETTLE_SECONDS=0.1,
+        WINEBOT_TIMEOUT_RECORDING_CONTROL_SECONDS=10,
+        WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS=1,
+    ))
+    monkeypatch.setenv("WINEBOT_RECORD", "1")
+    monkeypatch.setenv("WINEBOT_RUNTIME_MODE", "instrumented")
+
+    def spawn(stack, capture_id, phase):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+        stack.callback(process.wait, 5)
+        stack.callback(lambda: process.terminate() if process.poll() is None else None)
+        if capture_id:
+            begin_capture(session, process.pid, capture_id)
+        pid_file.write_text(str(process.pid))
+        state_file.write_text(phase)
+        capture = current_capture(session)
+        if capture_id:
+            write_capture_phase(session, capture, phase)
+        return process, capture
+
+    async def hold_initial_observations(op_id, timeout, converged):
+        # Model replacement between two observations, independently of monitor timing.
+        await real_watch(op_id, min(2, timeout), lambda: observe.is_set() and converged())
+
+    async def command(args, timeout):
+        assert args[3:] == [action, "--session-dir", session, "--expected-recorder", original.token]
+        assert current_capture(session) == original
+        if action == "stop" and original.capture_id:
+            write_capture_phase(session, original, "finalizing")
+            if old_phase != "finalized":
+                return {"ok": False, "stderr": "timed out"}
+        return {"ok": True}
+
+    monkeypatch.setattr(recording, "run_async_command", command)
+    monkeypatch.setattr(recording, "watch_operation", hold_initial_observations)
+    headers = {"X-API-Key": "synthetic-operation-writer"}
+    with ExitStack() as stack:
+        original_id = None if old_phase == "legacy" else "capture-" + "0" * 32
+        process, original = spawn(stack, original_id, "paused" if action == "resume" else "recording")
+        client = stack.enter_context(TestClient(server.app))
+        receipt = client.post(f"/recording/{action}", headers=headers)
+        assert receipt.status_code == 200 and receipt.json()["status"] == f"{action}_requested"
+        assert receipt.json()["recording_timeline_id"] == timeline
+        op_id = receipt.headers["X-WineBot-Operation-ID"]
+        url = f"/operations/{op_id}"
+        assert client.get(url, headers=headers).json()["status"] == "running"
+        if action == "stop" or replace:
+            process.terminate()
+            process.wait(5)
+            pid_file.unlink()
+            assert not original.alive()
+        if original_id:
+            write_capture_phase(session, original, old_phase)
+        if replace:
+            from automation.recorder.__main__ import signal_capture
+
+            _, successor = spawn(stack, "capture-" + "1" * 32, "recording")
+            assert current_capture(session) == successor
+            with pytest.raises(ProcessLookupError):
+                signal_capture(session, original.token, signal.SIGCONT)
+            signal_capture(session, successor.token, 0)
+        assert ensure_recording_timeline_id(session) == timeline
+        if original_id:
+            assert capture_phase(session, original) == old_phase
+        observe.set()
+
+        def terminal_status():
+            status = client.get(url, headers=headers).json()["status"]
+            return status if status != "running" else None
+
+        expected = "succeeded" if terminal == "reconciled" else "failed"
+        assert wait_for(terminal_status) == expected
+        events = client.get(f"{url}/events", headers=headers).json()["events"]
+        assert events[-1]["event"] == terminal
+        assert events[-1].get("capture_id") == original_id
+        snapshot = operations.journal.path / f"{op_id}.json"
+        saved = json.loads(snapshot.read_text())
+        assert saved["status"] == expected
+        assert saved.get("capture_id") == original_id
 
 
 def test_observation_finishes_with_periodic_heartbeats_disabled(operation_runtime, monkeypatch):

@@ -6,9 +6,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from api.core.models import ControlPolicyMode, RecorderState
+from api.core.recorder_capture import RecorderCapture
 from api.server import app
 
 client = TestClient(app)
+_CAPTURE = RecorderCapture(1234, "fixture", 42, "capture-" + "0" * 32)
 
 
 def _auth():
@@ -36,7 +38,9 @@ def test_lifecycle_reset_workspace_starts_explorer_when_missing():
     mock_run.assert_called_once()
 
 
-def test_recording_pause_and_resume_contract():
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+@patch("api.routers.recording.capture_phase", side_effect=["paused", "recording"])
+def test_recording_pause_and_resume_contract(mock_phase, mock_capture):
     with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
@@ -70,7 +74,9 @@ def test_recording_pause_and_resume_contract():
     assert resume_body["converged"] is True
 
 
-def test_recording_resume_requested_contract():
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+@patch("api.routers.recording.capture_phase", return_value="paused")
+def test_recording_resume_requested_contract(mock_phase, mock_capture):
     with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
@@ -97,7 +103,8 @@ def test_recording_resume_requested_contract():
     assert body.get("recording_timeline_id", "").startswith("timeline-")
 
 
-def test_recording_stop_requested_contract():
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+def test_recording_stop_requested_contract(mock_capture):
     with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
@@ -122,7 +129,8 @@ def test_recording_stop_requested_contract():
     assert body.get("recording_timeline_id", "").startswith("timeline-")
 
 
-def test_recording_stop_timeout_returns_async_contract_without_long_grace():
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+def test_recording_stop_timeout_returns_async_contract_without_long_grace(mock_capture):
     with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):

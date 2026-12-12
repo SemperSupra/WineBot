@@ -1,5 +1,7 @@
 import json
+import signal
 import unittest
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +31,25 @@ def test_capture_diagnostics_share_work_id_and_respect_verbosity(tmp_path, monke
     assert {entry["work_id"] for entry in events} == {"dispatch-recording-42"}
     assert {entry["operation_id"] for entry in events} == {"op-000000000001"}
     assert len({entry["capture_id"] for entry in events}) == 1
+
+
+def test_targeted_stop_dispatches_without_forcing_or_recovering(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    from automation.recorder import __main__ as recorder
+
+    def signal_capture(session_dir, target, signum):
+        assert (session_dir, target, signum) == (str(tmp_path), "admitted-capture", signal.SIGTERM)
+        signals.append(signum)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A targeted dispatch must not wait, force a stop, or recover shared files")
+
+    signals = []
+    monkeypatch.setattr(recorder, "signal_capture", signal_capture)
+    monkeypatch.setattr(recorder, "attempt_recover_finalize", forbidden)
+    monkeypatch.setattr(recorder.time, "sleep", forbidden)
+    recorder.cmd_stop(SimpleNamespace(session_dir=str(tmp_path), expected_recorder="admitted-capture"))
+    assert signals == [signal.SIGTERM]
 
 
 class TestRecorderModels(unittest.TestCase):

@@ -1,4 +1,6 @@
 """Correlated API operation status and bounded local event history."""
+from __future__ import annotations
+
 import asyncio
 import copy
 import os
@@ -25,7 +27,7 @@ _EVENT_LIMIT = 200
 _lock = asyncio.Lock()
 _ops: dict[str, dict[str, Any]] = {}
 _detached: dict[str, Popen] = {}
-_observations: dict[str, tuple[float, Callable[[], bool]]] = {}
+_observations: dict[str, tuple[float, Callable[[], bool | ObservationFailure]]] = {}
 _heartbeats_due: dict[str, float] = {}
 
 # Fixed route names keep user paths and query strings out of the event stream.
@@ -54,6 +56,11 @@ class OperationRequest:
     operation_id: str | None = None
     claimed: bool = False
     deferred: bool = False
+
+
+@dataclass(frozen=True)
+class ObservationFailure:
+    reason: str
 
 
 request_operation: ContextVar[OperationRequest | None] = ContextVar("request_operation", default=None)
@@ -95,6 +102,8 @@ def _event(item: dict[str, Any], event: str, phase: str, *, status_code: int | N
     }
     if status_code is not None:
         entry["http_status"] = status_code
+    if "capture_id" in item:
+        entry["capture_id"] = item["capture_id"]
     events = item["events"]
     events.append(entry)
     if len(events) > _EVENT_LIMIT:
@@ -198,6 +207,7 @@ async def heartbeat_operation(
     extra: dict[str, Any] | None = None,
     *,
     event: str = "phase",
+    capture_id: str | None = None,
 ) -> None:
     progress = max(0, min(100, int(progress)))
     async with _lock:
@@ -206,6 +216,8 @@ async def heartbeat_operation(
             return
         _touch(item)
         item.update(progress=progress, message=message, phase=phase)
+        if capture_id:
+            item["capture_id"] = capture_id
         phase_entry: dict[str, Any] = {
             "phase": phase, "status": "running", "message": message,
             "timestamp": item["updated_at"], "progress": progress,
@@ -220,10 +232,13 @@ async def heartbeat_operation(
         await _write_locked(item)
 
 
-async def operation_step(phase: str, progress: int, *, event: str = "phase") -> None:
+async def operation_step(
+    phase: str, progress: int, *, event: str = "phase", capture_id: str | None = None,
+) -> None:
     context = request_operation.get()
     if context and context.operation_id:
-        await heartbeat_operation(context.operation_id, phase, phase.replace("_", " "), progress, event=event)
+        await heartbeat_operation(context.operation_id, phase, phase.replace("_", " "), progress,
+                                  event=event, capture_id=capture_id)
 
 
 def current_operation_id() -> str | None:
@@ -259,7 +274,9 @@ async def watch_detached_operation(process: Popen) -> None:
             context.deferred = True
 
 
-async def watch_operation(operation_id: str, timeout: int, converged: Callable[[], bool]) -> None:
+async def watch_operation(
+    operation_id: str, timeout: int, converged: Callable[[], bool | ObservationFailure],
+) -> None:
     defer_request_operation(operation_id)
     await heartbeat_operation(operation_id, "reconciliation", "awaiting observed outcome", 85,
                               event="reconciliation_started")
@@ -357,7 +374,9 @@ async def operation_heartbeat_task() -> None:
                     done = await asyncio.to_thread(converged)
                 except OSError:
                     done = False
-                if done:
+                if isinstance(done, ObservationFailure):
+                    await _finish_locked(_ops[op_id], "failed", "reconciliation_failed", error=done.reason)
+                elif done:
                     await _finish_locked(_ops[op_id], "succeeded", "reconciled")
                 elif time.monotonic() >= deadline:
                     await _finish_locked(_ops[op_id], "failed", "reconciliation_timeout",
