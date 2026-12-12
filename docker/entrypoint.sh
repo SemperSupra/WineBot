@@ -192,30 +192,23 @@ fi
 if [ $# -eq 0 ]; then
     if [ -n "${APP_EXE:-}" ]; then
         echo "--> Launching application: ${APP_EXE} ${APP_ARGS:-}"
-        # We use 'wine' explicitly if it looks like a Windows path or exe
+        # A foreground workload can exit nonzero when the API stops Wine.
+        # Keep persistent instances alive until their own shutdown completes.
+        EXIT_CODE=0
         if [[ "$APP_EXE" == *.exe ]] || [[ "$APP_EXE" == *.bat ]] || [[ "$APP_EXE" == *.msi ]] || [[ "$APP_EXE" == *\\* ]]; then
-            # Run wine and capture exit code
-            # We don't use 'exec' here because we might want to keep the container alive
-            # or handle cleanup. But for CLI apps, we usually want the container to exit when the app exits.
-            wine "$APP_EXE" ${APP_ARGS:-}
-            EXIT_CODE=$?
-            if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
-                write_instance_state "running" "persistent_mode_app_completed"
-                tail -f /dev/null
-            fi
-            write_instance_state "completed" "oneshot_mode_app_completed"
-            exit $EXIT_CODE
+            wine "$APP_EXE" ${APP_ARGS:-} || EXIT_CODE=$?
         else
-            # Native command
-            "$APP_EXE" ${APP_ARGS:-}
-            EXIT_CODE=$?
-            if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
-                write_instance_state "running" "persistent_mode_app_completed"
-                tail -f /dev/null
-            fi
-            write_instance_state "completed" "oneshot_mode_app_completed"
-            exit $EXIT_CODE
+            "$APP_EXE" ${APP_ARGS:-} || EXIT_CODE=$?
         fi
+        if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
+            # The API owns this state when enabled, including any shutdown in progress.
+            if [ "${ENABLE_API:-0}" != "1" ]; then
+                write_instance_state "running" "persistent_mode_app_completed"
+            fi
+            tail -f /dev/null
+        fi
+        write_instance_state "completed" "oneshot_mode_app_completed"
+        exit "$EXIT_CODE"
     fi
     if [ "$WINEBOT_INSTANCE_MODE" = "oneshot" ]; then
         echo "ERROR: oneshot mode requires APP_EXE (or explicit command arguments)." >&2

@@ -259,7 +259,7 @@ def run_command(cmd: list[str]):
         raise Exception(f"Command failed: {e.stderr}")
 
 
-def safe_command(cmd: list[str], timeout: int | None = None) -> dict[str, Any]:
+def safe_command(cmd: list[str], timeout: float | None = None) -> dict[str, Any]:
     to = timeout if timeout is not None else DEFAULT_TIMEOUT
     started = time.perf_counter()
     command_name = (cmd[0] if cmd else "unknown").strip()

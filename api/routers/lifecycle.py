@@ -127,21 +127,56 @@ def graceful_wine_shutdown(session_dir: str | None) -> dict[str, Any]:
             source="api",
             extra=wineboot,
         )
-    wineserver = safe_command(
-        ["wineserver", "-k"], timeout=config.WINEBOT_TIMEOUT_LIFECYCLE_WINESERVER_SECONDS
+    timeout = config.WINEBOT_TIMEOUT_LIFECYCLE_WINESERVER_SECONDS
+    deadline = time.monotonic() + timeout
+    wineserver = safe_command(["wineserver", "-k"], timeout=timeout)
+    already_stopped = (
+        wineserver.get("exit_code") == 1
+        and wineserver.get("stdout") == wineserver.get("stderr") == ""
     )
     results["wineserver"] = wineserver
-    if wineserver.get("ok"):
-        append_lifecycle_event(
-            session_dir, "wineserver_killed", "wineserver -k completed", source="api"
-        )
-    else:
+    if not (wineserver.get("ok") or already_stopped):
         append_lifecycle_event(
             session_dir,
             "wineserver_kill_failed",
             "wineserver -k failed",
             source="api",
             extra=wineserver,
+        )
+        return results
+
+    # Exit 1 can mean the server lock was already absent. Waiting also confirms
+    # the lock was released after a successful signal, including escalation.
+    remaining = deadline - time.monotonic()
+    wait = (
+        safe_command(["wineserver", "-w"], timeout=remaining)
+        if remaining > 0
+        else {"ok": False, "error": "timeout"}
+    )
+    if not (wait.get("ok") and wait.get("stdout") == wait.get("stderr") == ""):
+        result = {
+            "ok": False,
+            "error": "timeout" if wait.get("error") == "timeout" else "unexpected wait result",
+        }
+        results["wineserver"] = result
+        append_lifecycle_event(
+            session_dir,
+            "wineserver_wait_failed",
+            "Wine server exit was not confirmed",
+            source="api",
+            extra=result,
+        )
+    elif already_stopped:
+        results["wineserver"] = {**wait, "already_stopped": True}
+        append_lifecycle_event(
+            session_dir, "wineserver_already_stopped", "Wine server already stopped", source="api"
+        )
+    else:
+        append_lifecycle_event(
+            session_dir,
+            "wineserver_killed",
+            "Wine server exit confirmed",
+            source="api",
         )
     return results
 
