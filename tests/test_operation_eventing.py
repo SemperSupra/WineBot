@@ -1,9 +1,11 @@
 import asyncio
 import json
+import os
 import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -180,6 +182,63 @@ def test_durable_interruption_and_reconciliation_share_the_operation(operation_r
         await operations.reconcile_operation(op_id, "reconciled")
         payload = await operations.get_operation_events(op_id, 0, 100)
         assert [event["event"] for event in payload["events"]] == ["admitted", "interrupted", "reconciled"]
+
+    asyncio.run(run())
+
+
+def test_cancelled_heartbeat_cannot_overwrite_durable_completion(operation_runtime, monkeypatch):
+    async def run():
+        op_id = await operations.create_operation("recording_stop")
+        snapshot = operations.journal.path / f"{op_id}.json"
+        loop = asyncio.get_running_loop()
+        prepared, replaced = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        replace = os.replace
+
+        def pause_heartbeat_replace(source, destination):
+            if Path(destination) != snapshot:
+                return replace(source, destination)
+            payload = json.loads(Path(source).read_text())
+            if payload["events"][-1]["event"] != "heartbeat":
+                return replace(source, destination)
+            loop.call_soon_threadsafe(prepared.set)
+            try:
+                assert release.wait(5)
+                return replace(source, destination)
+            finally:
+                loop.call_soon_threadsafe(replaced.set)
+
+        monkeypatch.setattr(os, "replace", pause_heartbeat_replace)
+        heartbeat = asyncio.create_task(
+            operations.heartbeat_operation(op_id, "stop", "waiting", 80, event="heartbeat")
+        )
+        try:
+            await asyncio.wait_for(prepared.wait(), timeout=5)
+            heartbeat.cancel()
+            await asyncio.sleep(0)
+            heartbeat.cancel()
+            await asyncio.sleep(0)
+            completion = asyncio.create_task(operations.complete_operation(op_id))
+            if heartbeat.done():
+                # Exercise the stale overwrite if cancellation released the lock.
+                await asyncio.wait_for(completion, timeout=5)
+            else:
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+
+        await asyncio.wait_for(replaced.wait(), timeout=5)
+        with pytest.raises(asyncio.CancelledError):
+            await heartbeat
+        await asyncio.wait_for(completion, timeout=5)
+        operations._ops.clear()
+        await operations.restore_operations()
+
+        assert (await operations.get_operation(op_id))["status"] == "succeeded"
+        events = (await operations.get_operation_events(op_id, 0, 100))["events"]
+        assert [(event["sequence"], event["event"]) for event in events] == [
+            (1, "admitted"), (2, "heartbeat"), (3, "completed"),
+        ]
 
     asyncio.run(run())
 

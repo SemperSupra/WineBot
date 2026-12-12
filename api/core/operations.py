@@ -108,6 +108,21 @@ def _event(item: dict[str, Any], event: str, phase: str, *, status_code: int | N
                     entry["status"], entry["sequence"])
 
 
+async def _write_locked(item: dict[str, Any]) -> None:
+    # Cancellation does not stop filesystem work already running in a thread.
+    # Keep the operation lock until the write settles so snapshots commit in order.
+    write = asyncio.get_running_loop().run_in_executor(None, journal.write, item)
+    cancellation = None
+    while not write.done():
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    write.result()
+    if cancellation is not None:
+        raise cancellation
+
+
 async def _prune_locked() -> None:
     cutoff = _now_epoch_ms() - max(60, config.WINEBOT_OPERATION_RECORD_TTL_SECONDS) * 1000
     completed = sorted((item["updated_epoch_ms"], op_id) for op_id, item in _ops.items()
@@ -147,7 +162,7 @@ async def _new_operation(kind: str, session_dir: str | None, context: OperationR
         _touch(item)
         _event(item, "admitted", "admission")
         _ops[op_id] = item
-        await asyncio.to_thread(journal.write, item)
+        await _write_locked(item)
         await _prune_locked()
     return op_id
 
@@ -202,7 +217,7 @@ async def heartbeat_operation(
         if len(phases) > _EVENT_LIMIT:
             del phases[:-_EVENT_LIMIT]
         _event(item, event, phase)
-        await asyncio.to_thread(journal.write, item)
+        await _write_locked(item)
 
 
 async def operation_step(phase: str, progress: int, *, event: str = "phase") -> None:
@@ -266,7 +281,7 @@ async def _finish_locked(item, status, event, *, status_code=None, error="", res
     _detached.pop(item["operation_id"], None)
     _observations.pop(item["operation_id"], None)
     _heartbeats_due.pop(item["operation_id"], None)
-    await asyncio.to_thread(journal.write, item)
+    await _write_locked(item)
 
 
 async def complete_operation(operation_id: str, result: dict[str, Any] | None = None) -> None:
@@ -311,7 +326,7 @@ async def reconcile_operation(operation_id: str | None, event: str) -> None:
         if item:
             _touch(item, heartbeat=False)
             _event(item, event, "reconciliation")
-            await asyncio.to_thread(journal.write, item)
+            await _write_locked(item)
 
 
 async def restore_operations() -> None:
@@ -354,7 +369,7 @@ async def operation_heartbeat_task() -> None:
                     if _heartbeats_due[op_id] <= now:
                         _touch(item)
                         _event(item, "heartbeat", item["phase"])
-                        await asyncio.to_thread(journal.write, item)
+                        await _write_locked(item)
         await asyncio.sleep(min(1, seconds) if seconds else 1)
 
 
