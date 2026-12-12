@@ -18,7 +18,14 @@ export XDG_STATE_HOME="$work/state"
 launcher=scripts/bin/winebot-runtime
 name="q-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$mode"
 project="winebot-$name"
-[[ ${#name} -le 39 ]] || fail name_limit
+[[ ${#name} -le 37 ]] || fail name_limit
+port_holder=
+retire_port_holder() {
+    [[ -n $port_holder ]] || return 0
+    timeout -k 2s 15s docker rm -f "$port_holder" >/dev/null 2>&1 || return 1
+    port_holder=
+}
+trap 'retire_port_holder || true' EXIT
 run_launcher() {
     local stage=$1; shift
     if ! "$launcher" "$@" >"$work/launcher.log" 2>&1; then
@@ -26,7 +33,9 @@ run_launcher() {
         fail "$stage"
     fi
 }
-inventory() { docker ps -aq --no-trunc --filter "label=com.docker.compose.project=winebot-$1"; }
+inventory() {
+    docker ps -aq --no-trunc --filter "label=com.docker.compose.project=winebot-$1" 2>"$work/inventory.log"
+}
 require_empty_project() {
     local found
     found=$(inventory "$1") || fail inventory_unavailable
@@ -43,7 +52,7 @@ unused() {
     for suffix in prefix home config userdata artifact shared; do
         if grep -Fxq "winebot-$instance-$suffix" <<<"$volumes"; then fail occupied_volume; fi
     done
-}
+} 2>"$work/unused.log"
 deny() {
     local stage=$1; shift
     if "$launcher" "$@" >"$work/negative.log" 2>&1; then fail unexpected_admission; fi
@@ -78,7 +87,7 @@ volume_receipt() {
     for suffix in prefix home config userdata artifact shared; do
         docker volume inspect --format '{{.Name}} {{.Driver}} {{.Mountpoint}} {{.CreatedAt}}' "$project-$suffix" || return 1
     done
-}
+} 2>"$work/volume-receipt.log"
 instance_receipt() {
     local owner scope
     local -a containers
@@ -94,7 +103,7 @@ instance_receipt() {
     fi
     sha256sum "$XDG_STATE_HOME/winebot/$name/runtime.env" || return 1
     volume_receipt
-}
+} 2>"$work/instance-receipt.log"
 fixture=winebot-synthetic-launcher-restart-v2
 state_paths=(prefix:/wineprefix home:/home/winebot config:/config userdata:/userdata artifact:/artifacts shared:/winebot-shared)
 fixture_check='
@@ -127,6 +136,46 @@ verify_replacement_refusal() {
     [[ $receipt == "$previous" ]] || fail replacement_denial_effect
     verify_fixture_from_volumes
     printf 'WINE11_LAUNCHER mode=%s stage=%s result=pass\n' "$mode" "$stage"
+}
+verify_failed_update() {
+    local attempted="$name-u" before after holder marker kind identity
+    unused "$attempted"
+    before=$(instance_receipt) || fail rollback_receipt_unavailable
+    # Reserve the API port with one disposable engine-owned fixture. The
+    # alternate image must reach Compose and fail on an actual port conflict.
+    holder=$(docker create --pull never --network bridge --publish 127.0.0.1:8000:80 \
+        --read-only --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 16 --memory 32m --entrypoint /bin/sleep "$image" 600 2>"$work/port-holder.log") ||
+        fail rollback_port_holder_create
+    [[ $holder =~ ^[0-9a-f]{64}$ ]] || fail rollback_port_holder_identity
+    port_holder=$holder
+    timeout -k 2s 15s docker start "$port_holder" >"$work/port-holder.log" 2>&1 || fail rollback_port_holder_start
+    [[ $(docker port "$port_holder" 80/tcp 2>"$work/port-holder.log") == 127.0.0.1:8000 ]] ||
+        fail rollback_port_holder_binding
+    deny runtime_start_failed start --name "$attempted" --local-image "$alternate_image" \
+        --source-revision "$source_sha" --mode "$other" --api-port 8000 --viewer-port 6080
+    grep -Eiq '127\.0\.0\.1:8000([^[:digit:]]|$).*(port is already allocated|address already in use)' "$work/negative.log" ||
+        fail rollback_failure_cause
+    [[ $(docker inspect --format '{{.State.Running}}' "$port_holder" 2>"$work/port-holder.log") == true ]] ||
+        fail rollback_port_holder_lost
+    require_empty_project "$attempted"
+    for kind in owner operation; do
+        marker=$(docker ps -aq --no-trunc --filter "name=^/winebot-$attempted-control-$kind\$" 2>"$work/reservation.log") ||
+            fail rollback_reservation_unavailable
+        [[ $marker =~ ^[0-9a-f]{64}$ ]] || fail rollback_reservation_identity
+        identity=$(docker inspect --format '{{.Image}} {{.State.Running}} {{index .Config.Labels "io.winebot.control.kind"}}' \
+            "$marker" 2>"$work/reservation.log") ||
+            fail rollback_reservation_identity
+        [[ $identity == "$alternate_image false $kind" ]] || fail rollback_reservation_identity
+    done
+    [[ -d "$XDG_STATE_HOME/winebot/$attempted/admission.blocked" ]] || fail rollback_admission_latch
+    retire_port_holder || fail rollback_port_holder_retirement
+    deny admission_blocked start --name "$attempted"
+    require_empty_project "$attempted"
+    after=$(instance_receipt) || fail rollback_receipt_unavailable
+    [[ $after == "$before" ]] || fail rollback_original_scope_changed
+    verify_fixture_from_volumes
+    printf 'WINE11_LAUNCHER mode=%s stage=failed_update_isolated result=pass\n' "$mode"
 }
 # Observe the actual Wine registry and X server, not the launcher environment.
 registry_dword() {
@@ -179,6 +228,7 @@ after=$(volume_receipt) || fail volume_receipt_unavailable
 [[ $after == "$before" ]] || fail stop_retention
 verify_replacement_refusal replacement_denied_stopped
 require_empty_project "$name"
+verify_failed_update
 # Create only a never-started synthetic foreign volume user. Do not terminate it through the launcher.
 foreign=$(docker create --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --mount "type=volume,source=$project-userdata,target=/probe,readonly" --entrypoint /bin/true "$image" 2>"$work/foreign.log") || fail foreign_fixture
 [[ $foreign =~ ^[0-9a-f]{64}$ ]] || fail foreign_identity
@@ -194,6 +244,7 @@ verify_visual "$next" visual_restart
 after=$(volume_receipt) || fail volume_receipt_unavailable
 [[ $next != "$cid" && $after == "$before" ]] || fail restart_identity
 docker exec "$next" sh -ec "$fixture_check" sh "$fixture" "${state_paths[@]}" >/dev/null 2>&1 || fail retained_bytes
+printf 'WINE11_LAUNCHER mode=%s stage=previous_image_reopened_retained_state result=pass\n' "$mode"
 run_launcher final_stop stop --name "$name"
 require_empty_project "$name"
 after=$(volume_receipt) || fail volume_receipt_unavailable
