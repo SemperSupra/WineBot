@@ -209,7 +209,7 @@ def failure_diagnostics(raw):
         if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
                for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
-    markers.extend(sorted(set(lines) & set(WINE_MARKERS)))
+    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | COMMAND_DIAGNOSTICS)))
     return markers
 
 
@@ -222,6 +222,13 @@ WINE_MARKERS = (
     "WB_WINE_COMMAND_EFFECT",
     "WB_WINE_RETIRED",
 )
+COMMAND_DIAGNOSTICS = {
+    *("WB_CMD_STAGE " + stage for stage in (
+        "version", "display", "prefix", "command", "server_stop", "server_wait",
+        "complete", "container_returned", "effect_check", "retirement")),
+    *("WB_CMD_EXIT " + reason for reason in (
+        "timeout", "docker_error", "exec_error", "killed", "other", "oom")),
+}
 WINE_EFFECT = b"winebot-v2d\r\n"
 
 
@@ -287,7 +294,10 @@ def self_test():
         except ValueError:
             continue
         raise ValueError("invalid Wine effect accepted")
-    print("WB_ENGINE_SELF_TEST positive=8 negative=16 scope=synthetic shell_parse=required")
+    require(failure_diagnostics(b"WB_CMD_STAGE prefix\r\nWB_CMD_EXIT timeout\r\n")
+            == ["WB_CMD_EXIT timeout", "WB_CMD_STAGE prefix"])
+    require(failure_diagnostics(b"WB_CMD_EXIT arbitrary\nWB_CMD_STAGE prefix extra\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=9 negative=17 scope=synthetic shell_parse=required")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None):

@@ -166,7 +166,7 @@ jobs:
           mkdir -p /var/lib/wb-wine-state/home /var/lib/wb-wine-state/prefix
           chown -R 1000:1000 /var/lib/wb-wine-state
           test ! -e /effect/wine-receipt
-          docker run --name wb-wine-command --pull=never --network none --read-only \
+          if docker run --name wb-wine-command --pull=never --network none --read-only \
             --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
             --memory 3g --pids-limit 512 \
             --tmpfs /tmp:rw,mode=1777,size=256m \
@@ -175,7 +175,9 @@ jobs:
             -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
             -e WINEDEBUG=-all -e WINEDLLOVERRIDES=mscoree,mshtml= \
             --entrypoint /bin/sh "$image" -ec '
+              echo WB_CMD_STAGE version
               test "$(wine --version)" = wine-11.0
+              echo WB_CMD_STAGE display
               Xvfb :99 -screen 0 1024x768x24 -noreset >/tmp/xvfb.log 2>&1 &
               xvfb=$!
               trap "kill $xvfb 2>/dev/null || :" EXIT
@@ -185,15 +187,40 @@ jobs:
                 sleep 1
               done
               test "$ready" = 1
+              echo WB_CMD_STAGE prefix
               timeout -k 10s 600s wineboot -i
+              echo WB_CMD_STAGE command
               timeout -k 10s 120s wine cmd /d /c "echo winebot-v2d>Z:\effect\wine-receipt"
+              echo WB_CMD_STAGE server_stop
               wineserver -k
+              echo WB_CMD_STAGE server_wait
               timeout 30s wineserver -w
-            ' >/run/wb-wine-command.log 2>&1
+              echo WB_CMD_STAGE complete
+            ' >/run/wb-wine-command.log 2>&1; then
+            :
+          else
+            rc=$?
+            # Project only exact fixed markers and classified status; no raw output.
+            grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' /run/wb-wine-command.log || :
+            case "$rc" in
+              124) echo WB_CMD_EXIT timeout ;;
+              125) echo WB_CMD_EXIT docker_error ;;
+              126|127) echo WB_CMD_EXIT exec_error ;;
+              137) echo WB_CMD_EXIT killed ;;
+              *) echo WB_CMD_EXIT other ;;
+            esac
+            if test "$(docker inspect --format '{{.State.OOMKilled}}' wb-wine-command 2>/dev/null)" = true; then
+              echo WB_CMD_EXIT oom
+            fi
+            exit "$rc"
+          fi
+          echo WB_CMD_STAGE container_returned
           test "$(docker inspect --format '{{.Image}}:{{.State.ExitCode}}:{{.State.Running}}' wb-wine-command)" = "$image:0:false"
           echo WB_WINE_VERSION_11
+          echo WB_CMD_STAGE effect_check
           test -s /effect/wine-receipt
           echo WB_WINE_COMMAND_EFFECT
+          echo WB_CMD_STAGE retirement
           docker rm wb-wine-command >/dev/null
           test -z "$(docker ps -aq)"
           umount /transfer
