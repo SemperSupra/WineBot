@@ -93,7 +93,7 @@ assert not Path("/opt/winebot/windows-tools/AutoIt").exists()
 assert not Path("/opt/winebot/windows-tools/Python").exists()
 for forbidden in ("gcc", "pytest", "jupyter"):
     assert shutil.which(forbidden) is None, forbidden
-for optional in ("gdb", "strace", "ffmpeg"):
+for optional in ("gdb", "strace", "ffmpeg", "ffprobe"):
     assert bool(shutil.which(optional)) == (MODE == "instrumented"), optional
 assert Path("/opt/winebot/hooks").exists() == (MODE == "instrumented")
 try:

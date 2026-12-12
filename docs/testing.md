@@ -131,7 +131,8 @@ Use `scripts/recording-smoke-test.sh` to validate full recording lifecycle behav
   - `events_###.ass`
   - `segment_###.json`
 - Media/container checks via `ffprobe`:
-  - video stream present
+  - decoded video frames have the expected dimensions and increasing presentation timestamps
+  - finalized video size and file identity stay stable during bounded validation
   - subtitle streams present
   - duration sane
   - `WINEBOT_SESSION_ID` metadata tag present and matched
