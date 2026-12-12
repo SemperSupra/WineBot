@@ -1,18 +1,34 @@
 #!/bin/sh
-# Run inside the existing offline QEMU guest after image admission.
+# Run after image admission in the offline QEMU guest or hosted Linux control.
 set -eu
+host_control=0
 case "$#:${3:-}" in
     2:) fresh_prefix=0 ;;
     3:--fresh-prefix) fresh_prefix=1 ;;
+    4:--fresh-prefix-host) fresh_prefix=1; host_control=1 ;;
     *) exit 2 ;;
 esac
 image=$1
 source=$2
-probe=/usr/local/lib/wb-witness/qemu_service_journey.py
-effect=/effect/userdata/winebot-candidate-probe.txt
-prefix_receipt=/effect/fresh-prefix-receipt
+witness_dir=/usr/local/lib/wb-witness
+effect_dir=/effect
+scratch=/run
 state=/var/lib/wb-service
 name=wb-wine-service
+if [ "$host_control" = 1 ]; then
+    control=$4
+    test -d "$control"
+    test "$control" = "$(realpath "$control")"
+    witness_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+    effect_dir=$control/effect
+    scratch=$control/run
+    state=$control/state
+    name=wb-$(basename -- "$control")
+    mkdir -m 0700 "$effect_dir" "$scratch"
+fi
+probe=$witness_dir/qemu_service_journey.py
+effect=$effect_dir/userdata/winebot-candidate-probe.txt
+prefix_receipt=$effect_dir/fresh-prefix-receipt
 writer=synthetic-qemu-writer-local-only
 observer=synthetic-qemu-observer-local-only
 stage=state
@@ -114,21 +130,27 @@ PY
 }
 
 diagnose_readiness() {
-    docker logs --tail 200 "$container" >/run/wb-service.log 2>&1 || :
-    if grep -Fxq 'WINE_PREFIX_DIAGNOSTIC stage=init_failed' /run/wb-service.log; then
+    log=$scratch/wb-service.log
+    docker logs --tail 200 "$container" >"$log" 2>&1 || :
+    if grep -Fxq 'WINE_PREFIX_DIAGNOSTIC stage=init_failed' "$log"; then
         echo WB_SERVICE_DIAGNOSTIC prefix_init_failed
-        prefix_status=$(sed -nE 's/^WINE_PREFIX_DIAGNOSTIC stage=init_status branch=wine11 class=([a-z_]+)$/\1/p' /run/wb-service.log)
+        prefix_status=$(sed -nE 's/^WINE_PREFIX_DIAGNOSTIC stage=init_status branch=wine11 class=([a-z_]+)$/\1/p' "$log")
         case "$prefix_status" in
             deadline_status|kill_status|wrapper_status|spawn_status|nonzero_status)
                 printf 'WB_SERVICE_DIAGNOSTIC prefix_init_%s\n' "$prefix_status" ;;
         esac
-    elif grep -Eq '^WINEBOT_STARTUP_ERROR stage=(configuration|infrastructure|wine|services)(/[^[:space:]]+)? rc=[0-9]+$' /run/wb-service.log; then
+        for signal in none term kill; do
+            if grep -Fxq "WINE_PREFIX_DIAGNOSTIC stage=init_watchdog branch=wine11 signal=$signal" "$log"; then
+                echo "WB_SERVICE_DIAGNOSTIC prefix_init_watchdog_$signal"
+            fi
+        done
+    elif grep -Eq '^WINEBOT_STARTUP_ERROR stage=(configuration|infrastructure|wine|services)(/[^[:space:]]+)? rc=[0-9]+$' "$log"; then
         echo WB_SERVICE_DIAGNOSTIC entrypoint_failed
-    elif grep -Fq 'Pass 4: Service Startup' /run/wb-service.log; then
+    elif grep -Fq 'Pass 4: Service Startup' "$log"; then
         echo WB_SERVICE_DIAGNOSTIC reached_services
-    elif grep -Fq 'Pass 3: Wine Environment' /run/wb-service.log; then
+    elif grep -Fq 'Pass 3: Wine Environment' "$log"; then
         echo WB_SERVICE_DIAGNOSTIC reached_wine
-    elif grep -Fq 'Pass 2: Infrastructure' /run/wb-service.log; then
+    elif grep -Fq 'Pass 2: Infrastructure' "$log"; then
         echo WB_SERVICE_DIAGNOSTIC reached_infrastructure
     else
         echo WB_SERVICE_DIAGNOSTIC startup_stage_unknown
@@ -142,6 +164,15 @@ diagnose_readiness() {
             echo WB_SERVICE_DIAGNOSTIC container_oom
         fi
     fi
+}
+
+verify_no_service_containers() {
+    if [ "$host_control" = 1 ]; then
+        existing_containers=$(docker ps -aq --filter "name=^/$name$")
+    else
+        existing_containers=$(docker ps -aq)
+    fi
+    test -z "$existing_containers"
 }
 
 cleanup() {
@@ -160,8 +191,9 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
-test ! -e "$state" && test ! -e /effect/userdata
-mkdir -m 0700 "$state" /effect/userdata
+test ! -e "$state"
+test ! -e "$effect_dir/userdata"
+mkdir -m 0700 "$state" "$effect_dir/userdata"
 for dir in prefix home config artifacts shared; do
     mkdir -m 0700 "$state/$dir"
 done
@@ -171,38 +203,37 @@ timeout -k 5s 30s docker run --rm --pull=never --network none --read-only \
     --mount "type=bind,src=$state/prefix,dst=/state/prefix" \
     --mount "type=bind,src=$state/home,dst=/state/home" \
     --mount "type=bind,src=$state/config,dst=/state/config" \
-    --mount type=bind,src=/effect/userdata,dst=/state/userdata \
+    --mount "type=bind,src=$effect_dir/userdata,dst=/state/userdata" \
     --mount "type=bind,src=$state/artifacts,dst=/state/artifacts" \
     --mount "type=bind,src=$state/shared,dst=/state/shared" \
-    --entrypoint /bin/sh "$image" /scripts/layers/prepare-state.sh >/run/wb-init.log 2>&1
+    --entrypoint /bin/sh "$image" /scripts/layers/prepare-state.sh >"$scratch/wb-init.log" 2>&1
 echo WB_SERVICE_STATE_READY
 
 if [ "$fresh_prefix" = 0 ]; then
     stage=prefix_prepare
     test ! -e "$state/prefix/system.reg"
-    install -d -m 0700 -o 1000 -g 1000 /effect/bootstrap
+    install -d -m 0700 -o 1000 -g 1000 "$effect_dir/bootstrap"
     if ! timeout -k 10s 1100s docker run --rm --pull=never --network none --read-only \
         --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
         --memory 3g --pids-limit 512 --tmpfs /tmp:rw,mode=1777,size=256m \
         --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
         --mount "type=bind,src=$state/home,dst=/home/winebot" \
-        --mount type=bind,src=/effect/bootstrap,dst=/effect \
+        --mount "type=bind,src=$effect_dir/bootstrap,dst=/effect" \
         -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 -e DISPLAY=:99 \
         -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
-        --entrypoint /bin/sh "$image" -ec "$(cat /usr/local/lib/wb-witness/wine-command)" \
-        >/run/wb-prefix-prepare.log 2>&1; then
+        --entrypoint /bin/sh "$image" -ec "$(cat "$witness_dir/wine-command")" \
+        >"$scratch/wb-prefix-prepare.log" 2>&1; then
         grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' \
-            /run/wb-prefix-prepare.log || :
+            "$scratch/wb-prefix-prepare.log" || :
         grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' \
-            /run/wb-prefix-prepare.log || :
+            "$scratch/wb-prefix-prepare.log" || :
         exit 1
     fi
     test -s "$state/prefix/system.reg"
-    printf 'winebot-v2d\r\n' | cmp -s - /effect/bootstrap/wine-receipt
+    printf 'winebot-v2d\r\n' | cmp -s - "$effect_dir/bootstrap/wine-receipt"
 fi
 test ! -e "$effect"
-existing_containers=$(docker ps -aq)
-test -z "$existing_containers"
+verify_no_service_containers
 if [ "$fresh_prefix" = 0 ]; then
     echo WB_SERVICE_PREFIX_PREPARED
 fi
@@ -210,7 +241,11 @@ printf 'seed\n' > "$effect"
 chown 1000:1000 "$effect"
 
 stage=launch
-container=$(docker create --name "$name" --pull=never --network none --read-only \
+set --
+if [ "$host_control" = 1 ]; then
+    set -- --cidfile "$control/container-id"
+fi
+container=$(docker create "$@" --name "$name" --pull=never --network none --read-only \
     --user 1000:1000 --init --cap-drop ALL --security-opt no-new-privileges \
     --pids-limit 512 --memory 3g --memory-swap 3g --cpus 2 --shm-size 128m \
     --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
@@ -219,7 +254,7 @@ container=$(docker create --name "$name" --pull=never --network none --read-only
     --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
     --mount "type=bind,src=$state/home,dst=/home/winebot" \
     --mount "type=bind,src=$state/config,dst=/config" \
-    --mount type=bind,src=/effect/userdata,dst=/userdata \
+    --mount "type=bind,src=$effect_dir/userdata,dst=/userdata" \
     --mount "type=bind,src=$state/artifacts,dst=/artifacts" \
     --mount "type=bind,src=$state/shared,dst=/winebot-shared" \
     -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 \
@@ -245,8 +280,8 @@ if [ "$fresh_prefix" = 1 ]; then
     test ! -L "$state/home"
     entry=$(find "$state/prefix" "$state/home" -mindepth 1 -maxdepth 1 -print -quit)
     test -z "$entry"
-    test ! -e /effect/bootstrap
-    test ! -L /effect/bootstrap
+    test ! -e "$effect_dir/bootstrap"
+    test ! -L "$effect_dir/bootstrap"
     test ! -e "$prefix_receipt"
     test ! -L "$prefix_receipt"
     echo WB_SERVICE_PREFIX_EMPTY
@@ -306,9 +341,9 @@ stage=shutdown
 retired_by_api=0
 shutdown_start_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
 shutdown_rc=0
-guest_client shutdown 45s >/run/wb-shutdown.log 2>&1 || shutdown_rc=$?
+guest_client shutdown 45s >"$scratch/wb-shutdown.log" 2>&1 || shutdown_rc=$?
 # Only fixed classifications leave the guest, never API bodies or arbitrary logs.
-grep -xE 'WB_RETIREMENT_DIAG (request_accepted|request_auth_denied|request_policy_denied|request_http_other|request_receipt_invalid|request_transport_error)' /run/wb-shutdown.log || :
+grep -xE 'WB_RETIREMENT_DIAG (request_accepted|request_auth_denied|request_policy_denied|request_http_other|request_receipt_invalid|request_transport_error)' "$scratch/wb-shutdown.log" || :
 if [ "$shutdown_rc" = 0 ]; then
     wait_rc=0
     exit_status=$(timeout -k 5s 90s docker wait "$container" 2>/dev/null) || wait_rc=$?
@@ -391,8 +426,7 @@ fi
 test "$(docker inspect --format '{{.State.Running}}:{{.State.OOMKilled}}' "$container")" = false:false
 docker rm "$container" >/dev/null
 container=
-existing_containers=$(docker ps -aq)
-test -z "$existing_containers"
+verify_no_service_containers
 if [ "$fresh_prefix" = 1 ]; then
     stage=prefix_receipt
     test "$retired_by_api" = 1

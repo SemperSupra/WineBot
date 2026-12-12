@@ -24,6 +24,9 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: read
+    env:
+      # Qualify first start in this exact draft occurrence.
+      WINEBOT_QEMU_FRESH_PREFIX: '1'
     steps:
       - name: Checkout exact public source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -99,14 +102,14 @@ jobs:
       - name: Checkout pinned integrated WineBot source for offline guest transfer
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 5b0b5052ad116ac42abf065b9fc308b355ad584c
+          ref: 987ab3ffd4b710ed786f08d1959c60f93fc42374
           path: winebot-candidate-source
           persist-credentials: false
       - name: Build exact-source instrumented candidate and prepare read-only transfer
         shell: bash
         env:
           DOCKER_BUILD_RECORD_UPLOAD: 'false'
-          CANDIDATE_SOURCE: 5b0b5052ad116ac42abf065b9fc308b355ad584c
+          CANDIDATE_SOURCE: 987ab3ffd4b710ed786f08d1959c60f93fc42374
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
@@ -543,11 +546,56 @@ jobs:
           trap - EXIT
           if docker inspect "$id" >/dev/null 2>&1; then exit 1; fi
           echo WB_NATIVE_CONTROL retired
+      - name: Compare normal fresh-prefix entrypoint on hosted Linux
+        if: env.WINEBOT_QEMU_FRESH_PREFIX == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          control=$(mktemp -d "$stage/native-entrypoint.XXXXXXXX")
+          image=$(docker image inspect --format '{{.Id}}' winebot:v2d-instrumented)
+          test "$image" = "$(sed -n '1p' "$stage/wine-expected")"
+          source=$(sed -n '2p' "$stage/wine-expected")
+          cleanup() {
+            # Retire only the container created for this isolated comparison.
+            if ! sudo test -f "$control/container-id"; then return; fi
+            id=$(sudo cat "$control/container-id")
+            [[ "$id" =~ ^[0-9a-f]{64}$ ]]
+            remaining=$(docker ps -aq --no-trunc --filter "id=$id")
+            if [[ -n "$remaining" ]]; then
+              test "$remaining" = "$id"
+              test "$(docker inspect --format '{{.Name}}:{{.Image}}' "$id")" = "/wb-$(basename -- "$control"):$image"
+              timeout --kill-after=5s 45s docker rm -f "$id" >/dev/null
+            fi
+            test -z "$(docker ps -aq --no-trunc --filter "id=$id")"
+          }
+          trap cleanup EXIT
+          rc=0
+          sudo timeout --kill-after=10s 900s sh scripts/rdte/qemu_service_probe.sh \
+            "$image" "$source" --fresh-prefix-host "$control" >"$control/witness.log" 2>&1 || rc=$?
+          cleanup
+          trap - EXIT
+          python3 - "$control/witness.log" <<'PY_COMPARATOR'
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts/rdte")
+          from qemu_engine_witness import failure_diagnostics
+
+          log = Path(sys.argv[1])
+          if log.stat().st_size <= 2 * 1024 * 1024:
+              for marker in failure_diagnostics(log.read_bytes()):
+                  if marker.startswith("WB_SERVICE_"):
+                      print(marker.replace("WB_SERVICE_", "WB_NATIVE_ENTRYPOINT_", 1))
+          PY_COMPARATOR
+          case "$rc" in
+            0) echo WB_NATIVE_ENTRYPOINT_RESULT pass ;;
+            124) echo WB_NATIVE_ENTRYPOINT_RESULT deadline ;;
+            137) echo WB_NATIVE_ENTRYPOINT_RESULT killed ;;
+            *) echo WB_NATIVE_ENTRYPOINT_RESULT fail ;;
+          esac
       - name: Boot the instrumented service and verify the selected witness
         shell: bash
-        env:
-          # Qualify first start in this exact draft occurrence.
-          WINEBOT_QEMU_FRESH_PREFIX: '1'
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
