@@ -1,0 +1,42 @@
+name: Wine 11 Focused Recorder Diagnostic
+
+on:
+  push:
+    branches:
+      - codex/winebot-compose-event-controls
+    paths:
+      - '.github/workflows/wine11-focused-recorder.yml'
+      - 'scripts/ci/diagnose-recording-candidate.sh'
+      - 'tests/qualification/candidate_recording_probe.py'
+
+permissions: {}
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+concurrency:
+  group: wine11-focused-recorder
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.repository == 'SemperSupra/WineBot' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact synthetic public source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate diagnostic syntax and closed publication boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/diagnose-recording-candidate.sh
+          if output="$(env GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/rdte/r066-installer-integrated-20261127 bash scripts/ci/publish-candidate-images.sh 2>&1)"; then
+            exit 1
+          fi
+          test "$output" = 'WINE11_CANDIDATE stage=pre_hardware_admission_required result=fail'
+      - name: Focused instrumented startup and recorder lifecycle
+        run: bash scripts/ci/diagnose-recording-candidate.sh
