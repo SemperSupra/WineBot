@@ -14,12 +14,16 @@ class SamplerWitnessError(ValueError):
     """Fixed safe failure, with no guest logs, paths, or credentials."""
 
 
+class ObservationDeadline(TimeoutError):
+    """A request or observation returned outside its admitted wall-clock budget."""
+
+
 def _same_session(obj, session):
     return isinstance(obj, dict) and obj.get("session_dir") == f"/artifacts/sessions/{session}"
 
 
-def _status(call, session):
-    status, obj = call("observer", "GET", f"{TRACE}/status?session_id={session}", None)
+def _status(call, session, *, deadline=None):
+    status, obj = call("observer", "GET", f"{TRACE}/status?session_id={session}", None, deadline=deadline)
     if status != 200 or not _same_session(obj, session):
         raise SamplerWitnessError("sampler_status_unavailable")
     return obj
@@ -47,18 +51,21 @@ def _poll(call, session, predicate, *, attempts, sleep):
     for index in range(attempts):
         if time.monotonic() >= deadline:
             break
-        status = _status(call, session)
-        if predicate(status):
+        matched = predicate(_status(call, session, deadline=deadline))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ObservationDeadline("sampler transition observation deadline")
+        if matched:
             return
         if index < attempts - 1:
-            sleep(0.25)
+            sleep(min(0.25, remaining))
     raise SamplerWitnessError("sampler_transition_unverified")
 
 
 def witness(call, session, *, attempts=32, sleep=time.sleep):
     """Verify same-session AHK sampler running -> exited -> fresh running.
 
-    `call(role, method, path, body)` returns an (HTTP status, JSON object).
+    `call(role, method, path, body, *, deadline=None)` returns an (HTTP status, JSON object).
     The writer must already hold authorized control. Verify both observer
     refusals and issue one authorized stop and restart with bounded polling.
     Return the guest epoch milliseconds immediately before the restart request.

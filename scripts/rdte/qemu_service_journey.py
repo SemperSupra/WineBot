@@ -4,22 +4,25 @@ import http.client
 import json
 import os
 import re
+import socket
 import sys
+import threading
 import time
 import urllib.error
-import urllib.request
+from contextlib import suppress
 from pathlib import Path
 
 if __package__:
-    from .qemu_service_sampler_witness import SamplerWitnessError, witness
+    from .qemu_service_sampler_witness import ObservationDeadline, SamplerWitnessError, witness
     from .qemu_service_trace_witness import trace_evidence
 else:
-    from qemu_service_sampler_witness import SamplerWitnessError, witness
+    from qemu_service_sampler_witness import ObservationDeadline, SamplerWitnessError, witness
     from qemu_service_trace_witness import trace_evidence
 
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
-CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+API_PORT = 8000
+MAX_REPLY_BYTES = 1048576
 VERIFY_EDITOR = rf"""#ErrorStdOut
 #NoEnv
 #NoTrayIcon
@@ -74,20 +77,60 @@ def require(condition):
         raise ValueError("synthetic service assertion failed")
 
 
-def request(path, token, body=None, *, timeout=30):
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise ObservationDeadline("synthetic API response deadline")
+    return left
+
+
+def _interrupt_socket(transport):
+    with suppress(OSError):
+        transport.shutdown(socket.SHUT_RDWR)
+
+
+def request(path, token, body=None, *, timeout=30, deadline=None):
+    """Make one fixed-loopback request within the shorter of the two budgets."""
+    require(path.startswith("/") and not path.startswith("//"))
+    request_deadline = time.monotonic() + timeout
+    if deadline is not None:
+        request_deadline = min(request_deadline, deadline)
     headers = {"X-API-Key": token} if token else {}
+    data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
-    query = urllib.request.Request(
-        "http://127.0.0.1:8000" + path,
-        data=None if body is None else json.dumps(body).encode(),
-        headers=headers,
-    )
+        data = json.dumps(body).encode()
+    connection = http.client.HTTPConnection("127.0.0.1", API_PORT, timeout=_remaining(request_deadline))
+    timer = None
     try:
-        with CLIENT.open(query, timeout=timeout) as response:
-            return response.status, json.loads(response.read(1048576))
-    except urllib.error.HTTPError as error:
-        return error.code, None
+        connection.connect()
+        # A socket timeout resets on progress. Keep an independent absolute
+        # cutoff for send, headers, and body, including a peer that trickles.
+        watchdog = threading.Timer(_remaining(request_deadline), _interrupt_socket, (connection.sock,))
+        watchdog.daemon = True
+        watchdog.start()
+        timer = watchdog
+        connection.request("GET" if body is None else "POST", path, body=data, headers=headers)
+        with connection.getresponse() as response:
+            status = response.status
+            result = None
+            if 200 <= status < 300:
+                payload = response.read(MAX_REPLY_BYTES + 1)
+                _remaining(request_deadline)
+                require(len(payload) <= MAX_REPLY_BYTES and response.length in (None, 0))
+                result = json.loads(payload)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        if isinstance(error, TimeoutError) or time.monotonic() >= request_deadline:
+            raise ObservationDeadline("synthetic API response deadline") from None
+        raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+        connection.close()
+        if timer is not None:
+            timer.join()
+    _remaining(request_deadline)
+    return status, result
 
 
 def expect(path, token, body=None):
@@ -115,10 +158,13 @@ class ConditionDeadline(TimeoutError):
 def wait_for(predicate, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        result = predicate()
+        result = predicate(deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ObservationDeadline("synthetic service observation deadline")
         if result:
             return result
-        time.sleep(0.5)
+        time.sleep(min(0.5, remaining))
     raise ConditionDeadline("synthetic service condition did not converge")
 
 
@@ -177,16 +223,16 @@ def send_key(writer, title, keys):
     return trace_id
 
 
-def windows_events(observer, session, start_ms):
+def windows_events(observer, session, start_ms, *, deadline):
     path = f"/input/events?source=windows&limit=200&session_id={session}&since_epoch_ms={start_ms}"
-    status, data = request(path, observer, timeout=5)
+    status, data = request(path, observer, timeout=5, deadline=deadline)
     require(status == 200 and isinstance(data, dict) and isinstance(data.get("events"), list))
     return data["events"]
 
 
 def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *, seconds=20):
-    def captured_input():
-        events = windows_events(observer, session, start_ms)
+    def captured_input(deadline):
+        events = windows_events(observer, session, start_ms, deadline=deadline)
         # The guest wall-clock and Wine FILETIME share an epoch. Require the
         # sampled timestamps and session fields to agree with the new input.
         return trace_evidence(events, session=session, title=title, start_ms=start_ms,
@@ -197,8 +243,8 @@ def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *,
 
 
 def wait_for_sampler_ready(observer, session, restart_ms):
-    def captured_pointer():
-        events = windows_events(observer, session, restart_ms)
+    def captured_pointer(deadline):
+        events = windows_events(observer, session, restart_ms, deadline=deadline)
         end_ms = time.time_ns() // 1_000_000
         # AHK's first timer callback samples the initial pointer position.
         return any(isinstance(event, dict) and event.get("session_id") == session
@@ -215,10 +261,10 @@ def verify_sampler_restart(writer, observer, session, title, effect, previous_st
     stage("sampler_lifecycle")
     saved = effect.read_bytes()
 
-    def call(role, method, path, body):
+    def call(role, method, path, body, *, deadline=None):
         require(role in ("writer", "observer") and method == ("GET" if body is None else "POST"))
         return request(path, writer if role == "writer" else observer, body,
-                       timeout=5 if method == "GET" else 30)
+                       timeout=5 if method == "GET" else 30, deadline=deadline)
 
     try:
         restart_ms = witness(call, session, sleep=time.sleep)
@@ -286,7 +332,7 @@ def journey(writer, observer, effect):
         require(trace_id not in receipts)
         receipts[trace_id] = keys
     stage("save")
-    wait_for(lambda: saved_text(effect) == TEXT, 25)
+    wait_for(lambda _deadline: saved_text(effect) == TEXT, 25)
 
     stage("trace")
     wait_for_sampled_input(observer, session, title, start_ms, receipts, {"vk41", "vk53"})
@@ -367,6 +413,9 @@ def run(phase, source, effect):
 if __name__ == "__main__":
     try:
         run(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except ObservationDeadline:
+        print("WB_SERVICE_DIAGNOSTIC observation_deadline", flush=True)
+        sys.exit(1)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
         print("WB_SERVICE_DIAGNOSTIC api_journey_failed", flush=True)
         sys.exit(1)

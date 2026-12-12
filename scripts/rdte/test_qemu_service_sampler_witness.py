@@ -18,9 +18,11 @@ class Scripted:
     def __init__(self, replies):
         self.replies = deque(replies)
         self.calls = []
+        self.deadlines = []
 
-    def __call__(self, role, method, path, body):
+    def __call__(self, role, method, path, body, *, deadline=None):
         self.calls.append((role, method, path, body))
+        self.deadlines.append(deadline)
         if not self.replies:
             raise AssertionError("unscripted request")
         return self.replies.popleft()
@@ -69,11 +71,31 @@ class LifecycleTests(unittest.TestCase):
 
     def test_slow_stop_readback_cannot_use_more_than_the_poll_deadline(self):
         call = Scripted(valid_replies()[:4] + [status(running=True, state="stopped")])
-        with patch.object(subject.time, "monotonic", side_effect=[100, 100, 112]), self.assertRaisesRegex(
-            subject.SamplerWitnessError, "transition_unverified"
+        with patch.object(subject.time, "monotonic", side_effect=[100, 100, 112]), self.assertRaises(
+            subject.ObservationDeadline
         ):
             subject.witness(call, SESSION, sleep=lambda _: None)
         self.assertEqual(len(call.calls), 5)
+        self.assertEqual(call.deadlines[-1], 112)
+
+    def test_positive_stop_readback_at_or_after_deadline_never_restarts(self):
+        for end in (112, 113):
+            call = Scripted(valid_replies())
+            with (
+                self.subTest(end=end),
+                patch.object(subject.time, "monotonic", side_effect=[100, 100, end]),
+                self.assertRaises(subject.ObservationDeadline),
+            ):
+                subject.witness(call, SESSION, sleep=lambda _: None)
+            self.assertEqual(len(call.calls), 5)
+            self.assertFalse(any(x[2].endswith("/start") for x in call.calls))
+
+    def test_positive_readback_before_deadline_qualifies(self):
+        call = Scripted([status(running=False, state="stopped")])
+        with patch.object(subject.time, "monotonic", side_effect=[100, 100, 111.999]):
+            subject._poll(call, SESSION, lambda obj: obj["state"] == "stopped",
+                          attempts=1, sleep=lambda _: None)
+        self.assertEqual(len(call.calls), 1)
 
     def test_invalid_sessions_do_not_contact_guest(self):
         for value in ("", ".", "..", "a..b", "../escape", "a b", "a?b", "x" * 129, None, 7):

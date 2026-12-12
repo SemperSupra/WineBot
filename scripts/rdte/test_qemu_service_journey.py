@@ -1,9 +1,12 @@
 """Synthetic regression tests for the QEMU guest's editor window receipt."""
 
 import io
+import socketserver
+import threading
+import time
 import unittest
 import urllib.error
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout, suppress
 from unittest.mock import Mock, patch
 
 from scripts.rdte import qemu_service_journey as probe
@@ -60,11 +63,96 @@ def pointer_reply(sample_ms, session=SESSION):
 
 
 def verify_observation_once(predicate, _seconds):
-    if not predicate():
+    if not predicate(time.monotonic() + _seconds):
         raise probe.ConditionDeadline("synthetic event missing")
 
 
+class LoopbackTransportTests(unittest.TestCase):
+    @contextmanager
+    def endpoint(self, reply):
+        requests = []
+
+        class Fixture(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.request.settimeout(2)
+                start = self.rfile.readline()
+                length = 0
+                while header := self.rfile.readline().strip():
+                    if header.lower().startswith(b"content-length:"):
+                        length = int(header.partition(b":")[2])
+                requests.append((start, self.rfile.read(length)))
+                with suppress(ConnectionError):
+                    reply(self.wfile)
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Fixture) as server:
+            server.timeout = 2
+            runner = threading.Thread(target=server.handle_request)
+            runner.start()
+            try:
+                with patch.object(probe, "API_PORT", server.server_address[1]):
+                    yield requests
+            finally:
+                runner.join(3)
+                self.assertFalse(runner.is_alive())
+
+    def test_trickling_headers_and_body_cannot_exceed_an_absolute_deadline(self):
+        payload = b'{"ok":true}' + b" " * 60
+        prefix = b"HTTP/1.1 200 OK\r\n"
+        headers = f"Content-Length: {len(payload)}\r\n\r\n".encode()
+        for trickle_headers in (True, False):
+            def reply(stream, *, trickle_headers=trickle_headers):
+                # Byte progress would repeatedly refresh an inactivity timeout.
+                stream.write(prefix + (b"X-Test: " if trickle_headers else headers))
+                for byte in (b"x" * 70 if trickle_headers else payload):
+                    stream.write(bytes([byte]))
+                    time.sleep(0.025)
+                if trickle_headers:
+                    stream.write(b"\r\n" + headers + payload)
+
+            with self.subTest(trickle_headers=trickle_headers), self.endpoint(reply) as requests:
+                started = time.monotonic()
+                with self.assertRaises(probe.ObservationDeadline):
+                    probe.request("/fixture", "fixture-token", {"fixture": True},
+                                  timeout=2, deadline=started + 0.25)
+                self.assertLess(time.monotonic() - started, 1)
+            self.assertEqual(requests, [(b"POST /fixture HTTP/1.1\r\n", b'{"fixture": true}')])
+
+    def test_timely_status_and_json_are_preserved_without_redirects(self):
+        for status, headers, payload, expected in (
+            (200, b"", b'{"ok":true}', {"ok": True}),
+            (403, b"", b"fixture refusal", None),
+            (423, b"", b"fixture policy", None),
+            (302, b"Location: http://127.0.0.1:9/no-retry\r\n", b"fixture redirect", None),
+        ):
+            response = (f"HTTP/1.1 {status} Fixture\r\nContent-Length: {len(payload)}\r\n".encode()
+                        + headers + b"\r\n" + payload)
+
+            def reply(stream, *, response=response):
+                stream.write(response)
+
+            with self.subTest(status=status), self.endpoint(reply) as requests:
+                self.assertEqual(probe.request("/fixture", "fixture-token", timeout=1), (status, expected))
+            self.assertEqual(requests, [(b"GET /fixture HTTP/1.1\r\n", b"")])
+
+
 class EditorJourneyTests(unittest.TestCase):
+    def test_positive_condition_at_or_after_deadline_is_refused(self):
+        for end in (112, 113):
+            predicate = Mock(return_value="observed")
+            with (
+                self.subTest(end=end),
+                patch.object(probe.time, "monotonic", side_effect=[100, 100, end]),
+                self.assertRaises(probe.ObservationDeadline),
+            ):
+                probe.wait_for(predicate, 12)
+            predicate.assert_called_once_with(112)
+
+    def test_positive_condition_before_deadline_qualifies(self):
+        predicate = Mock(return_value="observed")
+        with patch.object(probe.time, "monotonic", side_effect=[100, 100, 111.999]):
+            self.assertEqual(probe.wait_for(predicate, 12), "observed")
+        predicate.assert_called_once_with(112)
+
     def test_native_window_receipt_drives_targeted_keys(self):
         title = f"{probe.TITLE} - Notepad"
         effect = Mock()
@@ -204,6 +292,7 @@ class EditorJourneyTests(unittest.TestCase):
         cases = (
             ([(423, None)], ValueError),
             ([key_reply(4, "ctrl+s"), TimeoutError("synthetic read timeout")], TimeoutError),
+            ([key_reply(4, "ctrl+s"), probe.ObservationDeadline("late receipt")], probe.ObservationDeadline),
         )
         for tail, error in cases:
             reply = sampler_replies() + [pointer_reply(2000), *tail]
