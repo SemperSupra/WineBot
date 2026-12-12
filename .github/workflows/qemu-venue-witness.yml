@@ -15,7 +15,7 @@ jobs:
       github.repository == 'SemperSupra/WineBot' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -65,7 +65,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends mmdebstrap qemu-utils
           root="$RUNNER_TEMP/winebot-linux/rootfs"
           sudo mmdebstrap --variant=minbase \
-            --include=docker.io,ca-certificates,kmod,iproute2 \
+            --include=docker.io,ca-certificates,kmod,iproute2,python3 \
             noble "$root" \
             "deb [check-valid-until=no] https://snapshot.ubuntu.com/ubuntu/20250115T000000Z/ noble main universe"
           sudo install -d "$root/usr/local/sbin" "$root/usr/local/bin"
@@ -85,3 +85,130 @@ jobs:
           timeout --kill-after=10s 550s python3 scripts/rdte/qemu_engine_witness.py \
             "$RUNNER_TEMP/winebot-linux/kernel" "$(command -v busybox)" "$(uname -r)" \
             "$RUNNER_TEMP/winebot-linux/rootfs.ext4"
+
+      - name: Checkout pinned integrated WineBot source for offline guest transfer
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: fbbc57072d4f36d24864f9d8755a8aa6eb6bf9e1
+          path: winebot-candidate-source
+          persist-credentials: false
+      - name: Build exact-source instrumented candidate and prepare read-only transfer
+        shell: bash
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+          CANDIDATE_SOURCE: fbbc57072d4f36d24864f9d8755a8aa6eb6bf9e1
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          verifier="$GITHUB_WORKSPACE/scripts/rdte/qemu_venue_witness.py"
+          (
+            cd winebot-candidate-source
+            test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE"
+            git diff --quiet --exit-code
+            docker build --file docker/base.Dockerfile --target runtime \
+              --tag winebot-base:v2d . >"$stage/base-build.log" 2>&1 || {
+                python3 scripts/ci/project-candidate-build-log.py "$stage/base-build.log" || :
+                exit 1
+              }
+            docker build --file docker/Dockerfile --target intent-instrumented \
+              --build-arg BASE_IMAGE=winebot-base:v2d \
+              --build-arg "VCS_REF=$CANDIDATE_SOURCE" \
+              --build-arg "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --build-arg SOURCE_REPO=https://github.com/SemperSupra/WineBot \
+              --tag winebot:v2d-instrumented . >"$stage/image-build.log" 2>&1 || {
+                python3 scripts/ci/project-candidate-build-log.py "$stage/image-build.log" || :
+                exit 1
+              }
+          )
+          image="$(docker image inspect --format '{{.Id}}' winebot:v2d-instrumented)"
+          docker image inspect "$image" > "$stage/image-inspect.json"
+          python3 "$verifier" --verify-loaded-image "$stage/image-inspect.json" "$image" "$CANDIDATE_SOURCE"
+          install -d -m 0700 "$stage/transfer"
+          docker save winebot:v2d-instrumented | gzip -1 > "$stage/transfer/image.tar.gz"
+          digest="$(sha256sum "$stage/transfer/image.tar.gz" | cut -c1-64)"
+          size="$(stat -c %s "$stage/transfer/image.tar.gz")"
+          python3 "$verifier" --verify-transfer-bytes "$stage/transfer/image.tar.gz" "$digest" "$size"
+          printf 'WB_WINE_INPUT source=%s image=%s archive_sha256=%s bytes=%s\n' "$CANDIDATE_SOURCE" "$image" "$digest" "$size"
+          disk="$stage/transfer.ext4"
+          truncate -s "$((size + 256*1024*1024))" "$disk"
+          mke2fs -q -t ext4 -F -d "$stage/transfer" "$disk"
+          rm -- "$stage/transfer/image.tar.gz"
+          root="$stage/rootfs"
+          sudo install -d "$root/usr/local/lib/wb-witness" "$root/usr/local/etc"
+          sudo install -m 0644 "$verifier" "$root/usr/local/lib/wb-witness/qemu_venue_witness.py"
+          printf '%s\n' "$image" "$CANDIDATE_SOURCE" "$digest" "$size" > "$stage/wine-expected"
+          sudo install -m 0644 "$stage/wine-expected" "$root/usr/local/etc/wb-wine-expected"
+          cat > "$stage/wine-worker" <<'WB_WORKER'
+          #!/bin/sh
+          set -eu
+          verifier=/usr/local/lib/wb-witness/qemu_venue_witness.py
+          expected=/usr/local/etc/wb-wine-expected
+          image=$(sed -n '1p' "$expected")
+          source=$(sed -n '2p' "$expected")
+          digest=$(sed -n '3p' "$expected")
+          size=$(sed -n '4p' "$expected")
+          mkdir -p /transfer
+          test "$(blockdev --getro /dev/vdc)" = 1
+          mount -t ext4 -o ro,noload /dev/vdc /transfer
+          echo WB_WINE_MEDIA_READ_ONLY
+          archive=/transfer/image.tar.gz
+          if docker image inspect "$image" >/dev/null 2>&1; then exit 1; fi
+          wrong=$(printf '%064d' 0)
+          test "$wrong" != "$digest"
+          if python3 "$verifier" --verify-transfer-bytes "$archive" "$wrong" "$size" >/dev/null; then exit 1; fi
+          echo WB_WINE_WRONG_DIGEST_REFUSED
+          python3 "$verifier" --verify-transfer-bytes "$archive" "$digest" "$size" >/dev/null
+          echo WB_WINE_ARCHIVE_VERIFIED
+          docker load --input "$archive" >/run/wb-wine-load.log 2>&1
+          docker image inspect "$image" > /run/wb-wine-image.json
+          python3 "$verifier" --verify-loaded-image /run/wb-wine-image.json "$image" "$source" >/dev/null
+          echo WB_WINE_IMAGE_VERIFIED
+          mkdir -p /var/lib/wb-wine-state/home /var/lib/wb-wine-state/prefix
+          chown -R 1000:1000 /var/lib/wb-wine-state
+          test ! -e /effect/wine-receipt
+          docker run --name wb-wine-command --pull=never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --memory 3g --pids-limit 512 \
+            --tmpfs /tmp:rw,mode=1777,size=256m \
+            --mount type=bind,src=/var/lib/wb-wine-state,dst=/state \
+            --mount type=bind,src=/effect,dst=/effect \
+            -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
+            -e WINEDEBUG=-all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+            --entrypoint /bin/sh "$image" -ec '
+              test "$(wine --version)" = wine-11.0
+              Xvfb :99 -screen 0 1024x768x24 -noreset >/tmp/xvfb.log 2>&1 &
+              xvfb=$!
+              trap "kill $xvfb 2>/dev/null || :" EXIT
+              ready=0
+              for i in $(seq 1 30); do
+                if xdpyinfo -display :99 >/dev/null 2>&1; then ready=1; break; fi
+                sleep 1
+              done
+              test "$ready" = 1
+              timeout -k 10s 600s wineboot -i
+              timeout -k 10s 120s wine cmd /d /c "echo winebot-v2d>Z:\effect\wine-receipt"
+              wineserver -k
+              timeout 30s wineserver -w
+            ' >/run/wb-wine-command.log 2>&1
+          test "$(docker inspect --format '{{.Image}}:{{.State.ExitCode}}:{{.State.Running}}' wb-wine-command)" = "$image:0:false"
+          echo WB_WINE_VERSION_11
+          test -s /effect/wine-receipt
+          echo WB_WINE_COMMAND_EFFECT
+          docker rm wb-wine-command >/dev/null
+          test -z "$(docker ps -aq)"
+          umount /transfer
+          echo WB_WINE_RETIRED
+          WB_WORKER
+          sh -n "$stage/wine-worker"
+          sudo install -m 0755 "$stage/wine-worker" "$root/usr/local/sbin/wb-wine-worker"
+          # Sparse base/overlay; fail rather than consume unadmitted capacity.
+          test "$(df --output=avail -B1 "$stage" | tail -1)" -ge $((7*1024*1024*1024))
+          truncate -s 10G "$stage/wine-rootfs.ext4"
+          sudo mke2fs -q -t ext4 -F -d "$root" "$stage/wine-rootfs.ext4"
+      - name: Boot exact instrumented image offline and independently verify Wine command
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=10s 1650s python3 scripts/rdte/qemu_engine_witness.py \
+            "$RUNNER_TEMP/winebot-linux/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$RUNNER_TEMP/winebot-linux/wine-rootfs.ext4" "$RUNNER_TEMP/winebot-linux/transfer.ext4"

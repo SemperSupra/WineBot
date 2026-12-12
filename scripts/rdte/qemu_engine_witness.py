@@ -1,6 +1,7 @@
 """Stock-QEMU full userspace and offline Docker Engine prerequisite.
 
-No Wine, connected CRE, network, publication or physical qualification.
+Optional same-job Wine image command witness; no connected CRE, network,
+publication or physical qualification.
 The host checks a separate effect disk after clean guest retirement.
 """
 import hashlib
@@ -103,8 +104,10 @@ test "$ID" = ubuntu
 test "$VERSION_ID" = 24.04
 echo "WB_ENGINE_USERSPACE ubuntu=24.04"
 stage=engine
+driver=vfs
+if test -x /usr/local/sbin/wb-wine-worker; then driver=overlay2; fi
 dockerd --host=unix:///run/wb-docker.sock --data-root=/var/lib/wb-docker \
-    --exec-root=/run/wb-docker --pidfile=/run/wb-docker.pid --storage-driver=vfs \
+    --exec-root=/run/wb-docker --pidfile=/run/wb-docker.pid --storage-driver="$driver" \
     --iptables=false --ip6tables=false --bridge=none --ip-forward=false \
     --ip-masq=false > /run/wb-engine.log 2>&1 &
 daemon=$!
@@ -112,11 +115,11 @@ export DOCKER_HOST=unix:///run/wb-docker.sock
 ready=0
 for attempt in $(seq 1 90); do
     kill -0 "$daemon"
-    if docker info --format '{{.Driver}}' 2>/dev/null | grep -qx vfs; then ready=1; break; fi
+    if docker info --format '{{.Driver}}' 2>/dev/null | grep -qx "$driver"; then ready=1; break; fi
     sleep 1
 done
 test "$ready" = 1
-echo "WB_ENGINE_DAEMON driver=vfs"
+echo "WB_ENGINE_DAEMON driver=$driver"
 stage=container
 cp /usr/local/bin/wb-busybox /run/fixture/bin/busybox
 tar -C /run/fixture -cf /run/fixture.tar .
@@ -131,6 +134,10 @@ test "$(docker inspect --format '{{.HostConfig.NetworkMode}}:{{.HostConfig.Reado
 docker rm wb-engine-fixture >/dev/null
 test -z "$(docker ps -aq)"
 echo "WB_ENGINE_CONTAINER effect=written root_write=refused retired=true"
+if test -x /usr/local/sbin/wb-wine-worker; then
+    stage=wine
+    /bin/sh /usr/local/sbin/wb-wine-worker
+fi
 stage=retirement
 kill "$daemon"
 wait "$daemon"
@@ -157,13 +164,13 @@ def verify_effect(value):
     require(value == EFFECT)
 
 
-def verify_serial(raw):
+def verify_serial(raw, wine=False):
     require(0 < len(raw) <= 2 * 1024 * 1024)
     lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
     markers = [line for line in lines if line.startswith("WB_ENGINE_")]
     require(markers == [
         "WB_ENGINE_USERSPACE ubuntu=24.04",
-        "WB_ENGINE_DAEMON driver=vfs",
+        "WB_ENGINE_DAEMON driver=" + ("overlay2" if wine else "vfs"),
         "WB_ENGINE_CONTAINER effect=written root_write=refused retired=true",
         "WB_ENGINE_COMPLETE",
         "WB_ENGINE_WORKER_OK",
@@ -179,7 +186,7 @@ BOOT_MARKERS = {
       ("mounts", "modules", "root_disk", "move_mounts", "switch_root", "worker")),
     *("WB_ENGINE_FAIL stage=" + stage for stage in
       ("mount_run", "mount_cgroup", "mount_devices", "mount_effect",
-       "userspace", "engine", "container", "retirement")),
+       "userspace", "engine", "container", "wine", "retirement")),
 }
 
 
@@ -202,7 +209,29 @@ def failure_diagnostics(raw):
         if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
                for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
+    markers.extend(sorted(set(lines) & set(WINE_MARKERS)))
     return markers
+
+
+WINE_MARKERS = (
+    "WB_WINE_MEDIA_READ_ONLY",
+    "WB_WINE_WRONG_DIGEST_REFUSED",
+    "WB_WINE_ARCHIVE_VERIFIED",
+    "WB_WINE_IMAGE_VERIFIED",
+    "WB_WINE_VERSION_11",
+    "WB_WINE_COMMAND_EFFECT",
+    "WB_WINE_RETIRED",
+)
+WINE_EFFECT = b"winebot-v2d\r\n"
+
+
+def verify_wine_serial(raw):
+    lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
+    require([line for line in lines if line.startswith("WB_WINE_")] == list(WINE_MARKERS))
+
+
+def verify_wine_effect(value):
+    require(value == WINE_EFFECT)
 
 
 def self_test():
@@ -241,15 +270,38 @@ def self_test():
                 "WB_BOOT_DIAG init_killed", "WB_BOOT_DIAG init_sigsegv"])
     require(failure_diagnostics(b"wb-busybox: applet not found\r\nWB_BOOT_SUPERVISOR\r\n")
             == ["WB_BOOT_SUPERVISOR", "WB_BOOT_DIAG busybox_applet_missing"])
-    print("WB_ENGINE_SELF_TEST positive=5 negative=11 scope=synthetic shell_parse=required")
+    wine_good = ("\n".join(WINE_MARKERS) + "\n").encode()
+    verify_wine_serial(wine_good)
+    verify_wine_effect(WINE_EFFECT)
+    verify_serial(good.replace(b"vfs", b"overlay2"), wine=True)
+    for bad in (wine_good[:-len(WINE_MARKERS[-1])-1], wine_good + wine_good,
+                wine_good.replace(b"WRONG_DIGEST_REFUSED", b"WRONG_DIGEST_ACCEPTED")):
+        try:
+            verify_wine_serial(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid Wine serial accepted")
+    for bad in (b"", WINE_EFFECT[:-1]):
+        try:
+            verify_wine_effect(bad)
+        except ValueError:
+            continue
+        raise ValueError("invalid Wine effect accepted")
+    print("WB_ENGINE_SELF_TEST positive=8 negative=16 scope=synthetic shell_parse=required")
 
 
-def witness(kernel, busybox, release, rootfs):
+def witness(kernel, busybox, release, rootfs, transfer=None):
     stage = "inputs"
     process = None
     try:
         require(kernel.is_file() and busybox.is_file() and rootfs.is_file())
-        require(0 < rootfs.stat().st_size <= 4 * 1024**3)
+        require(0 < rootfs.stat().st_size <= (12 if transfer else 4) * 1024**3)
+        transfer_before = None
+        if transfer:
+            require(transfer.is_file() and not transfer.is_symlink())
+            require(0 < transfer.stat().st_size <= 8 * 1024**3)
+            transfer_before = file_digest(transfer)
+            print(f"WB_WINE_MEDIA input_sha256={transfer_before}")
         qemu = shutil.which("qemu-system-x86_64")
         require(qemu is not None)
         before = file_digest(rootfs)
@@ -269,15 +321,18 @@ def witness(kernel, busybox, release, rootfs):
             serial = root / "serial"
             qmp_path = root / "qmp"
             stage = "boot"
+            extra = ["-drive", f"file={transfer},format=raw,if=none,id=transfer,readonly=on",
+                     "-device", "virtio-blk-pci,drive=transfer"] if transfer else []
             process = subprocess.Popen([
                 qemu, "-no-user-config", "-nodefaults", "-machine", "q35,accel=tcg",
-                "-cpu", "max", "-m", "2048M", "-smp", "2", "-display", "none",
+                "-cpu", "max", "-m", "4096M" if transfer else "2048M", "-smp", "2", "-display", "none",
                 "-monitor", "none", "-nic", "none", "-no-reboot", "-S",
                 "-serial", f"file:{serial}", "-qmp", f"unix:{qmp_path},server=on,wait=off",
                 "-drive", f"file={overlay},format=qcow2,if=none,id=root",
                 "-device", "virtio-blk-pci,drive=root",
                 "-drive", f"file={effect},format=raw,if=none,id=effect",
                 "-device", "virtio-blk-pci,drive=effect",
+                *extra,
                 "-kernel", str(kernel), "-initrd", str(archive),
                 "-append", "console=ttyS0,115200 rdinit=/init panic=1 quiet loglevel=3",
             ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -293,7 +348,7 @@ def witness(kernel, busybox, release, rootfs):
                         qmp.command("cont")
                         require(qmp.command("query-status")["running"] is True)
                         stage = "guest_shutdown"
-                        connection.settimeout(420)
+                        connection.settimeout(1500 if transfer else 420)
                         for _ in range(128):
                             event = qmp.read()
                             if event.get("event") == "SHUTDOWN":
@@ -314,7 +369,9 @@ def witness(kernel, busybox, release, rootfs):
                 require(serial.stat().st_size <= 2 * 1024 * 1024)
                 raw = serial.read_bytes()
                 # Public-safe fixed fixture; only emit scoped stage markers.
-                verify_serial(raw)
+                verify_serial(raw, wine=bool(transfer))
+                if transfer:
+                    verify_wine_serial(raw)
                 for line in raw.decode("ascii", errors="replace").splitlines():
                     if line.startswith("WB_ENGINE_"):
                         print(line)
@@ -325,6 +382,13 @@ def witness(kernel, busybox, release, rootfs):
                 require(file_digest(effect) != initial_effect)
                 require(file_digest(rootfs) == before)
                 print("WB_ENGINE_EFFECT host_readback=pass base_unchanged=true")
+                if transfer:
+                    wine_value = subprocess.check_output(
+                        ["debugfs", "-R", "cat /wine-receipt", str(effect)],
+                        stderr=subprocess.DEVNULL, timeout=15)
+                    verify_wine_effect(wine_value)
+                    require(file_digest(transfer) == transfer_before)
+                    print("WB_WINE_EFFECT host_readback=pass transfer_unchanged=true")
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -333,7 +397,10 @@ def witness(kernel, busybox, release, rootfs):
                     for marker in failure_diagnostics(serial.read_bytes()):
                         print(marker)
         require(not os.path.exists(directory))
-        print("WB_ENGINE_RESULT pass scope=stock_qemu_offline_engine_synthetic wine=false cre=false")
+        if transfer:
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false")
+        else:
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_offline_engine_synthetic wine=false cre=false")
         return 0
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         print(f"WB_ENGINE_RESULT fail stage={stage}")
@@ -345,7 +412,8 @@ if __name__ == "__main__":
         self_test()
     elif sys.argv[1:] == ["--guest-init"]:
         print(GUEST_INIT)
-    elif len(sys.argv) == 5:
-        sys.exit(witness(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])))
+    elif len(sys.argv) in (5, 6):
+        sys.exit(witness(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]),
+                         Path(sys.argv[5]) if len(sys.argv) == 6 else None))
     else:
         sys.exit(2)
