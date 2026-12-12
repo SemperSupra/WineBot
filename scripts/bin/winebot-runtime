@@ -287,6 +287,57 @@ terminate_project() {
 # A successful Compose return is not an independent engine effect receipt.
 # Verify the actual image ID, not only the requested Config.Image string.
 # Unknown scope stays blocked; do not use a broad cleanup against it.
+# Engine-observed state mapping, not just Compose labels or health.
+# This is a point-in-time witness, not a fence against another engine admin.
+verify_service_scope() {
+  local cid=$1 service=$2 identity observed expected="" user
+  local type volume destination writable extra row
+  local -A wanted=() seen=()
+  case "$service" in
+    winebot)
+      user=1000:1000
+      wanted[/wineprefix]=$WINEBOT_PREFIX_VOLUME
+      wanted[/home/winebot]=$WINEBOT_HOME_VOLUME
+      wanted[/config]=$WINEBOT_CONFIG_VOLUME
+      wanted[/userdata]=$WINEBOT_USERDATA_VOLUME
+      wanted[/artifacts]=$WINEBOT_ARTIFACT_VOLUME
+      wanted[/winebot-shared]=$WINEBOT_SHARED_VOLUME
+      ;;
+    state-init)
+      user=0:0
+      wanted[/state/prefix]=$WINEBOT_PREFIX_VOLUME
+      wanted[/state/home]=$WINEBOT_HOME_VOLUME
+      wanted[/state/config]=$WINEBOT_CONFIG_VOLUME
+      wanted[/state/userdata]=$WINEBOT_USERDATA_VOLUME
+      wanted[/state/artifacts]=$WINEBOT_ARTIFACT_VOLUME
+      wanted[/state/shared]=$WINEBOT_SHARED_VOLUME
+      ;;
+    ingress) user=1000:1000 ;;
+    *) return 1 ;;
+  esac
+  identity=$(provider inspect --format '{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.Privileged}}' "$cid" 2>/dev/null) || return 1
+  [[ $identity == "$user true false" ]] || return 1
+  observed=$(provider inspect --format '{{range .Mounts}}{{printf "%s|%s|%s|%t\n" .Type .Name .Destination .RW}}{{end}}' "$cid" 2>/dev/null) || return 1
+  while IFS= read -r row; do
+    [[ -n $row ]] || continue
+    IFS='|' read -r type volume destination writable extra <<<"$row"
+    [[ $destination == /* && $writable == true && -z $extra ]] || return 1
+    [[ -z ${seen[$destination]:-} ]] || return 1
+    seen[$destination]=1
+    if [[ $type == tmpfs ]]; then
+      # Engine versions may report Compose's ephemeral mounts separately
+      # or in .Mounts. Neither form permits another persistent mount.
+      [[ $service == winebot && -z $volume ]] || return 1
+      case "$destination" in /tmp|/run|/var/tmp) ;; *) return 1 ;; esac
+    else
+      [[ $type == volume && -n ${wanted[$destination]:-} && $volume == "${wanted[$destination]}" ]] || return 1
+    fi
+  done <<<"$observed"
+  for destination in "${!wanted[@]}"; do
+    [[ ${seen[$destination]:-} == 1 ]] || return 1
+  done
+}
+
 verify_started_project() {
   local inventory cid identity actual project service running health exit_code
   local -A seen=()
@@ -302,6 +353,7 @@ verify_started_project() {
       *) return 1 ;;
     esac
     [[ -z ${seen[$service]:-} ]] || return 1
+    verify_service_scope "$cid" "$service" || return 1
     seen[$service]=1
   done <<<"$inventory"
   [[ ${seen[winebot]:-} == 1 && ${seen[ingress]:-} == 1 && ${seen[state-init]:-} == 1 ]]
