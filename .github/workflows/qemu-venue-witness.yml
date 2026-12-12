@@ -546,8 +546,8 @@ jobs:
       - name: Boot the instrumented service and verify the selected witness
         shell: bash
         env:
-          # Opt-in selects one witness in the existing job occurrence.
-          WINEBOT_QEMU_FRESH_PREFIX: ${{ vars.WINEBOT_QEMU_FRESH_PREFIX }}
+          # Qualify first start in this exact draft occurrence.
+          WINEBOT_QEMU_FRESH_PREFIX: '1'
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
