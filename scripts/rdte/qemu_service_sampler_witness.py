@@ -52,7 +52,7 @@ def _poll(call, session, predicate, *, attempts, sleep):
 def witness(call, session, *, attempts=20, sleep=time.sleep):
     """Verify same-session AHK sampler running -> exited -> fresh running.
 
-    `call(role, method, path, body)\` returns an (HTTP status, JSON object).
+    `call(role, method, path, body)` returns an (HTTP status, JSON object).
     The writer must already hold authorized control. One nonrepeated stop and
     one nonrepeated start; bounded observer-only polling between mutations.
     """
