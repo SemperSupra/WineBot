@@ -68,6 +68,31 @@ timeout -k 5s 30s docker run --rm --pull=never --network none --read-only \
     --entrypoint /bin/sh "$image" /scripts/layers/prepare-state.sh >/run/wb-init.log 2>&1
 echo WB_SERVICE_STATE_READY
 
+stage=prefix_prepare
+test ! -e "$state/prefix/system.reg"
+install -d -m 0700 -o 1000 -g 1000 /effect/bootstrap
+if ! timeout -k 10s 1100s docker run --rm --pull=never --network none --read-only \
+    --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+    --memory 3g --pids-limit 512 --tmpfs /tmp:rw,mode=1777,size=256m \
+    --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
+    --mount "type=bind,src=$state/home,dst=/home/winebot" \
+    --mount type=bind,src=/effect/bootstrap,dst=/effect \
+    -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 -e DISPLAY=:99 \
+    -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+    --entrypoint /bin/sh "$image" -ec "$(cat /usr/local/lib/wb-witness/wine-command)" \
+    >/run/wb-prefix-prepare.log 2>&1; then
+    grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' \
+        /run/wb-prefix-prepare.log || :
+    grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' \
+        /run/wb-prefix-prepare.log || :
+    exit 1
+fi
+test -s "$state/prefix/system.reg"
+printf 'winebot-v2d\r\n' | cmp -s - /effect/bootstrap/wine-receipt
+test ! -e /effect/userdata/winebot-candidate-probe.txt
+test -z "$(docker ps -aq)"
+echo WB_SERVICE_PREFIX_PREPARED
+
 stage=launch
 container=$(docker create --name "$name" --pull=never --network none --read-only \
     --user 1000:1000 --init --cap-drop ALL --security-opt no-new-privileges \

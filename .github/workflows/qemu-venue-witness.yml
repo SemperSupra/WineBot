@@ -455,6 +455,26 @@ jobs:
           echo WB_WINE_RETIRED
           WB_WORKER
           sh -n "$stage/wine-worker"
+          # Extract the same command used in the two successful Nehalem trials.
+          python3 - "$stage/wine-worker" "$stage/wine-command" <<'PY_CONTROL'
+          import hashlib
+          import pathlib
+          import sys
+
+          worker = pathlib.Path(sys.argv[1]).read_text()
+          start = '--entrypoint /bin/sh "$image" -ec ' + chr(39)
+          end = chr(39) + ' >/run/wb-wine-command.log'
+          if worker.count(start) != 1 or worker.count(end) != 1:
+              raise SystemExit("ambiguous command extraction")
+          data = worker.split(start, 1)[1].split(end, 1)[0].encode()
+          digest = hashlib.sha256(data).hexdigest()
+          if digest != "711255b2954e76a025dd8196e5d2f3b8c20ef47539f0d1f845a27887890d6b84":
+              raise SystemExit("command differs from the qualified predecessor")
+          pathlib.Path(sys.argv[2]).write_bytes(data)
+          print("WB_NATIVE_CONTROL command_sha256=" + digest)
+          PY_CONTROL
+          sh -n "$stage/wine-command"
+          sudo install -m 0644 "$stage/wine-command" "$root/usr/local/lib/wb-witness/wine-command"
           sudo install -m 0755 "$stage/wine-worker" "$root/usr/local/sbin/wb-wine-worker"
           # Sparse base/overlay; fail rather than consume unadmitted capacity.
           test "$(df --output=avail -B1 "$stage" | tail -1)" -ge $((7*1024*1024*1024))
@@ -469,24 +489,6 @@ jobs:
           name=wb-v2d-native-control
           image=$(docker image inspect --format '{{.Id}}' winebot:v2d-instrumented)
           test "$image" = "$(sed -n '1p' "$stage/wine-expected")"
-          # Extract the exact guest inner command, rather than maintaining a second implementation.
-          python3 - "$stage/wine-worker" "$control/command" <<'PY_CONTROL'
-          import hashlib
-          import pathlib
-          import sys
-          worker = pathlib.Path(sys.argv[1]).read_text()
-          start = '--entrypoint /bin/sh "$image" -ec ' + chr(39)
-          end = chr(39) + ' >/run/wb-wine-command.log'
-          if worker.count(start) != 1 or worker.count(end) != 1:
-              raise SystemExit("ambiguous command extraction")
-          command = worker.split(start, 1)[1].split(end, 1)[0]
-          if chr(39) in command or not command.endswith("  "):
-              raise SystemExit("unexpected shell quoting")
-          data = command.encode()
-          pathlib.Path(sys.argv[2]).write_bytes(data)
-          print("WB_NATIVE_CONTROL command_sha256=" + hashlib.sha256(data).hexdigest())
-          PY_CONTROL
-          sh -n "$control/command"
           sudo install -d -m 0700 -o 1000 -g 1000 "$control/state" \
             "$control/state/home" "$control/state/prefix" "$control/effect"
           sudo test ! -e "$control/effect/wine-receipt"
@@ -503,7 +505,7 @@ jobs:
             --mount "type=bind,src=$control/effect,dst=/effect" \
             -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
             -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
-            --entrypoint /bin/sh "$image" -ec "$(cat "$control/command")")
+            --entrypoint /bin/sh "$image" -ec "$(cat "$stage/wine-command")")
           trap 'docker rm -f "$id" >/dev/null 2>&1 || :' EXIT
           rc=0
           timeout -k 10s 1100s docker start -a "$id" >"$control/output" 2>&1 || rc=$?
@@ -524,14 +526,14 @@ jobs:
           trap - EXIT
           if docker inspect "$id" >/dev/null 2>&1; then exit 1; fi
           echo WB_NATIVE_CONTROL retired
-      - name: Boot exact instrumented service offline and independently verify the GUI effect
+      - name: Boot the prepared-prefix instrumented service and independently verify the GUI effect
         shell: bash
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
           sha256sum "$stage/kernel" "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" > "$stage/contrast-inputs.sha256"
           rc=0
-          timeout --kill-after=10s 1650s python3 scripts/rdte/qemu_engine_witness.py \
+          timeout --kill-after=10s 2250s python3 scripts/rdte/qemu_engine_witness.py \
             "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
             "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service || rc=$?
           sha256sum --status -c "$stage/contrast-inputs.sha256"

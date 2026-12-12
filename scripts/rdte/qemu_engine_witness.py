@@ -258,6 +258,7 @@ PREFIX_CAUSAL_DIAGNOSTICS = {
 WINE_EFFECT = b"winebot-v2d\r\n"
 SERVICE_MARKERS = (
     "WB_SERVICE_STATE_READY",
+    "WB_SERVICE_PREFIX_PREPARED",
     "WB_SERVICE_STARTED",
     "WB_SERVICE_HEALTH_READY",
     "WB_SERVICE_GUI_AND_TRACE_READY",
@@ -267,7 +268,7 @@ SERVICE_MARKERS = (
 )
 SERVICE_DIAGNOSTICS = {
     *("WB_SERVICE_FAIL stage=" + stage for stage in (
-        "state", "launch", "readiness", "gui", "observer_off", "observer_on", "shutdown",
+        "state", "prefix_prepare", "launch", "readiness", "gui", "observer_off", "observer_on", "shutdown",
     )),
     "WB_SERVICE_DIAGNOSTIC prefix_init_failed",
     "WB_SERVICE_DIAGNOSTIC entrypoint_failed",
@@ -464,7 +465,7 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
                         qmp.command("cont")
                         require(qmp.command("query-status")["running"] is True)
                         stage = "guest_shutdown"
-                        connection.settimeout(1500 if transfer else 420)
+                        connection.settimeout(2100 if service else 1500 if transfer else 420)
                         for _ in range(128):
                             event = qmp.read()
                             if event.get("event") == "SHUTDOWN":
@@ -505,7 +506,12 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
                         stderr=subprocess.DEVNULL, timeout=15)
                     require(file_digest(transfer) == transfer_before)
                     if service:
+                        bootstrap_value = subprocess.check_output(
+                            ["debugfs", "-R", "cat /bootstrap/wine-receipt", str(effect)],
+                            stderr=subprocess.DEVNULL, timeout=15)
+                        verify_wine_effect(bootstrap_value)
                         verify_service_effect(wine_value)
+                        print("WB_SERVICE_PREFIX_EFFECT host_readback=pass")
                         print("WB_SERVICE_EFFECT host_readback=pass transfer_unchanged=true")
                     else:
                         verify_wine_effect(wine_value)
@@ -519,7 +525,7 @@ def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", se
                         print(marker)
         require(not os.path.exists(directory))
         if service:
-            print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_service wine=true cre=false")
+            print("WB_ENGINE_RESULT pass scope=stock_qemu_prepared_prefix_service wine=true cre=false")
         elif transfer:
             print("WB_ENGINE_RESULT pass scope=stock_qemu_instrumented_image_cmd wine=true cre=false")
         else:
