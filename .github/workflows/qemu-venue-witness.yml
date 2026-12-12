@@ -177,7 +177,7 @@ jobs:
             echo 0 > "$sigtrace/tracing_on" &&
               echo 64 > "$sigtrace/buffer_size_kb" &&
               echo global > "$sigtrace/trace_clock" &&
-              echo 'sig == 9' > "$sigtrace/events/signal/signal_generate/filter" &&
+              echo 'sig == 9 || sig == 4 || sig == 6 || sig == 11 || sig == 31' > "$sigtrace/events/signal/signal_generate/filter" &&
               echo 1 > "$sigtrace/events/signal/signal_generate/enable" &&
               : > "$sigtrace/trace" &&
               echo 1 > "$sigtrace/tracing_on" || return 1
@@ -197,7 +197,7 @@ jobs:
             echo 0 > "$sigtrace/tracing_on" || return 1
             # Comm classes are hints, not process identity or causal attribution.
             awk '
-              /signal_generate: sig=9 / {
+              /signal_generate: sig=(4|6|9|11|31) / {
                 sender=$0; sub(/^[[:space:]]+/, "", sender)
                 sub(/-[0-9]+[[:space:]].*$/, "", sender)
                 target=$0; sub(/^.* comm=/, "", target)
@@ -207,9 +207,29 @@ jobs:
                 else if (sender ~ /^(wine|wineserver)/) kind="wine"
                 else if (sender ~ /^(docker|containerd|runc)/) kind="runtime"
                 else if (sender ~ /^(kworker|kthreadd|kswapd|oom_reaper)/) kind="kernel"
-                if (!any++) print "WB_SIGNAL_TRACE first_any_from_" kind
-                if (target ~ /^(wine|wineserver|services\.exe|explorer\.exe|rpcss\.exe|cmd\.exe)/ && !wine++)
-                  print "WB_SIGNAL_TRACE first_wine_from_" kind
+                else if (sender ~ /^python[0-9.]*$/) kind="python"
+                else if (sender ~ /^(sh|bash|dash)$/) kind="shell"
+                else if (sender ~ /^(ntdll|services\.exe|explorer\.exe|rpcss\.exe|cmd\.exe)/) kind="windows"
+                sig=$0; sub(/^.*signal_generate: sig=/, "", sig); sub(/ .*/, "", sig)
+                iswine=(target ~ /^(wine|wineserver|ntdll|services\.exe|explorer\.exe|rpcss\.exe|cmd\.exe)/)
+                if (sig == 9) {
+                  if (!any++) print "WB_SIGNAL_TRACE first_any_from_" kind
+                  if (iswine && !wine++) {
+                    print "WB_SIGNAL_TRACE first_wine_from_" kind
+                    code=$0; sub(/^.* code=/, "", code); sub(/ .*/, "", code)
+                    origin="unknown"
+                    if (code == "0") origin="user"
+                    else if (code == "-6") origin="tkill"
+                    else if (code == "128") origin="kernel"
+                    else if (code ~ /^-?[0-9]+$/) origin="other"
+                    print "WB_SIGNAL_ORIGIN " origin
+                  }
+                } else if (iswine && !fatal[sig]++) {
+                  if (sig == 4) print "WB_SIGNAL_PRECURSOR sigill"
+                  else if (sig == 6) print "WB_SIGNAL_PRECURSOR sigabrt"
+                  else if (sig == 11) print "WB_SIGNAL_PRECURSOR sigsegv"
+                  else if (sig == 31) print "WB_SIGNAL_PRECURSOR sigsys"
+                }
               }
               END {
                 if (!any) print "WB_SIGNAL_TRACE no_signal"
@@ -242,7 +262,7 @@ jobs:
             --mount type=bind,src=/var/lib/wb-wine-state,dst=/state \
             --mount type=bind,src=/effect,dst=/effect \
             -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
-            -e WINEDEBUG=-all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+            -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
             --entrypoint /bin/sh "$image" -ec '
               echo WB_CMD_STAGE version
               test "$(wine --version)" = wine-11.0
@@ -317,6 +337,22 @@ jobs:
             # Project only exact fixed markers and classified status; no raw output.
             grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' /run/wb-wine-command.log || :
             grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' /run/wb-wine-command.log || :
+            # Error-only Wine output remains inside the disposable guest. Emit fixed
+            # hints, not raw strings, and do not infer a root cause from a match.
+            if grep -Eq 'err:[[:alnum:]_]+:' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR error_channel
+            else
+              echo WB_WINE_ERROR no_error_channel
+            fi
+            if grep -Eiq 'failed to load|could not load|cannot load' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR loader_hint
+            fi
+            if grep -Eiq 'permission denied|operation not permitted|access denied' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR permission_hint
+            fi
+            if grep -Eiq 'unhandled exception|page fault|assertion failed' /run/wb-wine-command.log; then
+              echo WB_WINE_ERROR exception_hint
+            fi
             oom_after=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
             if test -n "$oom_before" && test -n "$oom_after"; then
               if test "$oom_after" -gt "$oom_before"; then
