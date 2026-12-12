@@ -1,17 +1,15 @@
 """Exercise the normal WineBot API from the guest's isolated loopback client."""
 
-import json
 import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-TITLE = "winebot-candidate-probe.txt"
+from qemu_service_http_witness import request
+from qemu_service_window_witness import TITLE, classify, seed_status
+
 TEXT = "WineBot disposable Wine 11 qualification"
-CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def stage(name):
@@ -21,22 +19,6 @@ def stage(name):
 def require(condition):
     if not condition:
         raise ValueError("synthetic service assertion failed")
-
-
-def request(path, token, body=None):
-    headers = {"X-API-Key": token} if token else {}
-    if body is not None:
-        headers["Content-Type"] = "application/json"
-    query = urllib.request.Request(
-        "http://127.0.0.1:8000" + path,
-        data=None if body is None else json.dumps(body).encode(),
-        headers=headers,
-    )
-    try:
-        with CLIENT.open(query, timeout=30) as response:
-            return response.status, json.loads(response.read(1048576))
-    except urllib.error.HTTPError as error:
-        return error.code, None
 
 
 def expect(path, token, body=None):
@@ -67,17 +49,42 @@ def wait_for(predicate, seconds):
     raise TimeoutError("synthetic service condition did not converge")
 
 
-def journey(writer, observer, effect):
+def require_seed(effect):
+    label = seed_status(effect)
+    if label != "window_seed_ready":
+        print("WB_SERVICE_DIAGNOSTIC " + label, flush=True)
+        raise ValueError("synthetic seed verification failed")
+
+
+def discover_window(observer, effect):
     stage("window")
+    require_seed(effect)
+    label = "window_target_missing"
 
     def find_title():
-        windows = expect("/health/windows", observer)["windows"]
-        titles = [window["title"] for window in windows if window["title"].startswith(TITLE)]
-        require(len(titles) <= 1)
-        return titles[0] if titles else None
+        nonlocal label
+        try:
+            status, listing = request("/health/windows", observer)
+        except (OSError, ValueError, TypeError):
+            label = "window_transport_failure"
+            return None
+        label, title = classify(status, listing)
+        if label == "window_target_ambiguous":
+            print("WB_SERVICE_DIAGNOSTIC " + label, flush=True)
+            raise ValueError("ambiguous synthetic window")
+        return title
 
-    title = wait_for(find_title, 90)
-    require(saved_text(effect) == "seed\n")
+    try:
+        title = wait_for(find_title, 90)
+    except TimeoutError:
+        print("WB_SERVICE_DIAGNOSTIC " + label, flush=True)
+        raise
+    require_seed(effect)
+    return title
+
+
+def journey(writer, observer, effect):
+    title = discover_window(observer, effect)
     stage("lease")
     sessions = expect("/sessions", writer)["sessions"]
     active = [session["session_id"] for session in sessions if session["active"] is True]
