@@ -209,7 +209,7 @@ def failure_diagnostics(raw):
         if any("Attempted to kill init!" in line and "exitcode=0x" + code in line
                for line in lines):
             markers.append("WB_BOOT_DIAG " + label)
-    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS)))
+    markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS)))
     return markers
 
 
@@ -238,6 +238,11 @@ SIGNAL_DIAGNOSTICS = {
     *("WB_SIGNAL_TRACE first_" + target + "_from_" + sender
       for target in ("any", "wine")
       for sender in ("timeout", "wine", "runtime", "kernel", "other")),
+}
+WATCHDOG_DIAGNOSTICS = {
+    "WB_PREFIX_WATCHDOG " + label for label in (
+        "control_pass", "control_failed", "deadline", "term_sent", "kill_sent",
+        "child_signaled", "child_success", "child_nonzero")
 }
 WINE_EFFECT = b"winebot-v2d\r\n"
 
@@ -319,7 +324,12 @@ def self_test():
                 "WB_SIGNAL_TRACE loss_zero_reported"])
     require(failure_diagnostics(b"WB_SIGNAL_TRACE first_wine_from_secret\n"
                                 b"WB_SIGNAL_TRACE control_pass extra\n") == [])
-    print("WB_ENGINE_SELF_TEST positive=11 negative=19 scope=synthetic shell_parse=required")
+    require(failure_diagnostics(b"WB_PREFIX_WATCHDOG control_pass\r\n"
+                                b"WB_PREFIX_WATCHDOG deadline\r\n")
+            == ["WB_PREFIX_WATCHDOG control_pass", "WB_PREFIX_WATCHDOG deadline"])
+    require(failure_diagnostics(b"WB_PREFIX_WATCHDOG arbitrary\n"
+                                b"WB_PREFIX_WATCHDOG deadline extra\n") == [])
+    print("WB_ENGINE_SELF_TEST positive=12 negative=20 scope=synthetic shell_parse=required")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None):

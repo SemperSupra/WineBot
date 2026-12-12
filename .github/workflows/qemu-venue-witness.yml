@@ -257,8 +257,51 @@ jobs:
               done
               test "$ready" = 1
               echo WB_CMD_STAGE prefix
-              # TCG prefix initialization has a bounded, separate budget.
-              LC_ALL=C timeout --verbose -k 10s 900s wineboot -i
+              # Isolate the deadline controller from its child process group.
+              # Python wait uses monotonic elapsed time; never signal our own group.
+              LC_ALL=C python3 - <<\PY_WATCHDOG
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          def run(argv, budget, grace, report):
+              child = subprocess.Popen(argv, start_new_session=True)
+              def emit(label):
+                  if report:
+                      print("WB_PREFIX_WATCHDOG " + label, flush=True)
+              def send(sig, label):
+                  try:
+                      os.killpg(child.pid, sig)
+                      emit(label)
+                  except ProcessLookupError:
+                      pass
+              try:
+                  rc = child.wait(timeout=budget)
+              except subprocess.TimeoutExpired:
+                  emit("deadline")
+                  send(signal.SIGTERM, "term_sent")
+                  try:
+                      child.wait(timeout=grace)
+                  except subprocess.TimeoutExpired:
+                      send(signal.SIGKILL, "kill_sent")
+                      child.wait(timeout=5)
+                  return 124
+              if rc < 0:
+                  emit("child_signaled")
+                  return 128 - rc
+              emit("child_success" if rc == 0 else "child_nonzero")
+              return rc
+
+          # Same interpreter and supervision primitive; no Wine state touched.
+          if (run([sys.executable, "-c", "pass"], 10, 2, False) != 0
+                  or run([sys.executable, "-c", "raise SystemExit(7)"], 10, 2, False) != 7
+                  or run(["sleep", "60"], 1, 2, False) != 124):
+              print("WB_PREFIX_WATCHDOG control_failed", flush=True)
+              raise SystemExit(1)
+          print("WB_PREFIX_WATCHDOG control_pass", flush=True)
+          raise SystemExit(run(["wineboot", "-i"], 900, 10, True))
+          PY_WATCHDOG
               echo WB_CMD_STAGE command
               timeout -k 10s 120s wine cmd /d /c "echo winebot-v2d>Z:\effect\wine-receipt"
               echo WB_CMD_STAGE server_stop
@@ -273,13 +316,7 @@ jobs:
             trace_collect || echo WB_SIGNAL_TRACE collect_failed
             # Project only exact fixed markers and classified status; no raw output.
             grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' /run/wb-wine-command.log || :
-            # Classify only exact GNU timeout diagnostics; never project raw text.
-            if grep -Fxq "timeout: sending signal TERM to command 'wineboot'" /run/wb-wine-command.log; then
-              echo WB_CMD_EXIT prefix_timeout_term
-            fi
-            if grep -Fxq "timeout: sending signal KILL to command 'wineboot'" /run/wb-wine-command.log; then
-              echo WB_CMD_EXIT prefix_timeout_kill
-            fi
+            grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' /run/wb-wine-command.log || :
             oom_after=$(awk '$1 == "oom_kill" {print $2}' /proc/vmstat)
             if test -n "$oom_before" && test -n "$oom_after"; then
               if test "$oom_after" -gt "$oom_before"; then
