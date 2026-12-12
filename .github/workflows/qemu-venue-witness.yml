@@ -8,6 +8,8 @@ on:
       - 'scripts/rdte/qemu_engine_witness.py'
       - 'scripts/rdte/qemu_service_probe.sh'
       - 'scripts/rdte/qemu_service_journey.py'
+      - 'scripts/rdte/qemu_service_http_witness.py'
+      - 'scripts/rdte/qemu_service_window_witness.py'
 
 permissions: {}
 
@@ -41,6 +43,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
           python3 scripts/rdte/qemu_venue_witness.py --self-test
+          python3 scripts/rdte/qemu_service_http_witness.py --self-test
+          python3 scripts/rdte/qemu_service_window_witness.py --self-test
+          python3 -m py_compile scripts/rdte/qemu_service_journey.py
           timeout --kill-after=10s 100s python3 scripts/rdte/qemu_venue_witness.py
       - name: Materialize occurrence-local Linux boot inputs
         shell: bash
@@ -142,6 +147,10 @@ jobs:
           sudo install -m 0755 scripts/rdte/qemu_service_probe.sh "$root/usr/local/sbin/wb-service-probe"
           sudo install -m 0644 scripts/rdte/qemu_service_journey.py \
             "$root/usr/local/lib/wb-witness/qemu_service_journey.py"
+          sudo install -m 0644 scripts/rdte/qemu_service_http_witness.py \
+            "$root/usr/local/lib/wb-witness/qemu_service_http_witness.py"
+          sudo install -m 0644 scripts/rdte/qemu_service_window_witness.py \
+            "$root/usr/local/lib/wb-witness/qemu_service_window_witness.py"
           printf '%s\n' "$image" "$CANDIDATE_SOURCE" "$digest" "$size" > "$stage/wine-expected"
           sudo install -m 0644 "$stage/wine-expected" "$root/usr/local/etc/wb-wine-expected"
           cat > "$stage/wine-worker" <<'WB_WORKER'
