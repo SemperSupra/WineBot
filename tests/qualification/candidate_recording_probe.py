@@ -50,6 +50,22 @@ def wait_for(check, seconds=25):
     raise TimeoutError("qualification observation did not converge")
 
 
+def startup_capture(recording_is, events):
+    """Keep the original acceptance checks, but distinguish failure boundaries."""
+    global phase
+    phase = "startup_capture_health"
+    startup_data = wait_for(lambda: recording_is("recording"))
+    phase = "startup_capture_session"
+    startup = Path(startup_data["session_dir"])
+    assert startup.parent == SESSIONS and re.fullmatch(SESSION_ID, startup.name)
+    phase = "startup_capture_events"
+    startup_events = wait_for(lambda: events(startup))
+    phase = "startup_capture_identity"
+    startup_id = startup_events[-1]["capture_id"]
+    assert re.fullmatch(CAPTURE_ID, startup_id)
+    return startup, startup_id
+
+
 def exercise(source):
     global phase
     writer, reader = os.environ["API_TOKEN"], os.environ["API_READONLY_TOKEN"]
@@ -106,12 +122,7 @@ def exercise(source):
             assert last["capture_id"] == state["capture_id"]
         return result, op_id, state
 
-    phase = "startup_capture"
-    startup = Path(wait_for(lambda: recording_is("recording"))["session_dir"])
-    assert startup.parent == SESSIONS and re.fullmatch(SESSION_ID, startup.name)
-    startup_events = wait_for(lambda: events(startup))
-    startup_id = startup_events[-1]["capture_id"]
-    assert re.fullmatch(CAPTURE_ID, startup_id)
+    startup, startup_id = startup_capture(recording_is, events)
 
     phase = "readonly_refusal"
     code, headers, _ = request("/recording/stop", reader, {}, WORK_ID)
