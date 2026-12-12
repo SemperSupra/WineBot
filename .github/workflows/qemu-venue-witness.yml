@@ -393,6 +393,70 @@ jobs:
           test "$(df --output=avail -B1 "$stage" | tail -1)" -ge $((7*1024*1024*1024))
           truncate -s 10G "$stage/wine-rootfs.ext4"
           sudo mke2fs -q -t ext4 -F -d "$root" "$stage/wine-rootfs.ext4"
+      - name: Matched same-image Linux container control before QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          control=$(mktemp -d "$stage/native-control.XXXXXXXX")
+          name=wb-v2d-native-control
+          image=$(docker image inspect --format '{{.Id}}' winebot:v2d-instrumented)
+          test "$image" = "$(sed -n '1p' "$stage/wine-expected")"
+          # Extract the exact guest inner command, rather than maintaining a second implementation.
+          python3 - "$stage/wine-worker" "$control/command" <<'PY_CONTROL'
+          import hashlib
+          import pathlib
+          import sys
+          worker = pathlib.Path(sys.argv[1]).read_text()
+          start = '--entrypoint /bin/sh "$image" -ec ' + chr(39)
+          end = chr(39) + ' >/run/wb-wine-command.log'
+          if worker.count(start) != 1 or worker.count(end) != 1:
+              raise SystemExit("ambiguous command extraction")
+          command = worker.split(start, 1)[1].split(end, 1)[0]
+          if chr(39) in command or not command.endswith("  "):
+              raise SystemExit("unexpected shell quoting")
+          data = command.encode()
+          pathlib.Path(sys.argv[2]).write_bytes(data)
+          print("WB_NATIVE_CONTROL command_sha256=" + hashlib.sha256(data).hexdigest())
+          PY_CONTROL
+          sh -n "$control/command"
+          sudo install -d -m 0700 -o 1000 -g 1000 "$control/state" \
+            "$control/state/home" "$control/state/prefix" "$control/effect"
+          test ! -e "$control/effect/wine-receipt"
+          if docker container inspect "$name" >/dev/null 2>&1; then
+            echo WB_NATIVE_CONTROL collision
+            exit 1
+          fi
+          # Create first so cleanup is scoped to the exact occurrence-local ID.
+          id=$(docker create --name "$name" --pull=never --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 1000:1000 \
+            --memory 3g --pids-limit 512 \
+            --tmpfs /tmp:rw,mode=1777,size=256m \
+            --mount "type=bind,src=$control/state,dst=/state" \
+            --mount "type=bind,src=$control/effect,dst=/effect" \
+            -e HOME=/state/home -e WINEPREFIX=/state/prefix -e DISPLAY=:99 \
+            -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
+            --entrypoint /bin/sh "$image" -ec "$(cat "$control/command")")
+          trap 'docker rm -f "$id" >/dev/null 2>&1 || :' EXIT
+          rc=0
+          timeout -k 10s 1100s docker start -a "$id" >"$control/output" 2>&1 || rc=$?
+          grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' "$control/output" || :
+          grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' "$control/output" || :
+          state=$(docker inspect --format '{{.Image}}:{{.State.ExitCode}}:{{.State.Running}}' "$id")
+          if test "$rc" = 0 && test "$state" = "$image:0:false" &&
+             printf 'winebot-v2d\r\n' | sudo cmp -s - "$control/effect/wine-receipt"; then
+            echo WB_NATIVE_CONTROL pass
+          else
+            case "$rc" in
+              124) echo WB_NATIVE_CONTROL deadline ;;
+              137) echo WB_NATIVE_CONTROL killed ;;
+              *) echo WB_NATIVE_CONTROL failed ;;
+            esac
+          fi
+          docker rm -f "$id" >/dev/null
+          trap - EXIT
+          if docker inspect "$id" >/dev/null 2>&1; then exit 1; fi
+          echo WB_NATIVE_CONTROL retired
       - name: Boot exact instrumented image offline and independently verify Wine command
         shell: bash
         run: |
