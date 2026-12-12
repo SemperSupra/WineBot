@@ -6,6 +6,7 @@ The host checks a separate effect disk after clean guest retirement.
 """
 import hashlib
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -212,6 +213,7 @@ def failure_diagnostics(raw):
     markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS)
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
                           | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS)))
+    markers.extend(sorted({line for line in lines if SERVICE_PROBE_DIAGNOSTIC.fullmatch(line)}))
     return markers
 
 
@@ -268,12 +270,24 @@ SERVICE_MARKERS = (
 )
 SERVICE_DIAGNOSTICS = {
     *("WB_SERVICE_FAIL stage=" + stage for stage in (
-        "state", "prefix_prepare", "launch", "readiness", "gui", "observer_off", "observer_on", "shutdown",
+        "state", "prefix_prepare", "launch", "readiness", "api_contract", "gui",
+        "observer_off", "observer_on", "shutdown",
     )),
-    "WB_SERVICE_DIAGNOSTIC prefix_init_failed",
-    "WB_SERVICE_DIAGNOSTIC entrypoint_failed",
-    "WB_SERVICE_DIAGNOSTIC readiness_unclassified",
+    *("WB_SERVICE_DIAGNOSTIC " + label for label in (
+        "prefix_init_failed", "entrypoint_failed", "reached_services", "reached_wine",
+        "reached_infrastructure", "startup_stage_unknown", "container_exited", "container_oom",
+        "inspection_failed", "api_startup_failed", "api_startup_complete", "api_startup_unknown",
+        "api_log_unavailable", "health_token_unavailable", "health_ready_on_final_check",
+        "health_prefix", "health_display", "health_tools", "health_storage", "health_security",
+        "health_invariants", "health_degraded", "health_auth", "health_http_error",
+        "health_timeout", "health_unreachable", "health_unparseable",
+    )),
 }
+SERVICE_PROBE_DIAGNOSTIC = re.compile(
+    r"WINE11_CANDIDATE_PROBE category=(AssertionError|KeyError|FileNotFoundError|PermissionError|"
+    r"TimeoutExpired|CalledProcessError|URLError|ConnectionError|JSONDecodeError|UnicodeDecodeError|"
+    r"OSError|TypeError|Exception) line=[0-9]{1,4}"
+)
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
 
 
@@ -400,7 +414,13 @@ def self_test():
         raise ValueError("invalid service effect accepted")
     require(failure_diagnostics(b"WB_SERVICE_FAIL stage=gui\nWB_SERVICE_FAIL stage=private\n")
             == ["WB_SERVICE_FAIL stage=gui"])
-    print("WB_SERVICE_SELF_TEST positive=5 negative=9 scope=synthetic")
+    require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC health_storage\n"
+                                b"WINE11_CANDIDATE_PROBE category=AssertionError line=123\n"
+                                b"WINE11_CANDIDATE_PROBE category=AssertionError line=123 extra\n"
+                                b"WINE11_CANDIDATE_PROBE category=Sensitive line=123\n")
+            == ["WB_SERVICE_DIAGNOSTIC health_storage",
+                "WINE11_CANDIDATE_PROBE category=AssertionError line=123"])
+    print("WB_SERVICE_SELF_TEST positive=7 negative=11 scope=synthetic")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=False):
