@@ -164,10 +164,19 @@ def graceful_component_shutdown(session_dir: str | None) -> dict[str, Any]:
         ("wine_explorer", ["pkill", "-TERM", "-f", "explorer.exe"]),
         ("xvfb", ["pkill", "-TERM", "-x", "Xvfb"]),
     ]
+    timeout = config.WINEBOT_TIMEOUT_LIFECYCLE_COMPONENT_SECONDS
     for name, cmd in components:
-        result = safe_command(
-            cmd, timeout=config.WINEBOT_TIMEOUT_LIFECYCLE_COMPONENT_SECONDS
-        )
+        result = safe_command(cmd, timeout=timeout)
+        if result.get("exit_code") == 1 and not result.get("stderr"):
+            # pkill uses status 1 for both no match and no signal delivered.
+            # Only a separate no-match result makes this an idempotent stop.
+            lookup = safe_command(["pgrep", *cmd[2:]], timeout=timeout)
+            if lookup.get("exit_code") == 1 and not (lookup.get("stdout") or lookup.get("stderr")):
+                results[name] = {"ok": True, "stdout": "", "stderr": "", "already_stopped": True}
+                append_lifecycle_event(
+                    session_dir, f"{name}_already_stopped", f"{name} already stopped", source="api"
+                )
+                continue
         results[name] = result
         if result.get("ok"):
             append_lifecycle_event(

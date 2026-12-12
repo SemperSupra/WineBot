@@ -7,9 +7,37 @@ from fastapi.testclient import TestClient
 
 from api.core.broker import InputBroker
 from api.core.models import ControlMode
+from api.routers import lifecycle
 from api.server import app
 
 client = TestClient(app)
+
+
+@pytest.mark.parametrize(("lookup", "already_stopped"), [
+    ({"ok": False, "exit_code": 1, "stdout": "", "stderr": ""}, True),
+    ({"ok": True, "stdout": "42", "stderr": ""}, False),
+    ({"ok": False, "exit_code": 1, "stdout": "", "stderr": "lookup failed"}, False),
+    ({"ok": False, "error": "timeout"}, False),
+])
+def test_shutdown_confirms_ambiguous_component_stop(lookup, already_stopped):
+    def run_command(cmd, timeout):
+        if cmd == ["pkill", "-TERM", "-x", "gdb"]:
+            return {"ok": False, "exit_code": 1, "stdout": "", "stderr": ""}
+        if cmd == ["pgrep", "-x", "gdb"]:
+            return lookup
+        return {"ok": True, "stdout": "", "stderr": ""}
+
+    with patch.object(lifecycle, "safe_command", side_effect=run_command) as command, patch.object(
+        lifecycle, "append_lifecycle_event"
+    ):
+        result = asyncio.run(lifecycle.atomic_shutdown(None, wine_shutdown=False))
+
+    command.assert_any_call(
+        ["pgrep", "-x", "gdb"], timeout=lifecycle.config.WINEBOT_TIMEOUT_LIFECYCLE_COMPONENT_SECONDS
+    )
+    assert result["ok"] is already_stopped
+    assert result["components"]["gdb"].get("already_stopped", False) is already_stopped
+    assert result.get("failed_steps", []) == ([] if already_stopped else ["components.gdb"])
 
 
 def test_sessions_resume_concurrent_calls_idempotent(tmp_path):
