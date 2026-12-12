@@ -290,7 +290,7 @@ terminate_project() {
 # Engine-observed state mapping, not just Compose labels or health.
 # This is a point-in-time witness, not a fence against another engine admin.
 verify_service_scope() {
-  local cid=$1 service=$2 identity observed expected="" user
+  local cid=$1 service=$2 identity observed user
   local type volume destination writable extra row
   local -A wanted=() seen=()
   case "$service" in
@@ -434,6 +434,7 @@ if [[ $action == start ]]; then
     # have the expected image and project labels. Refuse before touching volumes.
     service=${identity##* }
     [[ -z ${admitted_services[$service]:-} ]] || fail project_service_duplicate
+    verify_service_scope "$cid" "$service" || fail project_scope_mismatch
     admitted_services[$service]=1
     admitted_cids[$cid]=1
   done <<<"$existing"
