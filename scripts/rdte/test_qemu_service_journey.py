@@ -303,7 +303,7 @@ class ObserverLivenessTests(unittest.TestCase):
                    "running": True, "backend": "ahk"}
         trace_reads = 0
 
-        def request(path, token, body=None, **kwargs):
+        def request(path, token, _body=None, **_kwargs):
             nonlocal trace_reads
             self.assertEqual(token, "observer")
             if path == "/health/runtime":
