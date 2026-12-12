@@ -289,7 +289,15 @@ from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 start = int(sys.argv[2])
-kinds = ['shutdown_requested','wine_shutdown_requested','wine_shutdown_complete','wine_shutdown_failed','wineserver_killed','wineserver_kill_failed','component_shutdown_requested','shutdown_scheduled','shutdown_signal','shutdown_signal_failed','shutdown_recorder_start','novnc_proxy_stop_failed','websockify_stop_failed','x11vnc_stop_failed','winedbg_stop_failed','gdb_stop_failed','openbox_stop_failed','wine_explorer_stop_failed','xvfb_stop_failed']
+kinds = {
+    'shutdown_requested', 'wine_shutdown_requested', 'wine_shutdown_complete',
+    'wine_shutdown_failed', 'wineserver_killed', 'wineserver_kill_failed',
+    'wineserver_wait_failed', 'wineserver_already_stopped', 'component_shutdown_requested',
+    'shutdown_scheduled', 'shutdown_signal', 'shutdown_signal_failed', 'shutdown_recorder_start',
+    'novnc_proxy_stop_failed', 'websockify_stop_failed', 'x11vnc_stop_failed',
+    'winedbg_stop_failed', 'gdb_stop_failed', 'openbox_stop_failed',
+    'wine_explorer_stop_failed', 'xvfb_stop_failed',
+}
 try:
     sessions = root / "sessions"
     logs = list(sessions.glob("*/logs/lifecycle.jsonl"))

@@ -325,6 +325,8 @@ RETIREMENT_DIAGNOSTICS = {
         "wine_shutdown_failed",
         "wineserver_killed",
         "wineserver_kill_failed",
+        "wineserver_wait_failed",
+        "wineserver_already_stopped",
         "component_shutdown_requested",
         "shutdown_scheduled",
         "shutdown_signal",
