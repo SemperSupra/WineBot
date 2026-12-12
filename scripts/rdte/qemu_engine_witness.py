@@ -211,7 +211,7 @@ def failure_diagnostics(raw):
             markers.append("WB_BOOT_DIAG " + label)
     markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS)
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
-                          | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS)))
+                          | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS | RETIREMENT_DIAGNOSTICS)))
     return markers
 
 
@@ -303,6 +303,42 @@ SERVICE_DIAGNOSTICS = {
         "sampler_observer_stop_unprotected", "sampler_observer_start_unprotected",
         "sampler_transition_unverified",
     )),
+}
+RETIREMENT_DIAGNOSTICS = {
+    "WB_RETIREMENT_DIAG " + label for label in (
+        "request_accepted",
+        "request_auth_denied",
+        "request_policy_denied",
+        "request_http_other",
+        "request_receipt_invalid",
+        "request_transport_error",
+        "client_timeout",
+        "client_failure",
+        "wait_timeout",
+        "wait_failure",
+        "exit_unexpected",
+        "lifecycle_log_unavailable",
+        "lifecycle_no_fresh_events",
+        "shutdown_requested",
+        "wine_shutdown_requested",
+        "wine_shutdown_complete",
+        "wine_shutdown_failed",
+        "wineserver_killed",
+        "wineserver_kill_failed",
+        "component_shutdown_requested",
+        "shutdown_scheduled",
+        "shutdown_signal",
+        "shutdown_signal_failed",
+        "shutdown_recorder_start",
+        "novnc_proxy_stop_failed",
+        "websockify_stop_failed",
+        "x11vnc_stop_failed",
+        "winedbg_stop_failed",
+        "gdb_stop_failed",
+        "openbox_stop_failed",
+        "wine_explorer_stop_failed",
+        "xvfb_stop_failed",
+    )
 }
 SERVICE_EFFECT = "WineBot disposable Wine 11 qualification"
 
@@ -414,6 +450,13 @@ def self_test():
             == ["WB_EXEC_TRACE control_pass", "WB_EXEC_TRACE target_negative_after",
                 "WB_SIGNAL_RELATION self"])
     require(failure_diagnostics(b"WB_EXEC_TRACE raw pid=1\nWB_SIGNAL_RELATION self extra\n") == [])
+    require(failure_diagnostics(b"WB_RETIREMENT_DIAG request_accepted\n"
+                                b"WB_RETIREMENT_DIAG wine_shutdown_failed\n"
+                                b"WB_RETIREMENT_DIAG wait_timeout\n"
+                                b"WB_RETIREMENT_DIAG secret path=/private\n"
+                                b"WB_RETIREMENT_DIAG shutdown_signal extra\n")
+            == ["WB_RETIREMENT_DIAG request_accepted", "WB_RETIREMENT_DIAG wait_timeout",
+                "WB_RETIREMENT_DIAG wine_shutdown_failed"])
     print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
     service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_API_STAGES, *SERVICE_MARKERS[:-1],
                               SERVICE_RETIREMENT[0], SERVICE_MARKERS[-1])) + "\n").encode()

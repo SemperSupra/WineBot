@@ -253,13 +253,79 @@ echo WB_SERVICE_OBSERVER_ON
 
 stage=shutdown
 retired_by_api=0
-if guest_client shutdown 45s >/run/wb-shutdown.log 2>&1 &&
-    exit_status=$(timeout -k 5s 90s docker wait "$container"); then
-    case "$exit_status" in 0|143) retired_by_api=1 ;; esac
+shutdown_start_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
+shutdown_rc=0
+guest_client shutdown 45s >/run/wb-shutdown.log 2>&1 || shutdown_rc=$?
+# Only fixed classifications leave the guest, never API bodies or arbitrary logs.
+grep -xE 'WB_RETIREMENT_DIAG (request_accepted|request_auth_denied|request_policy_denied|request_http_other|request_receipt_invalid|request_transport_error)' /run/wb-shutdown.log || :
+if [ "$shutdown_rc" = 0 ]; then
+    wait_rc=0
+    exit_status=$(timeout -k 5s 90s docker wait "$container" 2>/dev/null) || wait_rc=$?
+    if [ "$wait_rc" = 0 ]; then
+        case "$exit_status" in
+            0|143) retired_by_api=1 ;;
+            *) echo WB_RETIREMENT_DIAG exit_unexpected ;;
+        esac
+    else
+        case "$wait_rc" in
+            124|137) echo WB_RETIREMENT_DIAG wait_timeout ;;
+            *) echo WB_RETIREMENT_DIAG wait_failure ;;
+        esac
+    fi
+else
+    case "$shutdown_rc" in
+        124|137) echo WB_RETIREMENT_DIAG client_timeout ;;
+        *) echo WB_RETIREMENT_DIAG client_failure ;;
+    esac
 fi
 if [ "$retired_by_api" = 1 ]; then
     echo WB_SERVICE_DIAGNOSTIC retired_by_api
 else
+    # Inspect before host fallback so the fallback cannot manufacture evidence.
+    python3 - "$state/artifacts" "$shutdown_start_ms" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+start = int(sys.argv[2])
+kinds = ['shutdown_requested','wine_shutdown_requested','wine_shutdown_complete','wine_shutdown_failed','wineserver_killed','wineserver_kill_failed','component_shutdown_requested','shutdown_scheduled','shutdown_signal','shutdown_signal_failed','shutdown_recorder_start','novnc_proxy_stop_failed','websockify_stop_failed','x11vnc_stop_failed','winedbg_stop_failed','gdb_stop_failed','openbox_stop_failed','wine_explorer_stop_failed','xvfb_stop_failed']
+try:
+    sessions = root / "sessions"
+    logs = list(sessions.glob("*/logs/lifecycle.jsonl"))
+    if len(logs) != 1:
+        raise OSError("ambiguous lifecycle evidence")
+    path = logs[0]
+    session = path.parent.parent.name
+    if not path.resolve().is_relative_to(root) or not path.is_file():
+        raise OSError("invalid lifecycle evidence")
+    with path.open("rb") as stream:
+        offset = max(path.stat().st_size - 65536, 0)
+        stream.seek(offset)
+        if offset:
+            stream.readline(65536)
+        data = stream.read(65536)
+    observed = set()
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        stamp = event.get("timestamp_epoch_ms")
+        kind = event.get("kind")
+        if (event.get("session_id") == session and event.get("source") == "api"
+                and type(stamp) is int and stamp >= start and isinstance(kind, str)
+                and kind in kinds):
+            observed.add(kind)
+    if not observed:
+        print("WB_RETIREMENT_DIAG lifecycle_no_fresh_events")
+    for kind in sorted(observed):
+        print("WB_RETIREMENT_DIAG " + kind)
+except OSError:
+    print("WB_RETIREMENT_DIAG lifecycle_log_unavailable")
+PY
     echo WB_SERVICE_DIAGNOSTIC host_retirement_required
     timeout -k 5s 45s docker stop --time 20 "$container" >/dev/null
 fi

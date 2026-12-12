@@ -298,8 +298,21 @@ def run(phase, source, effect):
         require(effect.read_bytes() == before and saved_text(effect) == TEXT)
     elif phase == "shutdown":
         stage("shutdown")
-        result = expect("/lifecycle/shutdown?delay=1", writer, {})
-        require(result.get("status") == "shutting_down")
+        try:
+            status, result = request("/lifecycle/shutdown?delay=1", writer, {})
+        except (OSError, http.client.HTTPException, ValueError):
+            print("WB_RETIREMENT_DIAG request_transport_error", flush=True)
+            raise
+        if status != 200:
+            reason = ("request_auth_denied" if status in (401, 403)
+                      else "request_policy_denied" if status == 423
+                      else "request_http_other")
+            print("WB_RETIREMENT_DIAG " + reason, flush=True)
+        elif not isinstance(result, dict) or result.get("status") != "shutting_down":
+            print("WB_RETIREMENT_DIAG request_receipt_invalid", flush=True)
+        else:
+            print("WB_RETIREMENT_DIAG request_accepted", flush=True)
+        require(status == 200 and isinstance(result, dict) and result.get("status") == "shutting_down")
     else:
         raise ValueError("unsupported probe phase")
 
