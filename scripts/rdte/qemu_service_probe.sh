@@ -130,6 +130,40 @@ diagnose_readiness() {
     fi
 }
 
+diagnose_gui() {
+    # Diagnostic hints only: do not infer application absence from a failed
+    # exec/search, and never emit raw logs, titles, IDs, or process details.
+    if timeout -k 2s 8s docker logs --tail 200 "$container" >/run/wb-gui.log 2>&1; then
+        if grep -Fq -- '--> Launching application: notepad.exe ' /run/wb-gui.log; then
+            echo WB_SERVICE_DIAGNOSTIC window_launch_marker_seen
+        else
+            echo WB_SERVICE_DIAGNOSTIC window_launch_marker_not_seen
+        fi
+    else
+        echo WB_SERVICE_DIAGNOSTIC window_launch_log_unavailable
+    fi
+    if ! timeout -k 3s 30s docker exec --user 1000:1000 "$container" /bin/sh -ec '
+        export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+        if timeout 8s xdpyinfo >/dev/null 2>&1; then
+            echo WB_SERVICE_DIAGNOSTIC window_native_display_ready
+            if timeout 8s xdotool search --onlyvisible --name winebot-candidate-probe >/dev/null 2>&1; then
+                echo WB_SERVICE_DIAGNOSTIC window_native_target_seen
+            else
+                echo WB_SERVICE_DIAGNOSTIC window_native_target_not_observed
+            fi
+        else
+            echo WB_SERVICE_DIAGNOSTIC window_native_display_unavailable
+        fi
+        if timeout 5s pgrep -x notepad.exe >/dev/null 2>&1; then
+            echo WB_SERVICE_DIAGNOSTIC window_native_process_seen
+        else
+            echo WB_SERVICE_DIAGNOSTIC window_native_process_not_observed
+        fi
+    ' 2>/dev/null; then
+        echo WB_SERVICE_DIAGNOSTIC window_native_probe_unavailable
+    fi
+}
+
 cleanup() {
     rc=$?
     trap - EXIT
@@ -138,6 +172,8 @@ cleanup() {
         if [ -n "$container" ]; then
             if [ "$stage" = readiness ]; then
                 diagnose_readiness
+            elif [ "$stage" = gui ]; then
+                diagnose_gui
             fi
             guest_client shutdown 35s >/dev/null 2>&1 || :
             timeout -k 5s 45s docker rm -f "$container" >/dev/null 2>&1 || :
