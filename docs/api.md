@@ -37,7 +37,7 @@ Examples:
 - `scripts/winebotctl lifecycle shutdown --yes`
 - `scripts/winebotctl input trace start --layer windows`
 
-Idempotent mode is supported (see `--idempotent` / `--no-idempotent`) so repeat invocations can safely reuse the same response when desired.
+For uncorrelated commands, `--idempotent` allows the CLI to reuse a cached response. An explicit `WINEBOT_WORK_ID` makes the CLI submit the request to the API even if a similar command was previously cached. See [operation diagnostics](log-correlation.md#operation-diagnostics) for resolving ambiguous submissions.
 
 ## Versioning and Compatibility
 
