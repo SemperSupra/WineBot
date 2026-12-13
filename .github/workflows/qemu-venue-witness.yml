@@ -104,14 +104,14 @@ jobs:
       - name: Checkout pinned integrated WineBot source for offline guest transfer
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 987ab3ffd4b710ed786f08d1959c60f93fc42374
+          ref: c97587c399dfb2af6a1d09ebf1c722ea08b0754a
           path: winebot-candidate-source
           persist-credentials: false
       - name: Build exact-source instrumented candidate and prepare read-only transfer
         shell: bash
         env:
           DOCKER_BUILD_RECORD_UPLOAD: 'false'
-          CANDIDATE_SOURCE: 987ab3ffd4b710ed786f08d1959c60f93fc42374
+          CANDIDATE_SOURCE: c97587c399dfb2af6a1d09ebf1c722ea08b0754a
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/winebot-linux"
