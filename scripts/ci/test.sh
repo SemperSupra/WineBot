@@ -40,6 +40,7 @@ pytest \
   tests/test_lifecycle_cancel_window.py \
   tests/test_operation_eventing.py \
   tests/test_workload_cli.py \
+  tests/test_download_tool.py \
   tests/test_health_system_memory.py \
   tests/test_health_network_observation.py \
   tests/test_candidate_resource_probe.py \
