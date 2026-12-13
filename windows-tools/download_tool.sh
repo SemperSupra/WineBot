@@ -86,15 +86,32 @@ PY
 
 # Custom handling
 if [ "$TOOL_NAME" = "AutoIt" ] && [ -d "$bundle/install" ]; then
+    for entry in "$bundle/install"/*; do
+        target="$bundle/${entry##*/}"
+        if [ -e "$target" ] || [ -L "$target" ]; then
+            echo "ERROR: AutoIt flattening would replace an existing entry" >&2
+            exit 1
+        fi
+    done
     mv -- "$bundle/install"/* "$bundle/"
     rmdir -- "$bundle/install"
 fi
 
 # Enable site for embedded python
 if [ "$TOOL_NAME" = "Python" ]; then
-    PTH_FILE="$(find "$bundle" -maxdepth 1 -name 'python*._pth' -print -quit)"
-    if [ -n "$PTH_FILE" ] && [ -f "$PTH_FILE" ]; then
-        sed -i 's/^#import site/import site/' "$PTH_FILE"
+    shopt -s nullglob
+    pth_files=("$bundle"/python*._pth)
+    shopt -u nullglob
+    if [ "${#pth_files[@]}" -gt 1 ]; then
+        echo "ERROR: ambiguous Python path configuration" >&2
+        exit 1
+    fi
+    if [ "${#pth_files[@]}" -eq 1 ]; then
+        if [ ! -f "${pth_files[0]}" ] || [ -L "${pth_files[0]}" ]; then
+            echo "ERROR: Python path configuration is not a regular file" >&2
+            exit 1
+        fi
+        sed -i 's/^#import site/import site/' "${pth_files[0]}"
     fi
 fi
 

@@ -159,3 +159,29 @@ class DownloadToolTests(unittest.TestCase):
         self.assertEqual(list(self.destination.iterdir()), [self.destination / "tool.exe"])
         self.assertEqual((self.destination / "tool.exe").read_bytes(), winners[0])
         self.assert_clean()
+
+    def test_refuses_autoit_flatten_file_collision(self):
+        archive = self.archive("collision", ("AutoIt3.exe", b"original"), ("install/AutoIt3.exe", b"replacement"))
+        self.assert_refused(self.install(archive, "AutoIt"))
+
+    def test_refuses_autoit_flatten_directory_collision(self):
+        archive = self.archive("collision", ("tools/first.dat", b"original"), ("install/tools/second.dat", b"new"))
+        self.assert_refused(self.install(archive, "AutoIt"))
+
+    def test_refuses_ambiguous_or_nonregular_python_path_config(self):
+        fixtures = (
+            (("python311._pth", "#import site\n"), ("python313._pth", "#import site\n")),
+            (("python311._pth/", b""), ("python.exe", b"fixture")),
+            (("python311._pth/", b""), ("python313._pth", "#import site\n")),
+        )
+        for index, entries in enumerate(fixtures):
+            with self.subTest(index=index):
+                self.destination = self.root / f"installed-{index}"
+                self.assert_refused(self.install(self.archive(f"ambiguous-{index}", *entries), "Python"))
+
+    def test_python_without_path_config_is_preserved(self):
+        archive = self.archive("no-config", ("python.exe", b"fixture"))
+        result = self.install(archive, "Python")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.destination / "python.exe").read_bytes(), b"fixture")
+        self.assert_clean()
