@@ -351,7 +351,7 @@ else
     guest_client journey 310s
     echo WB_SERVICE_GUI_AND_TRACE_READY
 
-    # Same scoped service incarnation for both intervals. No raw procfs or
+    # Same scoped service incarnation for all four intervals. No raw procfs or
     # cgroup data leaves the guest; unavailable diagnostics do not waive
     # application acceptance. This measures service CPU, not guest-client CPU.
     observer_sample() {
@@ -392,22 +392,28 @@ except (OSError, ValueError, TypeError, IndexError):
 PY_OBSERVER
     }
 
-    # Sequential near-equal-duration screening, not an isolated causal DOE.
+    # Counterbalanced ABBA screen, same incarnation and preserved effect.
+    # A quiet baseline and B the existing read-only observer journey.
     before=$(sha256sum "$effect")
-    stage=observer_off
-    observer_sample off start 2>/dev/null || :
-    sleep 120
-    observer_sample off end 2>/dev/null || echo WB_OBSERVER_COST phase=off unavailable
-    printf '%s\n' "$before" | sha256sum --status -c -
-    echo WB_SERVICE_OBSERVER_OFF
-
-    stage=observer_on
-    observer_sample on start 2>/dev/null || :
-    guest_client observe
-    observer_sample on end 2>/dev/null || echo WB_OBSERVER_COST phase=on unavailable
-    printf '%s\n' "$before" | sha256sum --status -c -
-    api_health check
-    echo WB_SERVICE_OBSERVER_ON
+    for phase in off1 on1 on2 off2; do
+        case "$phase" in
+            off*) stage=observer_off ;;
+            on*) stage=observer_on ;;
+        esac
+        observer_sample "$phase" start 2>/dev/null || :
+        case "$phase" in
+            off*) sleep 120 ;;
+            on*) guest_client observe ;;
+        esac
+        observer_sample "$phase" end 2>/dev/null || echo "WB_OBSERVER_COST phase=$phase unavailable"
+        printf '%s\n' "$before" | sha256sum --status -c -
+        if [ "$stage" = observer_on ]; then
+            api_health check
+            echo WB_SERVICE_OBSERVER_ON
+        else
+            echo WB_SERVICE_OBSERVER_OFF
+        fi
+    done
 fi
 
 stage=shutdown
