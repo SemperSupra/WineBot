@@ -192,6 +192,38 @@ BOOT_MARKERS = {
 }
 
 
+def trace_screen_rows(lines, *, complete=False):
+    """Validate fixed count rows independently; no raw events or IDs cross this boundary."""
+    rows = [line for line in lines if line.startswith("WB_TRACE_SCREEN")]
+    pattern = (r"WB_TRACE_SCREEN scope=(initial|restart[1-3]) result=(observed|missed) "
+               r"response_events=([0-9]{1,3}) receipts=([0-9]) vk_types=([0-9]) pairs=([0-9]{1,3})")
+    if len(rows) > 4 or (complete and len(rows) < 2):
+        return None
+    results = []
+    for index, row in enumerate(rows):
+        match = re.fullmatch(pattern, row)
+        scope = "initial" if index == 0 else f"restart{index}"
+        if not match or match[1] != scope:
+            return None
+        count, received, types, pairs = map(int, match.groups()[2:])
+        wanted, vk_wanted = (3, 2) if index == 0 else (1, 1)
+        if (count > 200 or received > wanted or types > vk_wanted
+                or types > pairs or (pairs > 0) != (types > 0)
+                or 2 * pairs + received > count):
+            return None
+        if (match[2] == "observed") != (received == wanted and types > 0):
+            return None
+        results.append(match[2])
+    if results:
+        if results[0] != "observed" and len(results) != 1:
+            return None
+        if "observed" in results[1:-1]:
+            return None
+    if complete and (results[0] != "observed" or results[-1] != "observed"):
+        return None
+    return rows
+
+
 def failure_diagnostics(raw):
     """Fixed allowlisted labels only; never export guest text or daemon logs."""
     lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
@@ -237,6 +269,11 @@ def failure_diagnostics(raw):
             markers.extend(cost_rows)
         else:
             markers.append("WB_OBSERVER_COST unavailable")
+    screen = trace_screen_rows(lines)
+    if screen is None:
+        markers.append("WB_TRACE_SCREEN unavailable")
+    else:
+        markers.extend(screen)
     progress = {}
     invalid_progress = set()
     for line in lines:
@@ -469,6 +506,7 @@ def verify_wine_serial(raw, service=None):
         stages = [line for line in observed if line.startswith("WB_SERVICE_API_STAGE ")]
         retirement = [line for line in observed if line in SERVICE_RETIREMENT]
         require(stages == list(SERVICE_API_STAGES) and len(retirement) == 1)
+        require(trace_screen_rows(lines, complete=True) is not None)
         observed = [line for line in observed if line not in SERVICE_API_STAGES]
         expected = (*WINE_MARKERS[:4], *SERVICE_MARKERS[:-1], *retirement, SERVICE_MARKERS[-1])
     require(observed == list(expected))
@@ -591,6 +629,31 @@ def self_test():
     print("WB_ENGINE_SELF_TEST positive=14 negative=22 scope=synthetic shell_parse=required")
     service_good = ("\n".join((*WINE_MARKERS[:4], *SERVICE_API_STAGES, *SERVICE_MARKERS[:-1],
                               SERVICE_RETIREMENT[0], SERVICE_MARKERS[-1])) + "\n").encode()
+    screen_initial = "WB_TRACE_SCREEN scope=initial result=observed response_events=5 receipts=3 vk_types=1 pairs=1"
+    screen_missed = "WB_TRACE_SCREEN scope=restart1 result=missed response_events=1 receipts=1 vk_types=0 pairs=0"
+    screen_observed = "WB_TRACE_SCREEN scope=restart2 result=observed response_events=3 receipts=1 vk_types=1 pairs=1"
+    screen_good = [screen_initial, screen_missed, screen_observed]
+    screen_direct = [screen_initial, screen_observed.replace("restart2", "restart1")]
+    for rows in (screen_good, screen_direct):
+        require(trace_screen_rows(rows, complete=True) == rows)
+        require(failure_diagnostics("\n".join(rows).encode()) == rows)
+    invalid_screens = [
+        [], [screen_initial], [screen_initial, screen_missed],
+        [screen_initial, screen_observed], list(reversed(screen_direct)),
+        screen_direct + [screen_observed], screen_good + [screen_observed],
+        [screen_initial + " private", screen_direct[1]],
+        [screen_initial.replace("response_events=5", "response_events=201"), screen_direct[1]],
+        [screen_initial.replace("receipts=3", "receipts=2"), screen_direct[1]],
+        [screen_initial.replace("vk_types=1", "vk_types=3"), screen_direct[1]],
+        [screen_initial.replace("pairs=1", "pairs=0"), screen_direct[1]],
+        [screen_initial.replace("response_events=5", "response_events=4"), screen_direct[1]],
+        [screen_initial, "WB_TRACE_SCREEN scope=restart1 result=unavailable"],
+        [screen_initial, screen_direct[1].replace("observed", "missed"), screen_observed],
+    ]
+    for rows in invalid_screens:
+        require(trace_screen_rows(rows, complete=True) is None)
+    print(f"WB_TRACE_SCREEN_SELF_TEST positive=2 negative={len(invalid_screens)} scope=synthetic")
+    service_good += ("\n".join(screen_good) + "\n").encode()
     verify_wine_serial(service_good, service="prepared")
     for encoding in ("utf-8", "utf-8-sig", "utf-16"):
         verify_service_effect(SERVICE_EFFECT.encode(encoding))

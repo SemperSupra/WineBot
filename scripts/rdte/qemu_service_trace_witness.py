@@ -56,6 +56,57 @@ def trace_evidence(events, *, session, title, start_ms, end_ms, expected_keys, e
     return paired and receipts == requested
 
 
+def trace_screen(events, *, session, title, start_ms, end_ms, expected_keys, expected_vks):
+    """Count bounded response evidence, not native delivery or true loss.
+
+    The expected API receipts are client-issued identities. Sampled VK pairs
+    are independently scoped observations; they do not carry those identities.
+    A full response can be truncated, and repeated polling is not a census.
+    """
+    if not isinstance(events, list) or len(events) > 200:
+        return None
+    seen = set()
+    pending = {}
+    types = set()
+    pairs = 0
+    for event in events:
+        if not isinstance(event, dict):
+            return None
+        if event.get("source") != "windows":
+            continue
+        tid = event.get("trace_id")
+        is_receipt = (event.get("event") == "key_sent" and isinstance(tid, str)
+                      and tid in expected_keys)
+        vk = event.get("vk")
+        is_sample = (event.get("tool") == "ahk_hook" and event.get("session_id") == session
+                     and event.get("window_title") == title and event.get("origin") == "unknown"
+                     and isinstance(vk, str) and vk in expected_vks
+                     and event.get("event") in ("keydown", "keyup"))
+        if not (is_receipt or is_sample):
+            continue
+        ts = event.get("timestamp_epoch_ms")
+        if type(ts) is not int:
+            return None
+        if not start_ms <= ts <= end_ms:
+            continue
+        if is_receipt:
+            if (tid in seen or event.get("keys") != expected_keys[tid]
+                    or event.get("origin") != "agent" or event.get("backend") != "ahk"
+                    or event.get("session_id", session) != session):
+                return None
+            seen.add(tid)
+        elif event["event"] == "keydown":
+            if vk in pending:
+                return None
+            pending[vk] = ts
+        elif vk in pending:
+            if pending.pop(vk) > ts:
+                return None
+            types.add(vk)
+            pairs += 1
+    return len(events), len(seen), len(types), pairs
+
+
 def self_test():
     ids = ["a" * 32, "b" * 32]
     keys = {ids[0]: "ctrl+a", ids[1]: "ctrl+s"}
@@ -103,6 +154,28 @@ def self_test():
         if actual is not expected:
             raise RuntimeError(f"synthetic trace control {i} failed")
     print(f"PASS: {len(cases)} synthetic trace controls")
+    down_s = dict(down, vk="vk53")
+    up_s = dict(up, vk="vk53")
+    screens = [
+        ([down, up, *receipts], (4, 2, 1, 1)),
+        ([down, up, down_s, up_s, *receipts], (6, 2, 2, 2)),
+        ([down, *receipts], (3, 2, 0, 0)),
+        ([down, up, receipts[0]], (3, 1, 1, 1)),
+        ([dict(down, session_id="other"), up, *receipts], (4, 2, 0, 0)),
+        ([dict(down, timestamp_epoch_ms=99), up, *receipts], (4, 2, 0, 0)),
+        ([down, up, down, up, *receipts], (6, 2, 1, 2)),
+        ([down, up, *receipts, receipts[0]], None),
+        ([down, down, up, *receipts], None),
+        ([down, dict(up, timestamp_epoch_ms=105), *receipts], None),
+        ([down, dict(up, timestamp_epoch_ms=True), *receipts], None),
+        ([down, up, *receipts, None], None),
+        ([{}] * 201, None),
+        ([{}] * 200, (200, 0, 0, 0)),
+    ]
+    for i, (events, expected) in enumerate(screens):
+        if trace_screen(events, **options) != expected:
+            raise RuntimeError(f"synthetic trace screen control {i} failed")
+    print(f"PASS: {len(screens)} synthetic trace screen controls")
 
 
 if __name__ == "__main__":

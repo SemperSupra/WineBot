@@ -14,10 +14,10 @@ from pathlib import Path
 
 if __package__:
     from .qemu_service_sampler_witness import ObservationDeadline, SamplerWitnessError, witness
-    from .qemu_service_trace_witness import trace_evidence
+    from .qemu_service_trace_witness import trace_evidence, trace_screen
 else:
     from qemu_service_sampler_witness import ObservationDeadline, SamplerWitnessError, witness
-    from qemu_service_trace_witness import trace_evidence
+    from qemu_service_trace_witness import trace_evidence, trace_screen
 
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
@@ -249,16 +249,36 @@ def windows_events(observer, session, start_ms, *, deadline):
     return data["events"]
 
 
-def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *, seconds=20):
+def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *, seconds=20, scope="initial"):
+    require(scope in ("initial", "restart1", "restart2", "restart3"))
+    latest = None
+
     def captured_input(deadline):
+        nonlocal latest
         events = windows_events(observer, session, start_ms, deadline=deadline)
         # The guest wall-clock and Wine FILETIME share an epoch. Require the
         # sampled timestamps and session fields to agree with the new input.
-        return trace_evidence(events, session=session, title=title, start_ms=start_ms,
-                              end_ms=time.time_ns() // 1_000_000,
-                              expected_keys=receipts, expected_vks=vks)
+        options = dict(session=session, title=title, start_ms=start_ms,
+                       end_ms=time.time_ns() // 1_000_000,
+                       expected_keys=receipts, expected_vks=vks)
+        latest = trace_screen(events, **options)
+        return trace_evidence(events, **options)
 
-    wait_for(captured_input, seconds)
+    result = "unavailable"
+    try:
+        wait_for(captured_input, seconds)
+    except ConditionDeadline:
+        result = "missed"
+        raise
+    else:
+        result = "observed"
+    finally:
+        if latest is None or result == "unavailable":
+            print(f"WB_TRACE_SCREEN scope={scope} result=unavailable", flush=True)
+        else:
+            count, received, types, pairs = latest
+            print(f"WB_TRACE_SCREEN scope={scope} result={result} response_events={count} "
+                  f"receipts={received} vk_types={types} pairs={pairs}", flush=True)
 
 
 def wait_for_sampler_ready(observer, session, restart_ms):
@@ -300,7 +320,7 @@ def verify_sampler_restart(writer, observer, session, title, effect, previous_st
     used_trace_ids = set(receipts)
     # The AHK timer samples 255 keys. Under TCG a short S stroke can fall
     # between samples, so use separate windows for up to three identical saves.
-    for _ in range(3):
+    for attempt in range(1, 4):
         time.sleep(0.2)
         start_ms = time.time_ns() // 1_000_000
         require(start_ms > previous_end_ms)
@@ -310,7 +330,8 @@ def verify_sampler_restart(writer, observer, session, title, effect, previous_st
             raise ValueError("synthetic keyboard trace reused")
         used_trace_ids.add(trace_id)
         try:
-            wait_for_sampled_input(observer, session, title, start_ms, {trace_id: "ctrl+s"}, {"vk53"}, seconds=6)
+            wait_for_sampled_input(observer, session, title, start_ms, {trace_id: "ctrl+s"}, {"vk53"},
+                                   seconds=6, scope=f"restart{attempt}")
         except ConditionDeadline:
             previous_end_ms = time.time_ns() // 1_000_000
             captured = False

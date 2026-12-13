@@ -246,7 +246,13 @@ class EditorJourneyTests(unittest.TestCase):
             "WB_SERVICE_API_STAGE lease", "WB_SERVICE_API_STAGE window",
             "WB_SERVICE_API_STAGE window_verified", "WB_SERVICE_API_STAGE keyboard",
         ])
-        self.assertEqual(output.getvalue().splitlines()[-6:], [
+        self.assertEqual([line for line in output.getvalue().splitlines()
+                          if line.startswith("WB_TRACE_SCREEN ")], [
+            "WB_TRACE_SCREEN scope=initial result=observed response_events=5 receipts=3 vk_types=1 pairs=1",
+            "WB_TRACE_SCREEN scope=restart1 result=observed response_events=3 receipts=1 vk_types=1 pairs=1",
+        ])
+        self.assertEqual([line for line in output.getvalue().splitlines()
+                          if line.startswith("WB_SERVICE_API_STAGE ")][-6:], [
             "WB_SERVICE_API_STAGE sampler_lifecycle", "WB_SERVICE_API_STAGE sampler_lifecycle_verified",
             "WB_SERVICE_API_STAGE sampler_ready", "WB_SERVICE_API_STAGE sampler_event",
             "WB_SERVICE_API_STAGE sampler_event_verified",
