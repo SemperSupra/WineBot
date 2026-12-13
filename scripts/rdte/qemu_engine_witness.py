@@ -215,12 +215,24 @@ def failure_diagnostics(raw):
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
                           | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS | RETIREMENT_DIAGNOSTICS)))
     progress = {}
+    invalid_progress = set()
     for line in lines:
         if match := PREFIX_PROGRESS.fullmatch(line):
-            progress.setdefault(match["sample"], set()).add(line)
-    if "WB_PREFIX_PROGRESS_UNAVAILABLE" in lines or any(len(rows) != 1 for rows in progress.values()):
+            sample = match["sample"]
+            fields = match.groupdict()
+            unknown = sum(fields[key] == "unknown" for key in
+                          ("cpu_us", "throttled_us", "memory_bytes", "oom_kills"))
+            if (fields["system32"] == "1" and fields["drive_c"] == "0") or unknown not in (0, 4):
+                invalid_progress.add(sample)
+            else:
+                progress.setdefault(sample, set()).add(line)
+        elif malformed := PREFIX_PROGRESS_SAMPLE.match(line):
+            invalid_progress.add(malformed["sample"])
+    if ("WB_PREFIX_PROGRESS_UNAVAILABLE" in lines or invalid_progress
+            or any(len(rows) != 1 for rows in progress.values())):
         markers.append("WB_PREFIX_PROGRESS_UNAVAILABLE")
-    markers.extend(sorted(next(iter(rows)) for rows in progress.values() if len(rows) == 1))
+    markers.extend(sorted(next(iter(rows)) for sample, rows in progress.items()
+                          if sample not in invalid_progress and len(rows) == 1))
     processes = {}
     for line in lines:
         if match := PREFIX_PROCESS.fullmatch(line):
@@ -297,10 +309,11 @@ FRESH_PREFIX_MARKERS = (
 )
 PREFIX_PROGRESS = re.compile(
     r"WB_PREFIX_PROGRESS sample=(?P<sample>[1-7]) elapsed_s=[0-9]{1,3} "
-    r"drive_c=[01] system32=[01] system_reg=[01] user_reg=[01] "
-    r"cpu_us=(?:[0-9]{1,14}|unknown) throttled_us=(?:[0-9]{1,14}|unknown) "
-    r"memory_bytes=(?:[0-9]{1,14}|unknown) oom_kills=(?:[0-9]{1,14}|unknown)"
+    r"drive_c=(?P<drive_c>[01]) system32=(?P<system32>[01]) system_reg=[01] user_reg=[01] "
+    r"cpu_us=(?P<cpu_us>[0-9]{1,14}|unknown) throttled_us=(?P<throttled_us>[0-9]{1,14}|unknown) "
+    r"memory_bytes=(?P<memory_bytes>[0-9]{1,14}|unknown) oom_kills=(?P<oom_kills>[0-9]{1,14}|unknown)"
 )
+PREFIX_PROGRESS_SAMPLE = re.compile(r"WB_PREFIX_PROGRESS sample=(?P<sample>[1-7])(?: |$)")
 PREFIX_PROCESS = re.compile(
     r"WB_PREFIX_PROCESS sample=(?P<sample>[1-7]) (?:(?P<unavailable>unavailable)|"
     + " ".join(fr"{field}=(?P<{field}>[0-9]{{1,14}})" for field in PROCESS_FIELDS)
@@ -596,9 +609,25 @@ def self_test():
             == ["WB_SERVICE_FAIL stage=gui"])
     sample = ("WB_PREFIX_PROGRESS sample=1 elapsed_s=0 drive_c=0 system32=0 system_reg=0 "
               "user_reg=0 cpu_us=77 throttled_us=0 memory_bytes=442 oom_kills=0")
-    require(failure_diagnostics((sample + "\n" + sample + " private\n").encode()) == [sample])
+    progress_unavailable = "WB_PREFIX_PROGRESS_UNAVAILABLE"
+    require(failure_diagnostics(sample.encode()) == [sample])
+    require(failure_diagnostics((sample + "\n" + sample).encode()) == [sample])
+    unknown_sample = (sample.replace("cpu_us=77", "cpu_us=unknown")
+                      .replace("throttled_us=0", "throttled_us=unknown")
+                      .replace("memory_bytes=442", "memory_bytes=unknown")
+                      .replace("oom_kills=0", "oom_kills=unknown"))
+    require(failure_diagnostics(unknown_sample.encode()) == [unknown_sample])
     require(failure_diagnostics((sample + "\n" + sample.replace("cpu_us=77", "cpu_us=78")).encode())
-            == ["WB_PREFIX_PROGRESS_UNAVAILABLE"])
+            == [progress_unavailable])
+    independent = sample.replace("sample=1 ", "sample=2 ", 1)
+    for bad in (sample + " private", sample.replace("system32=0", "system32=1"),
+                sample.replace("cpu_us=77", "cpu_us=unknown"),
+                "WB_PREFIX_PROGRESS sample=1"):
+        require(failure_diagnostics(bad.encode()) == [progress_unavailable])
+        require(failure_diagnostics((sample + "\n" + bad).encode()) == [progress_unavailable])
+        require(failure_diagnostics((sample + "\n" + bad + "\n" + independent).encode())
+                == [progress_unavailable, independent])
+    print("WB_PREFIX_PROGRESS_SELF_TEST positive=3 negative=13 scope=synthetic")
     process_sample = ("WB_PREFIX_PROCESS sample=1 " + " ".join((
         "init=1", "server=1", "other=0", "init_ticks=8", "server_ticks=18", "other_ticks=0",
         "init_runnable=0", "init_sleeping=1", "init_blocked=0", "init_other=0",
