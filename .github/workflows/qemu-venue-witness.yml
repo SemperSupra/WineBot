@@ -27,8 +27,8 @@ jobs:
     permissions:
       contents: read
     env:
-      # Qualify first start in this exact draft occurrence.
-      WINEBOT_QEMU_FRESH_PREFIX: '1'
+      # Dedicated prepared-service observer campaign; fresh-start evidence is retained separately.
+      WINEBOT_QEMU_FRESH_PREFIX: '0'
     steps:
       - name: Checkout exact public source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -646,6 +646,14 @@ jobs:
             exit 1
           fi
           echo 'WB_API_RETIREMENT result=pass'
+          if test "$WINEBOT_QEMU_FRESH_PREFIX" = 0; then
+            grep -Fxq 'WB_ENGINE_RESULT pass scope=stock_qemu_prepared_prefix_service wine=true cre=false' "$stage/service-witness.log"
+            grep -Fxq 'WB_SERVICE_EFFECT host_readback=pass transfer_unchanged=true' "$stage/service-witness.log"
+            # The host witness emits numeric rows only for a complete ordered pair of pairs.
+            test "$(grep -c '^WB_OBSERVER_COST phase=' "$stage/service-witness.log")" = 4
+            if grep -Fxq 'WB_OBSERVER_COST unavailable' "$stage/service-witness.log"; then exit 1; fi
+            echo WB_PREPARED_OBSERVER_COST complete
+          fi
 
       - name: Matched prepared-prefix contrast after fresh watchdog failure
         if: ${{ failure() && steps.fresh_service.outcome == 'failure' }}
