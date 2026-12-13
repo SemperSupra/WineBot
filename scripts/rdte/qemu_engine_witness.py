@@ -318,6 +318,8 @@ SERVICE_MARKERS = (
     "WB_SERVICE_GUI_AND_TRACE_READY",
     "WB_SERVICE_OBSERVER_OFF",
     "WB_SERVICE_OBSERVER_ON",
+    "WB_SERVICE_OBSERVER_ON",
+    "WB_SERVICE_OBSERVER_OFF",
     "WB_SERVICE_RETIRED",
 )
 FRESH_PREFIX_MARKERS = (
@@ -366,7 +368,7 @@ def valid_prefix_process(match):
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
     "contract", "lease", "window", "window_verified", "keyboard", "save", "trace",
     "sampler_lifecycle", "sampler_lifecycle_verified", "sampler_ready", "sampler_event", "sampler_event_verified",
-    "stop", "observe",
+    "stop", "observe", "observe",
 ))
 SERVICE_RETIREMENT = (
     "WB_SERVICE_DIAGNOSTIC retired_by_api",
@@ -583,7 +585,18 @@ def self_test():
     verify_wine_serial(service_good, service="prepared")
     for encoding in ("utf-8", "utf-8-sig", "utf-16"):
         verify_service_effect(SERVICE_EFFECT.encode(encoding))
-    for bad in (service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b""),
+    # Reject the old single off/on contract as well as missing, extra or reordered ABBA windows.
+    for bad in (service_good.replace(b"WB_SERVICE_OBSERVER_ON\nWB_SERVICE_OBSERVER_OFF\n", b"", 1),
+                service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b"", 1),
+                service_good.replace(b"WB_SERVICE_OBSERVER_OFF\n", b"", 1),
+                service_good.replace(b"WB_SERVICE_OBSERVER_ON\n", b"WB_SERVICE_OBSERVER_ON\nWB_SERVICE_OBSERVER_ON\n", 1),
+                service_good.replace(b"WB_SERVICE_OBSERVER_OFF\nWB_SERVICE_OBSERVER_ON\n",
+                                     b"WB_SERVICE_OBSERVER_ON\nWB_SERVICE_OBSERVER_OFF\n", 1),
+                service_good.replace(b"WB_SERVICE_API_STAGE observe\n", b"", 1),
+                service_good.replace(b"WB_SERVICE_API_STAGE observe\n",
+                                     b"WB_SERVICE_API_STAGE observe\nWB_SERVICE_API_STAGE observe\n", 1),
+                service_good.replace(b"WB_SERVICE_API_STAGE stop\nWB_SERVICE_API_STAGE observe\n",
+                                     b"WB_SERVICE_API_STAGE observe\nWB_SERVICE_API_STAGE stop\n", 1),
                 service_good.replace(b"WB_SERVICE_API_STAGE sampler_ready\n", b""),
                 service_good.replace(b"WB_SERVICE_API_STAGE sampler_event_verified\n", b""),
                 service_good + b"WB_SERVICE_FAIL stage=shutdown\n",
