@@ -50,6 +50,74 @@ def wait_for(check, seconds=25):
     raise TimeoutError("qualification observation did not converge")
 
 
+def startup_health_diagnostic(reader):
+    """Fixed-class failure evidence only; never export paths, IDs or log text."""
+    def bounded(path, limit):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return None
+                raw = stream.read(limit + 1)
+            return raw if len(raw) <= limit else None
+        except OSError:
+            return None
+
+    def flag(value):
+        return "yes" if value is True else "no" if value is False else "unknown"
+
+    def process_state(session, name):
+        raw = bounded(session / name, 32)
+        if raw is None or not re.fullmatch(rb"[1-9][0-9]{0,9}\s*", raw):
+            return "missing_or_invalid"
+        pid = int(raw)
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            return "dead" if fields[0] in {"Z", "X", "x"} else "present"
+        except (OSError, IndexError, ValueError):
+            return "absent"
+
+    http = "unavailable"
+    data = {}
+    try:
+        code, _, payload = request("/health/recording", reader)
+        http = "ok" if code == 200 else "client_error" if 400 <= code < 500 else "other_error"
+        if code == 200 and isinstance(payload, dict):
+            data = payload
+    except Exception:
+        pass
+    state = data.get("state")
+    if state not in ("disabled", "idle", "recording", "paused", "stopping", "stalled"):
+        state = "unknown"
+    session_status = "unavailable"
+    recorder = encoder = "unknown"
+    producer = "unknown"
+    try:
+        pointer = bounded(Path("/tmp/winebot_current_session"), 512)
+        session = Path(pointer.decode("utf-8").strip()) if pointer is not None else None
+        if (session is not None and session.parent == SESSIONS and re.fullmatch(SESSION_ID, session.name)
+                and session.resolve() == session and session.is_dir()):
+            session_status = "scoped"
+            recorder = process_state(session, "recorder.pid")
+            encoder = process_state(session, "ffmpeg.pid")
+            log = session / "logs" / "recorder.log"
+            raw = bounded(log, 65536) if log.resolve() == log else None
+            if raw is not None:
+                if b"Traceback (most recent call last)" in raw:
+                    producer = "exception"
+                elif b"Recording active. Waiting for signal" in raw:
+                    producer = "active_marker"
+                elif b"Starting ffmpeg:" in raw:
+                    producer = "encoder_launch_marker"
+                else:
+                    producer = "no_known_marker"
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        pass
+    print(f"WINE11_RECORDER_HEALTH http={http} state={state} enabled={flag(data.get('enabled'))} "
+          f"running={flag(data.get('recorder_running'))} session={session_status} "
+          f"recorder={recorder} encoder={encoder} producer={producer}", file=sys.stderr)
+
+
 def startup_capture(recording_is, events):
     """Keep the original acceptance checks, but distinguish failure boundaries."""
     global phase
@@ -247,5 +315,10 @@ if __name__ == "__main__":
             assert sys.argv[1] == "decode"
             decode(*sys.argv[2:])
     except Exception:
+        if phase == "startup_capture_health":
+            try:
+                startup_health_diagnostic(os.environ.get("API_READONLY_TOKEN", ""))
+            except Exception:
+                pass  # Diagnostics must not replace the original failure.
         print(f"WINE11_CANDIDATE_RECORDING mode=instrumented phase={phase} result=fail", file=sys.stderr)
         raise SystemExit(1) from None

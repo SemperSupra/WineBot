@@ -111,6 +111,7 @@ EOF
         recording_resources=$(resource_snapshot "$recording_cid") || fail recording_fixture_resources
         if ! timeout -k 5s 160s docker exec -i "$recording_cid" python3 - exercise "$source_sha" \
             < tests/qualification/candidate_recording_probe.py >"$work/recording-api.log" 2>&1; then
+            sed -nE '/^WINE11_RECORDER_HEALTH http=(ok|client_error|other_error|unavailable) state=(disabled|idle|recording|paused|stopping|stalled|unknown) enabled=(yes|no|unknown) running=(yes|no|unknown) session=(scoped|unavailable) recorder=(missing_or_invalid|dead|present|absent|unknown) encoder=(missing_or_invalid|dead|present|absent|unknown) producer=(exception|active_marker|encoder_launch_marker|no_known_marker|unknown)$/p' "$work/recording-api.log"
             sed -nE '/^WINE11_CANDIDATE_RECORDING mode=instrumented phase=[a-z_]+ result=fail$/p' "$work/recording-api.log"
             fail recording_fixture_api
         fi
