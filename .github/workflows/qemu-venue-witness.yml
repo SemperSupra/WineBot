@@ -153,22 +153,7 @@ jobs:
           sudo install -m 0644 "$verifier" "$root/usr/local/lib/wb-witness/qemu_venue_witness.py"
           sh -n scripts/rdte/qemu_service_probe.sh
           sudo install -m 0755 scripts/rdte/qemu_service_probe.sh "$root/usr/local/sbin/wb-service-probe"
-          # R273 causal screening: vary only the guest process-census cost.
-          # Keep the ordinary source, host comparator and all acceptance gates.
-          python3 - scripts/rdte/qemu_prefix_progress.py "$stage/prefix-progress-census-off.py" <<'PY_CENSUS'
-          from pathlib import Path
-          import sys
-
-          source = Path(sys.argv[1]).read_text()
-          target = "    processes = scoped_processes(int(raw_pid), cid, Path(pin))"
-          if source.count(target) != 1:
-              raise SystemExit("ambiguous census intervention")
-          changed = source.replace(target, "    processes = None")
-          compile(changed, "prefix-progress-census-off.py", "exec")
-          Path(sys.argv[2]).write_text(changed)
-          print("WB_EXPERIMENT guest_process_census_disabled")
-          PY_CENSUS
-          sudo install -m 0644 "$stage/prefix-progress-census-off.py" "$root/usr/local/lib/wb-witness/qemu_prefix_progress.py"
+          sudo install -m 0644 scripts/rdte/qemu_prefix_progress.py "$root/usr/local/lib/wb-witness/qemu_prefix_progress.py"
           sudo install -m 0644 scripts/rdte/qemu_service_journey.py \
             "$root/usr/local/lib/wb-witness/qemu_service_journey.py"
           sudo install -m 0644 scripts/rdte/qemu_service_sampler_witness.py \

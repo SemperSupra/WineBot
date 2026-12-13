@@ -81,13 +81,26 @@ class PrefixProgressTests(unittest.TestCase):
         (self.scope / "cgroup.procs").write_text("14\n12\n13\n")
         self.counters()
         observed = progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)
-        expected = (1, 1, 1, 8, 18, 30, 0, 1, 0, 0, 1, 0, 0, 0, 0)
+        expected = (1, 1, 1, 8, 18, 30, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
         self.assertEqual(observed, tuple(map(str, expected)))
         # A foreign scope must not be classified as this workload.
         foreign = self.cgroups / "foreign"
         foreign.mkdir()
         (self.proc / "14" / "cgroup").write_text("0::/foreign\n")
         self.assertIsNone(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups))
+
+    def test_scoped_setup_and_service_classes_are_subsets_of_other(self):
+        self.add_member(12, "wineboot.exe", "S", 42, 3, 5, "futex_wait_queue")
+        self.add_member(13, "rundll32.exe", "R", 43, 7, 11, "0")
+        self.add_member(14, "services.exe", "S", 44, 13, 17, "0")
+        self.add_member(15, "private fixture", "R", 45, 19, 23, "0")
+        (self.scope / "cgroup.procs").write_text("12\n13\n14\n15\n")
+        self.counters()
+        observed = progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)
+        counts = dict(zip(progress.PROCESS_FIELDS, observed))
+        self.assertEqual((counts["other"], counts["other_ticks"]), ("3", "90"))
+        self.assertEqual((counts["setup"], counts["setup_ticks"]), ("1", "18"))
+        self.assertEqual((counts["services"], counts["services_ticks"]), ("1", "30"))
 
     def test_process_census_refuses_duplicate_oversize_and_changed_leader(self):
         self.add_member(12, "wineboot.exe", "D", 42, 3, 5, "private wait")
@@ -96,7 +109,8 @@ class PrefixProgressTests(unittest.TestCase):
             (self.scope / "cgroup.procs").write_text(ids)
             self.assertIsNone(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups))
         (self.scope / "cgroup.procs").write_text("12\n")
-        self.assertEqual(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)[-1], "1")
+        observed = progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)
+        self.assertEqual(dict(zip(progress.PROCESS_FIELDS, observed))["init_wait_unknown"], "1")
         self.set_process_birth(43)
         self.assertIsNone(progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups))
 

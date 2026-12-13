@@ -86,9 +86,13 @@ PROCESS_FIELDS = (
     "init", "server", "other", "init_ticks", "server_ticks", "other_ticks",
     "init_runnable", "init_sleeping", "init_blocked", "init_other",
     "init_wait_futex", "init_wait_child", "init_wait_timer", "init_wait_io", "init_wait_unknown",
+    "setup", "setup_ticks", "services", "services_ticks",
 )
 INIT_NAMES = {"wineboot", "wineboot.exe"}
 SERVER_NAMES = {"wineserver", "wineserver64"}
+# Fixed comm classes only; these are hints, not verified executable identities.
+SETUP_NAMES = {"rundll32", "rundll32.exe"}
+SERVICE_NAMES = {"services", "services.exe"}
 WAIT_CLASSES = {
     "futex_wait_queue": "futex", "futex_wait": "futex",
     "do_wait": "child", "kernel_wait4": "child",
@@ -145,6 +149,12 @@ def scoped_processes(pid, cid, pin, proc=PROC, cgroups=CGROUP):
             group = "init" if name in INIT_NAMES else "server" if name in SERVER_NAMES else "other"
             values[group] += 1
             values[f"{group}_ticks"] += ticks
+            # These disjoint classes are subsets of the existing other group.
+            if group == "other":
+                subgroup = "setup" if name in SETUP_NAMES else "services" if name in SERVICE_NAMES else None
+                if subgroup is not None:
+                    values[subgroup] += 1
+                    values[f"{subgroup}_ticks"] += ticks
             if group == "init":
                 state_class = {"R": "runnable", "S": "sleeping", "D": "blocked"}.get(state, "other")
                 values[f"init_{state_class}"] += 1
