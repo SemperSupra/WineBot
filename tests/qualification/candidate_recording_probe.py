@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from pathlib import Path
 
 SESSIONS = Path("/artifacts/sessions")
@@ -316,9 +317,8 @@ if __name__ == "__main__":
             decode(*sys.argv[2:])
     except Exception:
         if phase == "startup_capture_health":
-            try:
+            # Diagnostics must not replace the original failure.
+            with suppress(Exception):
                 startup_health_diagnostic(os.environ.get("API_READONLY_TOKEN", ""))
-            except Exception:
-                pass  # Diagnostics must not replace the original failure.
         print(f"WINE11_CANDIDATE_RECORDING mode=instrumented phase={phase} result=fail", file=sys.stderr)
         raise SystemExit(1) from None
