@@ -24,10 +24,13 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 _HOSTNAME = socket.gethostname()
 _RUNTIME_ID = _HOSTNAME[:12] if re.fullmatch(r"(?:[0-9a-f]{12}|[0-9a-f]{64})", _HOSTNAME) else None
 _EVENT_LIMIT = 200
+# Leave executor capacity available for journal writes and other runtime work.
+_MAX_IN_FLIGHT_OBSERVATIONS = 4
+_OBSERVATION_INTERVAL = 1.0
 _lock = asyncio.Lock()
 _ops: dict[str, dict[str, Any]] = {}
 _detached: dict[str, Popen] = {}
-_observations: dict[str, tuple[float, Callable[[], bool | ObservationFailure]]] = {}
+_observations: dict[str, _Observation] = {}
 _heartbeats_due: dict[str, float] = {}
 
 # Fixed route names keep user paths and query strings out of the event stream.
@@ -61,6 +64,13 @@ class OperationRequest:
 @dataclass(frozen=True)
 class ObservationFailure:
     reason: str
+
+
+@dataclass
+class _Observation:
+    deadline: float
+    converged: Callable[[], bool | ObservationFailure]
+    next_attempt: float = 0.0
 
 
 request_operation: ContextVar[OperationRequest | None] = ContextVar("request_operation", default=None)
@@ -282,7 +292,7 @@ async def watch_operation(
                               event="reconciliation_started")
     async with _lock:
         if operation_id in _ops and _ops[operation_id]["status"] == "running":
-            _observations[operation_id] = (time.monotonic() + timeout, converged)
+            _observations[operation_id] = _Observation(time.monotonic() + timeout, converged)
 
 
 async def _finish_locked(item, status, event, *, status_code=None, error="", result=None) -> None:
@@ -358,10 +368,28 @@ async def restore_operations() -> None:
         await _prune_locked()
 
 
+def _sample_observation(
+    converged: Callable[[], bool | ObservationFailure], deadline: float,
+) -> tuple[float, bool | ObservationFailure]:
+    started = time.monotonic()
+    if started >= deadline:
+        return started, False
+    try:
+        result = converged()
+    except OSError:
+        result = False
+    except Exception:
+        result = ObservationFailure("Unable to observe outcome")
+    return time.monotonic(), result
+
+
 async def operation_heartbeat_task() -> None:
     """Observe registered work and detached child exit without guessing progress."""
+    loop = asyncio.get_running_loop()
+    in_flight: dict[str, tuple[_Observation, asyncio.Future[tuple[float, bool | ObservationFailure]]]] = {}
     while True:
         seconds = config.WINEBOT_OPERATION_HEARTBEAT_SECONDS
+        interval: float = min(1, seconds) if seconds else 1
         async with _lock:
             for op_id, proc in list(_detached.items()):
                 code = proc.poll()
@@ -369,18 +397,30 @@ async def operation_heartbeat_task() -> None:
                     await _finish_locked(_ops[op_id], "succeeded" if code == 0 else "failed",
                                          "completed" if code == 0 else "failed",
                                          result={"exit_code": code})
-            for op_id, (deadline, converged) in list(_observations.items()):
-                try:
-                    done = await asyncio.to_thread(converged)
-                except OSError:
-                    done = False
-                if isinstance(done, ObservationFailure):
-                    await _finish_locked(_ops[op_id], "failed", "reconciliation_failed", error=done.reason)
-                elif done:
+            for op_id, (observation, job) in list(in_flight.items()):
+                # Timed-out work may still occupy a thread. Count it until it exits.
+                if not job.done():
+                    continue
+                del in_flight[op_id]
+                observed_at, result = job.result()
+                if _observations.get(op_id) is not observation or observed_at >= observation.deadline:
+                    continue
+                if isinstance(result, ObservationFailure):
+                    await _finish_locked(_ops[op_id], "failed", "reconciliation_failed", error=result.reason)
+                elif result:
                     await _finish_locked(_ops[op_id], "succeeded", "reconciled")
-                elif time.monotonic() >= deadline:
+            for op_id, observation in list(_observations.items()):
+                now = time.monotonic()
+                if now >= observation.deadline:
                     await _finish_locked(_ops[op_id], "failed", "reconciliation_timeout",
                                          error="Outcome did not converge before the observation deadline")
+                    continue
+                if (op_id not in in_flight and len(in_flight) < _MAX_IN_FLIGHT_OBSERVATIONS
+                        and now >= observation.next_attempt):
+                    observation.next_attempt = now + _OBSERVATION_INTERVAL
+                    job = loop.run_in_executor(None, _sample_observation, observation.converged, observation.deadline)
+                    in_flight[op_id] = observation, job
+                interval = min(interval, max(0.0, observation.deadline - time.monotonic()))
             if seconds:
                 now = time.monotonic()
                 for op_id in list(_heartbeats_due):
@@ -389,7 +429,11 @@ async def operation_heartbeat_task() -> None:
                         _touch(item)
                         _event(item, "heartbeat", item["phase"])
                         await _write_locked(item)
-        await asyncio.sleep(min(1, seconds) if seconds else 1)
+        if in_flight:
+            await asyncio.wait([job for _, job in in_flight.values()], timeout=interval,
+                               return_when=asyncio.FIRST_COMPLETED)
+        else:
+            await asyncio.sleep(interval)
 
 
 def _status(item: dict[str, Any]) -> dict[str, Any]:

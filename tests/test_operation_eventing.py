@@ -376,3 +376,180 @@ def test_observation_finishes_with_periodic_heartbeats_disabled(operation_runtim
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_stalled_observation_does_not_block_status_heartbeats_or_other_work(operation_runtime):
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered, returned = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        attempts = []
+
+        def stalled():
+            attempts.append(True)
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                assert release.wait(7)
+                return True
+            finally:
+                loop.call_soon_threadsafe(returned.set)
+
+        waiting_id = await operations.create_operation("recording_stop")
+        ready_id = await operations.create_operation("recording_resume")
+        await operations.watch_operation(waiting_id, 3, stalled)
+        await operations.watch_operation(ready_id, 3, lambda: True)
+        task = asyncio.create_task(operations.operation_heartbeat_task())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            status = await asyncio.wait_for(operations.get_operation(waiting_id), 1)
+            assert status["status"] == "running"
+            async with asyncio.timeout(2.5):
+                while True:
+                    ready = await operations.get_operation(ready_id)
+                    waiting = await operations.get_operation_events(waiting_id, 0, 100)
+                    if ready["status"] == "succeeded" and any(
+                        event["event"] == "heartbeat" for event in waiting["events"]
+                    ):
+                        break
+                    await asyncio.sleep(0.02)
+            assert not returned.is_set()
+            async with asyncio.timeout(4):
+                while (await operations.get_operation(waiting_id))["status"] == "running":
+                    await asyncio.sleep(0.02)
+            release.set()
+            await asyncio.wait_for(returned.wait(), 2)
+
+            next_id = await operations.create_operation("recording_resume")
+            await operations.watch_operation(next_id, 3, lambda: True)
+            async with asyncio.timeout(2):
+                while (await operations.get_operation(next_id))["status"] != "succeeded":
+                    await asyncio.sleep(0.02)
+            terminal = await operations.get_operation_events(waiting_id, 0, 100)
+            assert len(attempts) == 1
+            assert terminal["events"][-1]["event"] == "reconciliation_timeout"
+            assert all(event["event"] != "reconciled" for event in terminal["events"])
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_positive_observation_at_deadline_cannot_reconcile(operation_runtime, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(operations, "time", SimpleNamespace(
+        monotonic=lambda: now, time_ns=time.time_ns, strftime=time.strftime, gmtime=time.gmtime,
+    ))
+    monkeypatch.setattr(operations.config, "WINEBOT_OPERATION_HEARTBEAT_SECONDS", 0)
+
+    def observe():
+        nonlocal now
+        now = 3.0
+        return True
+
+    async def run():
+        op_id = await operations.create_operation("recording_stop")
+        await operations.watch_operation(op_id, 3, observe)
+        task = asyncio.create_task(operations.operation_heartbeat_task())
+        try:
+            async with asyncio.timeout(2):
+                while (await operations.get_operation(op_id))["status"] == "running":
+                    await asyncio.sleep(0.02)
+            payload = await operations.get_operation_events(op_id, 0, 100)
+            assert [event["event"] for event in payload["events"]] == [
+                "admitted", "reconciliation_started", "reconciliation_timeout",
+            ]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_replaced_observation_ignores_the_previous_callbacks_result(operation_runtime):
+    async def run():
+        loop = asyncio.get_running_loop()
+        initial_entered, replacement_entered = asyncio.Event(), asyncio.Event()
+        release_initial = threading.Event()
+
+        def initial():
+            loop.call_soon_threadsafe(initial_entered.set)
+            assert release_initial.wait(6)
+            return True
+
+        def replacement():
+            loop.call_soon_threadsafe(replacement_entered.set)
+            return operations.ObservationFailure("Replacement did not confirm an effect")
+
+        op_id = await operations.create_operation("recording_stop")
+        await operations.watch_operation(op_id, 5, initial)
+        task = asyncio.create_task(operations.operation_heartbeat_task())
+        try:
+            await asyncio.wait_for(initial_entered.wait(), 2)
+            await operations.watch_operation(op_id, 5, replacement)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(replacement_entered.wait(), 1.25)
+            release_initial.set()
+            await asyncio.wait_for(replacement_entered.wait(), 2)
+            async with asyncio.timeout(2):
+                while (await operations.get_operation(op_id))["status"] == "running":
+                    await asyncio.sleep(0.02)
+            payload = await operations.get_operation_events(op_id, 0, 100)
+            assert payload["events"][-1]["event"] == "reconciliation_failed"
+            assert (await operations.get_operation(op_id))["error"] == "Replacement did not confirm an effect"
+        finally:
+            release_initial.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_observation_capacity_includes_timed_out_workers(operation_runtime, monkeypatch):
+    monkeypatch.setattr(operations, "_MAX_IN_FLIGHT_OBSERVATIONS", 2)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+        entered = [asyncio.Event() for _ in range(3)]
+
+        def stalled(event):
+            loop.call_soon_threadsafe(event.set)
+            assert release.wait(7)
+            return True
+
+        op_ids = []
+        for event in entered:
+            op_id = await operations.create_operation("recording_stop")
+            op_ids.append(op_id)
+            await operations.watch_operation(op_id, 2, lambda event=event: stalled(event))
+        task = asyncio.create_task(operations.operation_heartbeat_task())
+        try:
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in entered[:2])), 1.5)
+            async with asyncio.timeout(4):
+                while (await operations.get_operation(op_ids[-1]))["status"] == "running":
+                    await asyncio.sleep(0.02)
+            assert not entered[2].is_set()
+
+            admitted = asyncio.Event()
+
+            def observe():
+                loop.call_soon_threadsafe(admitted.set)
+                return True
+
+            next_id = await operations.create_operation("recording_resume")
+            await operations.watch_operation(next_id, 5, observe)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(admitted.wait(), 1.25)
+            release.set()
+            await asyncio.wait_for(admitted.wait(), 2)
+            async with asyncio.timeout(2):
+                while (await operations.get_operation(next_id))["status"] != "succeeded":
+                    await asyncio.sleep(0.02)
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
