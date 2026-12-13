@@ -214,6 +214,14 @@ def failure_diagnostics(raw):
     markers.extend(sorted(set(lines) & (set(WINE_MARKERS) | set(SERVICE_MARKERS) | set(FRESH_PREFIX_MARKERS)
                           | COMMAND_DIAGNOSTICS | SIGNAL_DIAGNOSTICS | WATCHDOG_DIAGNOSTICS
                           | PREFIX_CAUSAL_DIAGNOSTICS | SERVICE_DIAGNOSTICS | RETIREMENT_DIAGNOSTICS)))
+    timing_rows = {line for line in lines if line.startswith("WB_PREPARE_WINEBOOT")}
+    if timing_rows:
+        timing = next(iter(timing_rows)) if len(timing_rows) == 1 else ""
+        match = re.fullmatch(r"WB_PREPARE_WINEBOOT elapsed_ms=([0-9]{1,7}) outcome=(success|failure)", timing)
+        if match and 0 < int(match[1]) <= 1_100_000:
+            markers.append(timing)
+        else:
+            markers.append("WB_PREPARE_WINEBOOT unavailable")
     progress = {}
     invalid_progress = set()
     for line in lines:
@@ -632,6 +640,18 @@ def self_test():
         require(failure_diagnostics((sample + "\n" + bad + "\n" + independent).encode())
                 == [progress_unavailable, independent])
     print("WB_PREFIX_PROGRESS_SELF_TEST positive=3 negative=13 scope=synthetic")
+    timed = "WB_PREPARE_WINEBOOT elapsed_ms=101234 outcome=success"
+    timed_fail = "WB_PREPARE_WINEBOOT elapsed_ms=910123 outcome=failure"
+    timed_unknown = "WB_PREPARE_WINEBOOT unavailable"
+    require(failure_diagnostics(timed.encode()) == [timed])
+    require(failure_diagnostics(timed_fail.encode()) == [timed_fail])
+    require(failure_diagnostics((timed + "\n" + timed).encode()) == [timed])
+    for invalid in (timed + " private", timed.replace("101234", "0"),
+                    timed.replace("101234", "1100001"), timed.replace("success", "unknown"),
+                    timed_unknown, timed + "\n" + timed_fail):
+        require(failure_diagnostics(invalid.encode()) == [timed_unknown])
+        require(failure_diagnostics((timed + "\n" + invalid).encode()) == [timed_unknown])
+    print("WB_PREPARE_TIMING_SELF_TEST positive=3 negative=12 scope=synthetic")
     process_sample = ("WB_PREFIX_PROCESS sample=1 " + " ".join((
         "init=1", "server=1", "other=0", "init_ticks=8", "server_ticks=18", "other_ticks=0",
         "init_runnable=0", "init_sleeping=1", "init_blocked=0", "init_other=0",

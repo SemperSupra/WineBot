@@ -213,7 +213,8 @@ if [ "$fresh_prefix" = 0 ]; then
     stage=prefix_prepare
     test ! -e "$state/prefix/system.reg"
     install -d -m 0700 -o 1000 -g 1000 "$effect_dir/bootstrap"
-    if ! timeout -k 10s 1100s docker run --rm --pull=never --network none --read-only \
+    bootstrap_ok=0
+    if timeout -k 10s 1100s docker run --rm --pull=never --network none --read-only \
         --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
         --memory 3g --pids-limit 512 --tmpfs /tmp:rw,mode=1777,size=256m \
         --mount "type=bind,src=$state/prefix,dst=/wineprefix" \
@@ -221,8 +222,17 @@ if [ "$fresh_prefix" = 0 ]; then
         --mount "type=bind,src=$effect_dir/bootstrap,dst=/effect" \
         -e HOME=/home/winebot -e WINEPREFIX=/wineprefix -e WINEARCH=win64 -e DISPLAY=:99 \
         -e WINEDEBUG=-all,err+all -e WINEDLLOVERRIDES=mscoree,mshtml= \
-        --entrypoint /bin/sh "$image" -ec "$(cat "$witness_dir/wine-command")" \
+        --entrypoint /bin/sh "$image" -ec "$(cat "$witness_dir/wine-command-timed")" \
         >"$scratch/wb-prefix-prepare.log" 2>&1; then
+        bootstrap_ok=1
+    fi
+    # Export at most one fixed bounded timing row; never export raw output.
+    timing_rows=$(grep -c '^WB_PREPARE_WINEBOOT' "$scratch/wb-prefix-prepare.log" || :)
+    if [ "$timing_rows" != 1 ] ||
+       ! grep -xE 'WB_PREPARE_WINEBOOT elapsed_ms=[0-9]{1,7} outcome=(success|failure)' "$scratch/wb-prefix-prepare.log"; then
+        echo WB_PREPARE_WINEBOOT unavailable
+    fi
+    if [ "$bootstrap_ok" != 1 ]; then
         grep -xE 'WB_CMD_STAGE (version|display|prefix|command|server_stop|server_wait|complete)' \
             "$scratch/wb-prefix-prepare.log" || :
         grep -xE 'WB_PREFIX_WATCHDOG (control_pass|control_failed|deadline|term_sent|kill_sent|child_signaled|child_success|child_nonzero)' \

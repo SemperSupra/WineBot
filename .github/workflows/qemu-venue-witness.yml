@@ -494,10 +494,30 @@ jobs:
           if digest != "711255b2954e76a025dd8196e5d2f3b8c20ef47539f0d1f845a27887890d6b84":
               raise SystemExit("command differs from the qualified predecessor")
           pathlib.Path(sys.argv[2]).write_bytes(data)
+          # Keep the qualified original byte-for-byte; only the prepared
+          # diagnostic derivative measures the existing Wineboot invocation.
+          old = b'raise SystemExit(run(["wineboot", "-i"], 900, 10, True))'
+          new = b'\n'.join((
+              b'import time',
+              b'started_ns = time.monotonic_ns()',
+              b'rc = run(["wineboot", "-i"], 900, 10, True)',
+              b'elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000',
+              b'outcome = "success" if rc == 0 else "failure"',
+              b'print(f"WB_PREPARE_WINEBOOT elapsed_ms={elapsed_ms} outcome={outcome}", flush=True)',
+              b'raise SystemExit(rc)',
+          ))
+          if data.count(old) != 1:
+              raise SystemExit("ambiguous prepared diagnostic transformation")
+          timed = data.replace(old, new)
+          if timed.replace(new, old) != data:
+              raise SystemExit("prepared diagnostic transformation not reversible")
+          pathlib.Path(sys.argv[2] + "-timed").write_bytes(timed)
           print("WB_NATIVE_CONTROL command_sha256=" + digest)
           PY_CONTROL
           sh -n "$stage/wine-command"
+          sh -n "$stage/wine-command-timed"
           sudo install -m 0644 "$stage/wine-command" "$root/usr/local/lib/wb-witness/wine-command"
+          sudo install -m 0644 "$stage/wine-command-timed" "$root/usr/local/lib/wb-witness/wine-command-timed"
           sudo install -m 0755 "$stage/wine-worker" "$root/usr/local/sbin/wb-wine-worker"
           # Sparse base/overlay; fail rather than consume unadmitted capacity.
           test "$(df --output=avail -B1 "$stage" | tail -1)" -ge $((7*1024*1024*1024))
