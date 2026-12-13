@@ -48,10 +48,15 @@ class DownloadToolTests(unittest.TestCase):
         binary = zipfile.ZipInfo("tools/tool.exe")
         binary.create_system = 3
         binary.external_attr = (stat.S_IFREG | 0o4755) << 16
-        result = self.install(self.archive("valid", (binary, b"sample"), ("README.txt", "notes")))
+        dos_binary = zipfile.ZipInfo("tools/portable.exe")
+        dos_binary.create_system = 0
+        dos_binary.external_attr = (stat.S_IFREG | 0o775) << 16
+        archive = self.archive("valid", (binary, b"sample"), (dos_binary, b"portable"), ("README.txt", "notes"))
+        result = self.install(archive)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.destination / "tools/tool.exe").read_bytes(), b"sample")
         self.assertEqual(stat.S_IMODE((self.destination / "tools/tool.exe").stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE((self.destination / "tools/portable.exe").stat().st_mode), 0o644)
         self.assertEqual((self.destination / "README.txt").read_bytes(), b"notes")
         self.assert_clean()
 

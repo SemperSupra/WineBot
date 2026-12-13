@@ -78,7 +78,8 @@ try:
             with source.open(member) as original, target.open("xb") as output:
                 shutil.copyfileobj(original, output)
             default_mode = 0o444 if member.external_attr & 1 else 0o644
-            target.chmod(mode & 0o755 if mode & 0o777 else default_mode)
+            safe_mode = mode & 0o755 if member.create_system == 3 and mode & 0o777 else default_mode
+            target.chmod(safe_mode)
 except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, zlib.error):
     raise SystemExit("ERROR: tool archive could not be extracted") from None
 PY
