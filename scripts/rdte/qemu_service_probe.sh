@@ -351,16 +351,60 @@ else
     guest_client journey 310s
     echo WB_SERVICE_GUI_AND_TRACE_READY
 
-    # Compare quiet and observer-active windows; the latter includes a bounded
-    # 120-second same-session/PID read-only liveness check, not loss measurement.
+    # Same scoped service incarnation for both intervals. No raw procfs or
+    # cgroup data leaves the guest; unavailable diagnostics do not waive
+    # application acceptance. This measures service CPU, not guest-client CPU.
+    observer_sample() {
+        sample_pid=$(docker inspect --format '{{.State.Pid}}' "$container") || return 1
+        timeout -k 1s 5s python3 - "$witness_dir" "$scratch" "$container" "$sample_pid" "$1" "$2" <<'PY_OBSERVER'
+import json
+import sys
+import time
+from pathlib import Path
+
+directory, scratch, cid, pid, phase, boundary = sys.argv[1:]
+sys.path.insert(0, directory)
+from qemu_prefix_progress import scoped_counters
+
+root = Path(scratch)
+path = root / ("observer-cost-" + phase + ".json")
+try:
+    values = scoped_counters(int(pid), cid, root / "observer-cost-cgroup.json")
+    now = time.monotonic_ns() // 1_000_000
+    counters = [int(value) for value in values]
+    if boundary == "start":
+        with path.open("x") as stream:
+            json.dump([now, counters], stream)
+    else:
+        start, previous = json.loads(path.read_text())
+        elapsed = now - start
+        cpu = counters[0] - previous[0]
+        throttled = counters[1] - previous[1]
+        oom = counters[3] - previous[3]
+        if not (120000 <= elapsed <= 310000 and min(cpu, throttled, oom) >= 0):
+            raise ValueError("invalid interval")
+        print(f"WB_OBSERVER_COST phase={phase} elapsed_ms={elapsed} cpu_us={cpu} "
+              f"throttled_us={throttled} memory_start={previous[2]} "
+              f"memory_end={counters[2]} oom_kills={oom}", flush=True)
+except (OSError, ValueError, TypeError, IndexError):
+    if boundary == "end":
+        print(f"WB_OBSERVER_COST phase={phase} unavailable", flush=True)
+PY_OBSERVER
+    }
+
+    # Sequential near-equal-duration screening, not an isolated causal DOE.
     before=$(sha256sum "$effect")
     stage=observer_off
-    sleep 30
+    observer_sample off start 2>/dev/null || :
+    sleep 120
+    observer_sample off end 2>/dev/null || echo WB_OBSERVER_COST phase=off unavailable
     printf '%s\n' "$before" | sha256sum --status -c -
     echo WB_SERVICE_OBSERVER_OFF
 
     stage=observer_on
+    observer_sample on start 2>/dev/null || :
     guest_client observe
+    observer_sample on end 2>/dev/null || echo WB_OBSERVER_COST phase=on unavailable
     printf '%s\n' "$before" | sha256sum --status -c -
     api_health check
     echo WB_SERVICE_OBSERVER_ON

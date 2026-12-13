@@ -222,6 +222,21 @@ def failure_diagnostics(raw):
             markers.append(timing)
         else:
             markers.append("WB_PREPARE_WINEBOOT unavailable")
+    cost_rows = [line for line in lines if line.startswith("WB_OBSERVER_COST")]
+    if cost_rows:
+        # Only a complete ordered pair is comparable. Malformed, duplicate,
+        # missing or contradictory rows are unavailable as a pair.
+        cost_pattern = (r"WB_OBSERVER_COST phase=(off|on) elapsed_ms=([0-9]{6}) "
+                        r"cpu_us=([0-9]{1,14}) throttled_us=([0-9]{1,14}) "
+                        r"memory_start=([0-9]{1,14}) memory_end=([0-9]{1,14}) "
+                        r"oom_kills=([0-9]{1,14})")
+        matches = [re.fullmatch(cost_pattern, row) for row in cost_rows]
+        if (len(matches) == 2 and all(matches)
+                and [match[1] for match in matches] == ["off", "on"]
+                and all(120_000 <= int(match[2]) <= 310_000 for match in matches)):
+            markers.extend(cost_rows)
+        else:
+            markers.append("WB_OBSERVER_COST unavailable")
     progress = {}
     invalid_progress = set()
     for line in lines:
@@ -652,6 +667,20 @@ def self_test():
         require(failure_diagnostics(invalid.encode()) == [timed_unknown])
         require(failure_diagnostics((timed + "\n" + invalid).encode()) == [timed_unknown])
     print("WB_PREPARE_TIMING_SELF_TEST positive=3 negative=12 scope=synthetic")
+    cost_off = ("WB_OBSERVER_COST phase=off elapsed_ms=120100 cpu_us=900 "
+                "throttled_us=0 memory_start=100 memory_end=110 oom_kills=0")
+    cost_on = cost_off.replace("phase=off", "phase=on").replace("cpu_us=900", "cpu_us=1200")
+    cost_pair = cost_off + "\n" + cost_on
+    require(failure_diagnostics(cost_pair.encode()) == [cost_off, cost_on])
+    for invalid_cost in (
+        cost_off, cost_on + "\n" + cost_off, cost_pair + "\n" + cost_on,
+        cost_pair.replace("120100", "119999"), cost_pair.replace("120100", "310001"),
+        cost_pair.replace("cpu_us=900", "cpu_us=-1"), cost_pair + " private",
+        cost_pair + "\nWB_OBSERVER_COST phase=on unavailable",
+        cost_pair.replace("memory_end=110", "memory_end=unknown"),
+    ):
+        require(failure_diagnostics(invalid_cost.encode()) == ["WB_OBSERVER_COST unavailable"])
+    print("WB_OBSERVER_COST_SELF_TEST positive=1 negative=9 scope=synthetic")
     process_sample = ("WB_PREFIX_PROCESS sample=1 " + " ".join((
         "init=1", "server=1", "other=0", "init_ticks=8", "server_ticks=18", "other_ticks=0",
         "init_runnable=0", "init_sleeping=1", "init_blocked=0", "init_other=0",
