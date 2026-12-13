@@ -153,6 +153,46 @@ class EditorJourneyTests(unittest.TestCase):
             self.assertEqual(probe.wait_for(predicate, 12), "observed")
         predicate.assert_called_once_with(112)
 
+    def test_keyboard_failure_projection_is_fixed_and_never_retries(self):
+        cases = (
+            ((423, None), "keyboard_policy_denied", ValueError),
+            ((403, None), "keyboard_auth_denied", ValueError),
+            ((500, None), "keyboard_server_error", ValueError),
+            ((429, None), "keyboard_http_other", ValueError),
+            ((200, None), "keyboard_receipt_invalid", ValueError),
+            ((200, {"private": "do-not-project"}), "keyboard_receipt_invalid", ValueError),
+            (OSError("do-not-project"), "keyboard_transport_failed", OSError),
+            (probe.ObservationDeadline("do-not-project"), "keyboard_deadline", probe.ObservationDeadline),
+            (ValueError("do-not-project"), "keyboard_response_invalid", ValueError),
+        )
+        for result, label, error in cases:
+            with (
+                self.subTest(label=label),
+                patch.object(probe, "request", side_effect=[result]) as request,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(error),
+            ):
+                probe.send_key("writer", "private-title", "private-keys")
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(output.getvalue(), "WB_SERVICE_DIAGNOSTIC " + label + "\n")
+
+    def test_keyboard_duplicate_receipt_stops_before_save(self):
+        title = f"{probe.TITLE} - Notepad"
+        effect = Mock()
+        effect.read_bytes.return_value = b"seed\n"
+        replies = responses((200, {"status": "ok", "stdout": title + "\r\n"}))
+        replies.extend([key_reply(1, KEYS[0]), key_reply(1, KEYS[1])])
+        with (
+            patch.object(probe, "request", side_effect=replies) as request,
+            patch.object(probe.time, "sleep"),
+            redirect_stdout(io.StringIO()) as output,
+            self.assertRaises(ValueError),
+        ):
+            probe.journey("writer", "observer", effect)
+        self.assertEqual(request.call_count, 6)
+        self.assertIn("WB_SERVICE_DIAGNOSTIC keyboard_trace_reused\n", output.getvalue())
+        self.assertNotIn("WB_SERVICE_API_STAGE save", output.getvalue())
+
     def test_native_window_receipt_drives_targeted_keys(self):
         title = f"{probe.TITLE} - Notepad"
         effect = Mock()

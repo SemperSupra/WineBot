@@ -214,11 +214,30 @@ def verify_editor_window(writer):
 
 
 def send_key(writer, title, keys):
-    result = expect("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
-    trace_id = result.get("trace_id")
-    require(result.get("status") == "sent" and result.get("keys") == keys
+    try:
+        status, result = request("/input/key", writer, {"keys": keys, "window_title": title, "backend": "ahk"})
+    except ObservationDeadline:
+        print("WB_SERVICE_DIAGNOSTIC keyboard_deadline", flush=True)
+        raise
+    except (OSError, http.client.HTTPException):
+        print("WB_SERVICE_DIAGNOSTIC keyboard_transport_failed", flush=True)
+        raise
+    except (ValueError, TypeError):
+        print("WB_SERVICE_DIAGNOSTIC keyboard_response_invalid", flush=True)
+        raise
+    if status != 200:
+        reason = ("keyboard_policy_denied" if status == 423
+                  else "keyboard_auth_denied" if status in (401, 403)
+                  else "keyboard_server_error" if 500 <= status < 600
+                  else "keyboard_http_other")
+        print("WB_SERVICE_DIAGNOSTIC " + reason, flush=True)
+        raise ValueError("synthetic keyboard request refused")
+    trace_id = result.get("trace_id") if isinstance(result, dict) else None
+    if not (isinstance(result, dict) and result.get("status") == "sent" and result.get("keys") == keys
             and result.get("backend") == "ahk" and isinstance(trace_id, str)
-            and re.fullmatch(r"[0-9a-f]{32}", trace_id))
+            and re.fullmatch(r"[0-9a-f]{32}", trace_id)):
+        print("WB_SERVICE_DIAGNOSTIC keyboard_receipt_invalid", flush=True)
+        raise ValueError("synthetic keyboard receipt invalid")
     time.sleep(0.2)
     return trace_id
 
@@ -286,7 +305,9 @@ def verify_sampler_restart(writer, observer, session, title, effect, previous_st
         start_ms = time.time_ns() // 1_000_000
         require(start_ms > previous_end_ms)
         trace_id = send_key(writer, title, "ctrl+s")
-        require(trace_id not in used_trace_ids)
+        if trace_id in used_trace_ids:
+            print("WB_SERVICE_DIAGNOSTIC keyboard_trace_reused", flush=True)
+            raise ValueError("synthetic keyboard trace reused")
         used_trace_ids.add(trace_id)
         try:
             wait_for_sampled_input(observer, session, title, start_ms, {trace_id: "ctrl+s"}, {"vk53"}, seconds=6)
@@ -329,7 +350,9 @@ def journey(writer, observer, effect):
     receipts = {}
     for keys in ("ctrl+a", TEXT, "ctrl+s"):
         trace_id = send_key(writer, title, keys)
-        require(trace_id not in receipts)
+        if trace_id in receipts:
+            print("WB_SERVICE_DIAGNOSTIC keyboard_trace_reused", flush=True)
+            raise ValueError("synthetic keyboard trace reused")
         receipts[trace_id] = keys
     stage("save")
     wait_for(lambda _deadline: saved_text(effect) == TEXT, 25)
