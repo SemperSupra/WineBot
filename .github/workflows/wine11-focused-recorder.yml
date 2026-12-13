@@ -8,6 +8,8 @@ on:
       - '.github/workflows/wine11-focused-recorder.yml'
       - 'scripts/ci/diagnose-recording-candidate.sh'
       - 'tests/qualification/candidate_recording_probe.py'
+      - 'api/core/monitor.py'
+      - 'tests/test_monitor_inactivity.py'
 
 permissions: {}
 env:

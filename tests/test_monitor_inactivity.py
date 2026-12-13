@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 from api.core.models import ControlMode
 from api.core.monitor import (
+    auto_pause_idle_seconds,
     manual_pause_locked,
     resolve_inactivity_pause_seconds,
     set_manual_pause_lock,
@@ -66,3 +67,17 @@ def test_manual_pause_lock_roundtrip(tmp_path):
     assert manual_pause_locked(session_dir) is True
     set_manual_pause_lock(session_dir, False)
     assert manual_pause_locked(session_dir) is False
+
+
+def test_fresh_session_idle_budget_does_not_count_epoch_as_inactivity():
+    now = 1_800_000_000.0
+    assert auto_pause_idle_seconds(now, 0.0, now) == 0.0
+    assert auto_pause_idle_seconds(now + 179, 0.0, now) == 179.0
+    assert auto_pause_idle_seconds(now + 180, 0.0, now) == 180.0
+
+
+def test_idle_budget_respects_real_activity_and_new_session():
+    now = 1_800_000_000.0
+    assert auto_pause_idle_seconds(now + 180, now + 150, now) == 30.0
+    assert auto_pause_idle_seconds(now + 500, now + 150, now + 500) == 0.0
+    assert auto_pause_idle_seconds(now - 1, now, now) == 0.0
