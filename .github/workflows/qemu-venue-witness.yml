@@ -664,3 +664,31 @@ jobs:
             exit 1
           fi
           echo WB_PREPARED_CONTRAST pass
+
+      - name: Repeat successful fresh-prefix witness with identical inputs
+        if: ${{ success() && steps.fresh_service.outcome == 'success' && env.WINEBOT_QEMU_FRESH_PREFIX == '1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          sha256sum --status -c "$stage/contrast-inputs.sha256"
+          grep -Fxq 'WB_ENGINE_RESULT pass scope=stock_qemu_unassisted_first_start_readiness wine=true cre=false' "$stage/service-witness.log"
+          grep -Fxq 'WB_FRESH_PREFIX_EFFECT host_readback=pass transfer_unchanged=true' "$stage/service-witness.log"
+          grep -Fxq 'WB_SERVICE_DIAGNOSTIC retired_by_api' "$stage/service-witness.log"
+          echo WB_FRESH_REPEAT start
+          # Each engine invocation constructs a new temporary overlay and effect disk.
+          rc=0
+          timeout --kill-after=10s 2250s python3 scripts/rdte/qemu_engine_witness.py \
+            "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --fresh-prefix-service |
+            tee "$stage/fresh-repeat.log" || rc=$?
+          sha256sum --status -c "$stage/contrast-inputs.sha256"
+          echo WB_FRESH_REPEAT inputs_unchanged
+          if test "$rc" != 0; then
+            echo WB_FRESH_REPEAT fail
+            exit "$rc"
+          fi
+          grep -Fxq 'WB_ENGINE_RESULT pass scope=stock_qemu_unassisted_first_start_readiness wine=true cre=false' "$stage/fresh-repeat.log"
+          grep -Fxq 'WB_FRESH_PREFIX_EFFECT host_readback=pass transfer_unchanged=true' "$stage/fresh-repeat.log"
+          grep -Fxq 'WB_SERVICE_DIAGNOSTIC retired_by_api' "$stage/fresh-repeat.log"
+          echo WB_FRESH_REPEAT pass
