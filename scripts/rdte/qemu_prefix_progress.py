@@ -87,6 +87,7 @@ PROCESS_FIELDS = (
     "init_runnable", "init_sleeping", "init_blocked", "init_other",
     "init_wait_futex", "init_wait_child", "init_wait_timer", "init_wait_io", "init_wait_unknown",
     "setup", "setup_ticks", "services", "services_ticks",
+    "setup_preinstall", "setup_defaultinstall", "setup_wow64install", "setup_unknown",
 )
 INIT_NAMES = {"wineboot", "wineboot.exe"}
 SERVER_NAMES = {"wineserver", "wineserver64"}
@@ -133,6 +134,25 @@ def process_snapshot(proc, pid, scope, cgroups):
     return started, name, fields[0], ticks
 
 
+def setup_phase(process):
+    # Project fixed tokens only; combined or rewritten argv stays unknown.
+    try:
+        with (process / "cmdline").open("rb") as stream:
+            raw = stream.read(4097)
+        if not raw or len(raw) > 4096 or not raw.endswith(b"\0"):
+            return "unknown"
+        args = raw[:-1].split(b"\0")
+        phases = {b"PreInstall": "preinstall", b"DefaultInstall": "defaultinstall",
+                  b"Wow64Install": "wow64install"}
+        # The upstream command has executable, entry point, phase, mode, INF.
+        if (len(args) == 5 and args[1] == b"setupapi,InstallHinfSection"
+                and args[2] in phases and args[3] == b"128" and args[4]):
+            return phases[args[2]]
+        return "unknown"
+    except OSError:
+        return "unknown"
+
+
 def scoped_processes(pid, cid, pin, proc=PROC, cgroups=CGROUP):
     try:
         scope, identity = process_scope(pid, cid, proc, cgroups)
@@ -155,6 +175,9 @@ def scoped_processes(pid, cid, pin, proc=PROC, cgroups=CGROUP):
                 if subgroup is not None:
                     values[subgroup] += 1
                     values[f"{subgroup}_ticks"] += ticks
+                    if subgroup == "setup":
+                        phase = setup_phase(proc / str(member))
+                        values[f"setup_{phase}"] += 1
             if group == "init":
                 state_class = {"R": "runnable", "S": "sleeping", "D": "blocked"}.get(state, "other")
                 values[f"init_{state_class}"] += 1

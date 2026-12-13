@@ -81,7 +81,7 @@ class PrefixProgressTests(unittest.TestCase):
         (self.scope / "cgroup.procs").write_text("14\n12\n13\n")
         self.counters()
         observed = progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)
-        expected = (1, 1, 1, 8, 18, 30, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        expected = (1, 1, 1, 8, 18, 30, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
         self.assertEqual(observed, tuple(map(str, expected)))
         # A foreign scope must not be classified as this workload.
         foreign = self.cgroups / "foreign"
@@ -101,6 +101,20 @@ class PrefixProgressTests(unittest.TestCase):
         self.assertEqual((counts["other"], counts["other_ticks"]), ("3", "90"))
         self.assertEqual((counts["setup"], counts["setup_ticks"]), ("1", "18"))
         self.assertEqual((counts["services"], counts["services_ticks"]), ("1", "30"))
+        self.assertEqual(counts["setup_unknown"], "1")
+        (self.proc / "13" / "cmdline").write_bytes(b"rundll32.exe\0setupapi,InstallHinfSection\0PreInstall\0" + b"128\0fixture.inf\0")
+        counts = dict(zip(progress.PROCESS_FIELDS, progress.scoped_processes(self.pid, self.cid, self.pin, self.proc, self.cgroups)))
+        self.assertEqual((counts["setup_preinstall"], counts["setup_unknown"]), ("1", "0"))
+
+    def test_setup_phase_strict_bounded_projection(self):
+        path = self.process / "cmdline"
+        self.assertEqual(progress.setup_phase(self.process), "unknown")
+        for label, expected in ((b"PreInstall", "preinstall"), (b"DefaultInstall", "defaultinstall"), (b"Wow64Install", "wow64install")):
+            path.write_bytes(b"rundll32.exe\0setupapi,InstallHinfSection\0" + label + b"\0" + b"128\0fixture.inf\0")
+            self.assertEqual(progress.setup_phase(self.process), expected)
+        for raw in (b"", b"x" * 4097, b"private PreInstall\0", b"setupapi,InstallHinfSection\0PreInstall\0" + b"127\0", b"setupapi,InstallHinfSection\0PreInstall\0" + b"128", b"rundll32.exe\0setupapi,InstallHinfSection\0PreInstall\0" + b"128\0fixture.inf\0extra\0"):
+            path.write_bytes(raw)
+            self.assertEqual(progress.setup_phase(self.process), "unknown")
 
     def test_process_census_refuses_duplicate_oversize_and_changed_leader(self):
         self.add_member(12, "wineboot.exe", "D", 42, 3, 5, "private wait")

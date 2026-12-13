@@ -332,6 +332,8 @@ def valid_prefix_process(match):
         1 <= sum(counts[group] for group in groups) <= PROCESS_LIMIT
         and state_total == known_waits + counts["init_wait_unknown"] == counts["init"]
         and known_waits <= counts["init_sleeping"] + counts["init_blocked"]
+        and counts["setup"] == sum(counts[field] for field in (
+            "setup_preinstall", "setup_defaultinstall", "setup_wow64install", "setup_unknown"))
         and counts["setup"] + counts["services"] <= counts["other"]
         and counts["setup_ticks"] + counts["services_ticks"] <= counts["other_ticks"]
         and all(counts[group] or counts[f"{group}_ticks"] == 0 for group in (*groups, "setup", "services"))
@@ -636,6 +638,7 @@ def self_test():
         "init_wait_futex=1", "init_wait_child=0", "init_wait_timer=0",
         "init_wait_io=0", "init_wait_unknown=0",
         "setup=0", "setup_ticks=0", "services=0", "services_ticks=0",
+        "setup_preinstall=0", "setup_defaultinstall=0", "setup_wow64install=0", "setup_unknown=0",
     )))
     unavailable = "WB_PREFIX_PROCESS sample=1 unavailable"
     max_process_sample = process_sample.replace("other=0 ", f"other={PROCESS_LIMIT - 2} ", 1)
@@ -659,15 +662,20 @@ def self_test():
     classified = process_sample.replace("other=0 ", "other=2 ", 1).replace("other_ticks=0", "other_ticks=30")
     classified = classified.replace("setup=0 setup_ticks=0 services=0 services_ticks=0",
                                     "setup=1 setup_ticks=12 services=1 services_ticks=18")
+    classified = classified.replace("setup_unknown=0", "setup_unknown=1")
     require(failure_diagnostics(classified.encode()) == [classified])
+    known_phase = classified.replace("setup_unknown=1", "setup_unknown=0").replace("setup_preinstall=0", "setup_preinstall=1")
+    require(failure_diagnostics(known_phase.encode()) == [known_phase])
     for bad in (
         classified.replace("setup=1", "setup=2"),
         classified.replace("setup_ticks=12", "setup_ticks=13"),
         classified.replace("services=1", "services=0"),
+        classified.replace("setup_unknown=1", "setup_unknown=0"),
+        classified.replace("setup_preinstall=0", "setup_preinstall=1"),
     ):
         require(failure_diagnostics(bad.encode()) == [unavailable])
         require(failure_diagnostics((classified + "\n" + bad).encode()) == [unavailable])
-    print("WB_PREFIX_PROCESS_SELF_TEST positive=4 negative=19 scope=synthetic")
+    print("WB_PREFIX_PROCESS_SELF_TEST positive=5 negative=23 scope=synthetic")
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC observation_deadline\n"
                                 b"WB_SERVICE_DIAGNOSTIC observation_deadline private\n")
             == ["WB_SERVICE_DIAGNOSTIC observation_deadline"])
