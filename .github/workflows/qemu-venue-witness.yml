@@ -600,6 +600,7 @@ jobs:
             *) echo WB_NATIVE_ENTRYPOINT_RESULT fail ;;
           esac
       - name: Boot the instrumented service and verify the selected witness
+        id: fresh_service
         shell: bash
         run: |
           set -euo pipefail
@@ -625,3 +626,41 @@ jobs:
             exit 1
           fi
           echo 'WB_API_RETIREMENT result=pass'
+
+      - name: Matched prepared-prefix contrast after fresh watchdog failure
+        if: ${{ failure() && steps.fresh_service.outcome == 'failure' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/winebot-linux"
+          # Do not run after an infrastructure failure, input drift, or any
+          # other failed acceptance. The original fresh-step failure remains.
+          test -f "$stage/contrast-inputs.sha256"
+          sha256sum --status -c "$stage/contrast-inputs.sha256"
+          for marker in 'WB_SERVICE_FAIL stage=readiness' \
+              'WB_SERVICE_DIAGNOSTIC prefix_init_deadline_status' \
+              'WB_SERVICE_DIAGNOSTIC prefix_init_watchdog_term'; do
+            if ! grep -Fxq "$marker" "$stage/service-witness.log"; then
+              echo WB_PREPARED_CONTRAST not_run_other_failure
+              exit 0
+            fi
+          done
+          echo WB_PREPARED_CONTRAST start
+          # The witness creates independent disposable overlay/effect disks.
+          # Reuse the same kernel, rootfs and verified image-transfer bytes.
+          rc=0
+          timeout --kill-after=10s 2250s python3 scripts/rdte/qemu_engine_witness.py \
+            "$stage/kernel" "$(command -v busybox)" "$(uname -r)" \
+            "$stage/wine-rootfs.ext4" "$stage/transfer.ext4" Nehalem --service |
+            tee "$stage/prepared-contrast.log" || rc=$?
+          sha256sum --status -c "$stage/contrast-inputs.sha256"
+          echo WB_PREPARED_CONTRAST inputs_unchanged
+          if test "$rc" != 0; then
+            echo WB_PREPARED_CONTRAST fail
+            exit "$rc"
+          fi
+          if ! grep -Fxq 'WB_SERVICE_DIAGNOSTIC retired_by_api' "$stage/prepared-contrast.log"; then
+            echo WB_PREPARED_CONTRAST retirement_not_observed
+            exit 1
+          fi
+          echo WB_PREPARED_CONTRAST pass
