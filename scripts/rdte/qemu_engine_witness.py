@@ -14,6 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from qemu_prefix_progress import PROCESS_FIELDS, PROCESS_LIMIT
 from qemu_venue_witness import QMP, initramfs, require, storage_modules, wait_for
 
 EARLY_INIT = b"""#!/bin/busybox sh
@@ -223,7 +224,9 @@ def failure_diagnostics(raw):
     processes = {}
     for line in lines:
         if match := PREFIX_PROCESS.fullmatch(line):
-            processes.setdefault(match["sample"], set()).add(line)
+            sample = match["sample"]
+            row = line if valid_prefix_process(match) else f"WB_PREFIX_PROCESS sample={sample} unavailable"
+            processes.setdefault(sample, set()).add(row)
     markers.extend(
         next(iter(rows)) if len(rows) == 1 else f"WB_PREFIX_PROCESS sample={sample} unavailable"
         for sample, rows in sorted(processes.items())
@@ -299,23 +302,27 @@ PREFIX_PROGRESS = re.compile(
     r"memory_bytes=(?:[0-9]{1,14}|unknown) oom_kills=(?:[0-9]{1,14}|unknown)"
 )
 PREFIX_PROCESS = re.compile(
-    r"WB_PREFIX_PROCESS sample=(?P<sample>[1-7]) (?:unavailable|"
-    r"init=[0-9]{1,14} "
-    r"server=[0-9]{1,14} "
-    r"other=[0-9]{1,14} "
-    r"init_ticks=[0-9]{1,14} "
-    r"server_ticks=[0-9]{1,14} "
-    r"other_ticks=[0-9]{1,14} "
-    r"init_runnable=[0-9]{1,14} "
-    r"init_sleeping=[0-9]{1,14} "
-    r"init_blocked=[0-9]{1,14} "
-    r"init_other=[0-9]{1,14} "
-    r"init_wait_futex=[0-9]{1,14} "
-    r"init_wait_child=[0-9]{1,14} "
-    r"init_wait_timer=[0-9]{1,14} "
-    r"init_wait_io=[0-9]{1,14} "
-    r"init_wait_unknown=[0-9]{1,14})"
+    r"WB_PREFIX_PROCESS sample=(?P<sample>[1-7]) (?:(?P<unavailable>unavailable)|"
+    + " ".join(fr"{field}=(?P<{field}>[0-9]{{1,14}})" for field in PROCESS_FIELDS)
+    + ")"
 )
+
+
+def valid_prefix_process(match):
+    if match["unavailable"]:
+        return True
+    counts = {field: int(match[field]) for field in PROCESS_FIELDS}
+    groups = ("init", "server", "other")
+    state_total = sum(counts[field] for field in ("init_runnable", "init_sleeping", "init_blocked", "init_other"))
+    known_waits = sum(counts[field] for field in ("init_wait_futex", "init_wait_child", "init_wait_timer", "init_wait_io"))
+    return (
+        1 <= sum(counts[group] for group in groups) <= PROCESS_LIMIT
+        and state_total == known_waits + counts["init_wait_unknown"] == counts["init"]
+        and known_waits <= counts["init_sleeping"] + counts["init_blocked"]
+        and all(counts[group] or counts[f"{group}_ticks"] == 0 for group in groups)
+    )
+
+
 SERVICE_API_STAGES = tuple("WB_SERVICE_API_STAGE " + stage for stage in (
     "contract", "lease", "window", "window_verified", "keyboard", "save", "trace",
     "sampler_lifecycle", "sampler_lifecycle_verified", "sampler_ready", "sampler_event", "sampler_event_verified",
@@ -598,10 +605,26 @@ def self_test():
         "init_wait_futex=1", "init_wait_child=0", "init_wait_timer=0",
         "init_wait_io=0", "init_wait_unknown=0",
     )))
+    unavailable = "WB_PREFIX_PROCESS sample=1 unavailable"
+    max_process_sample = process_sample.replace("other=0 ", f"other={PROCESS_LIMIT - 2} ", 1)
     require(failure_diagnostics((process_sample + "\n" + process_sample + " private\n").encode())
             == [process_sample])
-    require(failure_diagnostics((process_sample + "\n" + process_sample.replace("init=1", "init=2")).encode())
-            == ["WB_PREFIX_PROCESS sample=1 unavailable"])
+    require(failure_diagnostics(unavailable.encode()) == [unavailable])
+    require(failure_diagnostics(max_process_sample.encode()) == [max_process_sample])
+    conflict = process_sample.replace("init_ticks=8", "init_ticks=9")
+    require(failure_diagnostics((process_sample + "\n" + conflict).encode()) == [unavailable])
+    empty_census = "WB_PREFIX_PROCESS sample=1 " + " ".join(f"{field}=0" for field in PROCESS_FIELDS)
+    for bad in (
+        process_sample.replace("init_sleeping=1", "init_sleeping=2"),
+        process_sample.replace("init_wait_futex=1", "init_wait_futex=2"),
+        process_sample.replace("other=0 ", f"other={PROCESS_LIMIT - 1} ", 1),
+        process_sample.replace("other_ticks=0", "other_ticks=3"),
+        process_sample.replace("init_runnable=0 init_sleeping=1", "init_runnable=1 init_sleeping=0"),
+        empty_census,
+    ):
+        require(failure_diagnostics(bad.encode()) == [unavailable])
+        require(failure_diagnostics((process_sample + "\n" + bad).encode()) == [unavailable])
+    print("WB_PREFIX_PROCESS_SELF_TEST positive=3 negative=13 scope=synthetic")
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC observation_deadline\n"
                                 b"WB_SERVICE_DIAGNOSTIC observation_deadline private\n")
             == ["WB_SERVICE_DIAGNOSTIC observation_deadline"])
