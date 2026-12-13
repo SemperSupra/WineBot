@@ -116,7 +116,24 @@ class PrefixProgressTests(unittest.TestCase):
             path.write_bytes(raw)
             self.assertEqual(progress.setup_phase(self.process), "unknown")
 
-    def test_process_census_refuses_duplicate_oversize_and_changed_leader(self):
+    def test_setup_phase_wine_loader_prefixes(self):
+        path = self.process / "cmdline"
+        pe = b"C:\\windows\\system32\\rundll32.exe\0setupapi,InstallHinfSection\0DefaultInstall\0" + b"128\0fixture.inf\0"
+        for prefix in (b"", b"/opt/wine/bin/wine\0", b"/opt/wine/bin/wine64\0",
+                       b"/opt/wine/bin/wine-preloader\0/opt/wine/bin/wine\0",
+                       b"/opt/wine/bin/wine64-preloader\0/opt/wine/bin/wine64\0"):
+            with self.subTest(prefix=prefix):
+                path.write_bytes(prefix + pe)
+                self.assertEqual(progress.setup_phase(self.process), "defaultinstall")
+        for raw in (b"foreign\0" + pe, b"wine64-preloader\0wine\0" + pe,
+                    b"wine\0wine\0wine\0" + pe,
+                    b"wine\0" + pe.replace(b"rundll32.exe", b"notepad.exe"),
+                    b"wine\0" + pe + b"extra\0"):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.assertEqual(progress.setup_phase(self.process), "unknown")
+
+
         self.add_member(12, "wineboot.exe", "D", 42, 3, 5, "private wait")
         self.counters()
         for ids in ("12\n12\n", "".join(f"{i}\n" for i in range(1, 130)), "13\n"):

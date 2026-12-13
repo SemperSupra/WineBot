@@ -144,10 +144,25 @@ def setup_phase(process):
         args = raw[:-1].split(b"\0")
         phases = {b"PreInstall": "preinstall", b"DefaultInstall": "defaultinstall",
                   b"Wow64Install": "wow64install"}
-        # The upstream command has executable, entry point, phase, mode, INF.
-        if (len(args) == 5 and args[1] == b"setupapi,InstallHinfSection"
-                and args[2] in phases and args[3] == b"128" and args[4]):
-            return phases[args[2]]
+        # Wine 11 build_argv reserves two entries for the Unix loader and
+        # preloader. loader_exec can expose either or both before the PE argv.
+        # Accept only these exact shapes; never scan arbitrary argv for tokens.
+        def basename(value):
+            return value.replace(b"\\", b"/").rsplit(b"/", 1)[-1]
+
+        if not 5 <= len(args) <= 7:
+            return "unknown"
+        loaders = [basename(value) for value in args[:-5]]
+        if loaders:
+            if loaders[-1] not in {b"wine", b"wine64"}:
+                return "unknown"
+            if len(loaders) == 2 and loaders[0] != loaders[1] + b"-preloader":
+                return "unknown"
+        executable, entry, phase, mode, inf = args[-5:]
+        if (basename(executable).lower() == b"rundll32.exe"
+                and entry == b"setupapi,InstallHinfSection"
+                and phase in phases and mode == b"128" and inf):
+            return phases[phase]
         return "unknown"
     except OSError:
         return "unknown"
