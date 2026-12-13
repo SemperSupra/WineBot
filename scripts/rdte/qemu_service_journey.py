@@ -14,10 +14,10 @@ from pathlib import Path
 
 if __package__:
     from .qemu_service_sampler_witness import ObservationDeadline, SamplerWitnessError, witness
-    from .qemu_service_trace_witness import trace_evidence, trace_screen
+    from .qemu_service_trace_witness import producer_screen, trace_evidence, trace_screen
 else:
     from qemu_service_sampler_witness import ObservationDeadline, SamplerWitnessError, witness
-    from qemu_service_trace_witness import trace_evidence, trace_screen
+    from qemu_service_trace_witness import producer_screen, trace_evidence, trace_screen
 
 TITLE = "winebot-candidate-probe.txt"
 TEXT = "WineBot disposable Wine 11 qualification"
@@ -252,15 +252,17 @@ def windows_events(observer, session, start_ms, *, deadline):
 def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *, seconds=20, scope="initial"):
     require(scope in ("initial", "restart1", "restart2", "restart3"))
     latest = None
+    latest_options = None
 
     def captured_input(deadline):
-        nonlocal latest
+        nonlocal latest, latest_options
         events = windows_events(observer, session, start_ms, deadline=deadline)
         # The guest wall-clock and Wine FILETIME share an epoch. Require the
         # sampled timestamps and session fields to agree with the new input.
         options = dict(session=session, title=title, start_ms=start_ms,
                        end_ms=time.time_ns() // 1_000_000,
                        expected_keys=receipts, expected_vks=vks)
+        latest_options = options
         latest = trace_screen(events, **options)
         return trace_evidence(events, **options)
 
@@ -279,6 +281,19 @@ def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *,
             count, received, types, pairs = latest
             print(f"WB_TRACE_SCREEN scope={scope} result={result} response_events={count} "
                   f"receipts={received} vk_types={types} pairs={pairs}", flush=True)
+
+        # Separate direct read of the same upstream producer journal. This
+        # can distinguish API tail loss from absent journal evidence, but
+        # does not prove native delivery or exact simultaneous snapshots.
+        root = os.environ.get("WB_WITNESS_ARTIFACT_ROOT")
+        if root:
+            direct = producer_screen(root, **latest_options) if latest_options else None
+            if direct is None:
+                print(f"WB_TRACE_FILE scope={scope} result=unavailable", flush=True)
+            else:
+                count, received, types, pairs = direct
+                print(f"WB_TRACE_FILE scope={scope} result=read file_events={count} "
+                      f"receipts={received} vk_types={types} pairs={pairs}", flush=True)
 
 
 def wait_for_sampler_ready(observer, session, restart_ms):

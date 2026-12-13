@@ -1,6 +1,11 @@
 """Synthetic QEMU journey oracle: sampled key state is not causal delivery proof."""
 
+import json
+import os
 import re
+import stat
+import tempfile
+from pathlib import Path
 
 
 def trace_evidence(events, *, session, title, start_ms, end_ms, expected_keys, expected_vks):
@@ -56,14 +61,14 @@ def trace_evidence(events, *, session, title, start_ms, end_ms, expected_keys, e
     return paired and receipts == requested
 
 
-def trace_screen(events, *, session, title, start_ms, end_ms, expected_keys, expected_vks):
+def trace_screen(events, *, session, title, start_ms, end_ms, expected_keys, expected_vks, max_events=200):
     """Count bounded response evidence, not native delivery or true loss.
 
     The expected API receipts are client-issued identities. Sampled VK pairs
     are independently scoped observations; they do not carry those identities.
     A full response can be truncated, and repeated polling is not a census.
     """
-    if not isinstance(events, list) or len(events) > 200:
+    if max_events not in (200, 4096) or not isinstance(events, list) or len(events) > max_events:
         return None
     seen = set()
     pending = {}
@@ -105,6 +110,45 @@ def trace_screen(events, *, session, title, start_ms, end_ms, expected_keys, exp
             types.add(vk)
             pairs += 1
     return len(events), len(seen), len(types), pairs
+
+
+def producer_screen(root, **options):
+    """Read the scoped synthetic producer journal without following links.
+
+    The file is the API's upstream journal, not a native input-event oracle.
+    Reject incomplete/unstable snapshots and keep raw records in the guest.
+    """
+    session = options.get("session")
+    if (not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", session)
+            or session in (".", "..")):
+        return None
+    opened = []
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        opened.append(os.open(root, flags))
+        for component in ("sessions", session, "logs"):
+            opened.append(os.open(component, flags, dir_fd=opened[-1]))
+        fd = os.open("input_events_windows.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=opened[-1])
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 1_048_576:
+                return None
+            raw = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+            if (len(raw) != before.st_size or not raw.endswith(b"\n")
+                    or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+                return None
+        lines = raw.splitlines()
+        if len(lines) > 4096:
+            return None
+        events = [json.loads(line) for line in lines]
+        return trace_screen(events, **options, max_events=4096)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
 
 
 def self_test():
@@ -176,6 +220,36 @@ def self_test():
         if trace_screen(events, **options) != expected:
             raise RuntimeError(f"synthetic trace screen control {i} failed")
     print(f"PASS: {len(screens)} synthetic trace screen controls")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        log = root / "sessions" / "s" / "logs" / "input_events_windows.jsonl"
+        log.parent.mkdir(parents=True)
+        payload = b"".join(json.dumps(x).encode() + b"\n" for x in [down, up, *receipts])
+        cases = [
+            (payload, (4, 2, 1, 1)),
+            (b"{}\n" * 201 + payload, (205, 2, 1, 1)),
+            (payload[:-1], None),
+            (payload + b"bad\n", None),
+            (b"{}\n" * 4097, None),
+            (b"x" * 1_048_577, None),
+            (b"", None),
+        ]
+        for data, expected in cases:
+            log.write_bytes(data)
+            if producer_screen(root, **options) != expected:
+                raise RuntimeError("synthetic producer journal control failed")
+        log.unlink()
+        target = root / "other.jsonl"
+        target.write_bytes(payload)
+        log.symlink_to(target)
+        if producer_screen(root, **options) is not None:
+            raise RuntimeError("synthetic producer symlink control failed")
+        log.unlink()
+        if producer_screen(root, **options) is not None:
+            raise RuntimeError("synthetic missing producer journal control failed")
+        if producer_screen(root, **(options | {"session": ".."})) is not None:
+            raise RuntimeError("synthetic producer session control failed")
+    print(f"PASS: {len(cases) + 3} synthetic producer journal controls")
 
 
 if __name__ == "__main__":

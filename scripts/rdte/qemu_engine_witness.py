@@ -224,6 +224,29 @@ def trace_screen_rows(lines, *, complete=False):
     return rows
 
 
+def trace_file_rows(lines):
+    """Project only fixed producer-journal counts, independent of API screen acceptance."""
+    rows = [line for line in lines if line.startswith("WB_TRACE_FILE")]
+    pattern = (r"WB_TRACE_FILE scope=(initial|restart[1-3]) result=(?:unavailable|read "
+               r"file_events=([0-9]{1,4}) receipts=([0-9]) vk_types=([0-9]) pairs=([0-9]{1,4}))")
+    if len(rows) > 4:
+        return None
+    for index, row in enumerate(rows):
+        match = re.fullmatch(pattern, row)
+        scope = "initial" if index == 0 else f"restart{index}"
+        if not match or match[1] != scope:
+            return None
+        if match[2] is None:
+            continue
+        count, received, types, pairs = map(int, match.groups()[1:])
+        wanted, vk_wanted = (3, 2) if index == 0 else (1, 1)
+        if (not 0 < count <= 4096 or received > wanted or types > vk_wanted
+                or types > pairs or (pairs > 0) != (types > 0)
+                or 2 * pairs + received > count):
+            return None
+    return rows
+
+
 def failure_diagnostics(raw):
     """Fixed allowlisted labels only; never export guest text or daemon logs."""
     lines = raw.decode("ascii", errors="replace").replace("\r", "").splitlines()
@@ -274,6 +297,11 @@ def failure_diagnostics(raw):
         markers.append("WB_TRACE_SCREEN unavailable")
     else:
         markers.extend(screen)
+    direct = trace_file_rows(lines)
+    if direct is None:
+        markers.append("WB_TRACE_FILE unavailable")
+    else:
+        markers.extend(direct)
     progress = {}
     invalid_progress = set()
     for line in lines:
@@ -653,6 +681,24 @@ def self_test():
     for rows in invalid_screens:
         require(trace_screen_rows(rows, complete=True) is None)
     print(f"WB_TRACE_SCREEN_SELF_TEST positive=2 negative={len(invalid_screens)} scope=synthetic")
+    file_initial = "WB_TRACE_FILE scope=initial result=read file_events=205 receipts=3 vk_types=2 pairs=6"
+    file_restart = "WB_TRACE_FILE scope=restart1 result=unavailable"
+    file_good = [file_initial, file_restart]
+    require(trace_file_rows(file_good) == file_good)
+    require(failure_diagnostics("\n".join(file_good).encode()) == file_good)
+    invalid_files = [
+        [file_restart], [file_initial, file_initial], list(reversed(file_good)),
+        [file_initial + " private"], [file_initial.replace("file_events=205", "file_events=4097")],
+        [file_initial.replace("receipts=3", "receipts=4")],
+        [file_initial.replace("vk_types=2", "vk_types=3")],
+        [file_initial.replace("pairs=6", "pairs=0")],
+        [file_initial.replace("file_events=205", "file_events=5")],
+        [file_initial, file_restart + " extra"],
+    ]
+    for rows in invalid_files:
+        require(trace_file_rows(rows) is None)
+        require(failure_diagnostics("\n".join(rows).encode()) == ["WB_TRACE_FILE unavailable"])
+    print(f"WB_TRACE_FILE_SELF_TEST positive=1 negative={len(invalid_files)} scope=synthetic")
     service_good += ("\n".join(screen_good) + "\n").encode()
     verify_wine_serial(service_good, service="prepared")
     for encoding in ("utf-8", "utf-8-sig", "utf-16"):
