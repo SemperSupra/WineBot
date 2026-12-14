@@ -396,6 +396,11 @@ def input_events(
         if origin is not None:
             if event.get("origin") != origin:
                 continue
+        # A corrupt record must not poison the entire JSON response.
+        try:
+            json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError):
+            continue
         events.append(event)
 
     return {"events": events, "log_path": path}
