@@ -260,3 +260,62 @@ def test_input_events_guard_framework_encoding(tmp_path):
     assert response.headers["content-type"] == "application/json"
     assert response.headers["X-Request-ID"]
     assert response.json() == expected
+
+
+def test_lifecycle_events_isolate_invalid_records(tmp_path):
+    session_dir = tmp_path / "session-lifecycle-invalid"
+    log_path = session_dir / "logs" / "lifecycle.jsonl"
+    old = {"kind": "started", "message": "ไทย"}
+    recent = {"kind": "stopped", "extension": {"text": "Grüße", "number": 1.25}}
+    invalid_values = [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        '{"nested":[1e999]}',
+        r'"\ud800"',
+        r'{"\udfff":true}',
+        "9" * 5000,
+        "[" * 10000 + "0" + "]" * 10000,
+        '{"x":' * 10000 + "0" + "}" * 10000,
+    ]
+    invalid_rows = ['{"kind":"bad","v":' + value + "}" for value in invalid_values]
+    rows = [old, None, 17, [1], True, '"scalar"', *invalid_rows, "bad-json", recent]
+    _write_jsonl(log_path, rows)
+    with (
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+        patch("api.routers.lifecycle.read_session_dir", return_value=str(session_dir)),
+    ):
+        for limit, expected in ((len(rows), [old, recent]), (2, [recent]), (1, [recent])):
+            response = client.get(
+                f"/lifecycle/events?limit={limit}", headers={"X-API-Key": "test-token"}
+            )
+            assert response.status_code == 200
+            assert response.headers["content-type"] == "application/json"
+            assert response.headers["X-Request-ID"]
+            assert response.json() == {"events": expected}
+
+
+def test_lifecycle_events_guard_framework_encoding(tmp_path):
+    session_dir = tmp_path / "session-lifecycle-encoding"
+    log_path = session_dir / "logs" / "lifecycle.jsonl"
+    old = {"kind": "started"}
+    bad = {"kind": "bad"}
+    recent = {"kind": "stopped", "extension": {"_sa_hidden": 1, "visible": "ไทย"}}
+    _write_jsonl(log_path, [old, bad, recent])
+    expected = jsonable_encoder({"events": [old, recent]})
+
+    def encode_record(payload):
+        if payload["events"][0]["kind"] == "bad":
+            raise RecursionError("synthetic encoder failure")
+        return jsonable_encoder(payload)
+
+    with (
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+        patch("api.routers.lifecycle.read_session_dir", return_value=str(session_dir)),
+        patch("api.routers.lifecycle.jsonable_encoder", side_effect=encode_record),
+    ):
+        response = client.get("/lifecycle/events?limit=3", headers={"X-API-Key": "test-token"})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["X-Request-ID"]
+    assert response.json() == expected

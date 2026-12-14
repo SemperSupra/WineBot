@@ -10,6 +10,8 @@ from contextvars import copy_context
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 
 from api.core.broker import broker
 from api.core.constants import (
@@ -438,10 +440,20 @@ def lifecycle_events(limit: int = 100):
     events = []
     for line in raw_lines:
         try:
-            events.append(json.loads(line))
-        except json.JSONDecodeError:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
             continue
-    return {"events": events}
+        if not isinstance(event, dict):
+            continue
+        # Isolate corrupt records at both JSON and framework encoding boundaries.
+        try:
+            json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            encoded = jsonable_encoder({"events": [event]})["events"][0]
+            JSONResponse({"events": [encoded]})
+        except (ValueError, RecursionError):
+            continue
+        events.append(encoded)
+    return JSONResponse({"events": events})
 
 
 async def _run_teardown_step(step, session_dir):
