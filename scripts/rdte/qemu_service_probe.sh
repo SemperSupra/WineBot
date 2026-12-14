@@ -47,7 +47,7 @@ target_namespace() {
 guest_client() {
     namespace=$(target_namespace) || return 1
     if [ "$1" = observe ]; then
-        env -u WB_WITNESS_TOKEN WB_OBSERVER_TOKEN="$observer" timeout -k 5s 300s \
+        env -u WB_WITNESS_TOKEN WB_OBSERVER_TOKEN="$observer" WB_OBSERVER_PHASE="$phase" timeout -k 5s 300s \
             nsenter --net="$namespace" -- python3 "$probe" "$1" "$source" "$effect"
     else
         WB_WITNESS_TOKEN="$writer" WB_OBSERVER_TOKEN="$observer" WB_WITNESS_ARTIFACT_ROOT="$state/artifacts" timeout -k 5s "$2" \

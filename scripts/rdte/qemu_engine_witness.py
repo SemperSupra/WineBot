@@ -294,6 +294,17 @@ def failure_diagnostics(raw):
             markers.extend(cost_rows)
         else:
             markers.append("WB_OBSERVER_COST unavailable")
+    client_rows = [line for line in lines if line.startswith("WB_OBSERVER_CLIENT")]
+    if client_rows:
+        pattern = r"WB_OBSERVER_CLIENT phase=(on1|on2) elapsed_ms=([0-9]{6}) cpu_us=([0-9]{1,9})"
+        client_matches = [re.fullmatch(pattern, row) for row in client_rows]
+        if (len(client_matches) == 2 and all(client_matches)
+                and [match[1] for match in client_matches] == ["on1", "on2"]
+                and all(120_000 <= int(match[2]) <= 300_000
+                        and int(match[3]) <= (int(match[2]) + 1) * 1000 for match in client_matches)):
+            markers.extend(client_rows)
+        else:
+            markers.append("WB_OBSERVER_CLIENT unavailable")
     screen = trace_screen_rows(lines)
     if screen is None:
         markers.append("WB_TRACE_SCREEN unavailable")
@@ -826,6 +837,18 @@ def self_test():
     ):
         require(failure_diagnostics(invalid_cost.encode()) == ["WB_OBSERVER_COST unavailable"])
     print("WB_OBSERVER_COST_SELF_TEST positive=1 negative=13 scope=synthetic")
+    client1 = "WB_OBSERVER_CLIENT phase=on1 elapsed_ms=125100 cpu_us=123456"
+    client2 = client1.replace("on1", "on2")
+    client_pair = client1 + "\n" + client2
+    require(failure_diagnostics(client_pair.encode()) == [client1, client2])
+    invalid_clients = (client1, client2 + "\n" + client1, client_pair + "\n" + client1,
+                       client_pair.replace("125100", "119999"), client_pair.replace("125100", "300001"),
+                       client_pair.replace("123456", "126000000"), client_pair.replace("123456", "-1"),
+                       client_pair + " private", client_pair.replace("on2", "off2"),
+                       client_pair + "\nWB_OBSERVER_CLIENT unavailable")
+    for invalid in invalid_clients:
+        require(failure_diagnostics(invalid.encode()) == ["WB_OBSERVER_CLIENT unavailable"])
+    print(f"WB_OBSERVER_CLIENT_SELF_TEST positive=1 negative={len(invalid_clients)} scope=synthetic")
     process_sample = ("WB_PREFIX_PROCESS sample=1 " + " ".join((
         "init=1", "server=1", "other=0", "init_ticks=8", "server_ticks=18", "other_ticks=0",
         "init_runnable=0", "init_sleeping=1", "init_blocked=0", "init_other=0",

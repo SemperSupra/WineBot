@@ -451,7 +451,15 @@ def run(phase, source, effect):
     elif phase == "journey":
         journey(writer, observer, effect)
     elif phase == "observe":
+        window = os.environ.get("WB_OBSERVER_PHASE")
+        require(window in ("on1", "on2"))
+        started = time.monotonic_ns()
+        cpu_started = time.process_time_ns()
         observe(writer, observer, source, effect)
+        cpu_us = (time.process_time_ns() - cpu_started) // 1000
+        elapsed_ms = (time.monotonic_ns() - started) // 1_000_000
+        require(120_000 <= elapsed_ms <= 300_000 and 0 <= cpu_us <= (elapsed_ms + 1) * 1000)
+        print(f"WB_OBSERVER_CLIENT phase={window} elapsed_ms={elapsed_ms} cpu_us={cpu_us}", flush=True)
     elif phase == "shutdown":
         stage("shutdown")
         try:

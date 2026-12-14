@@ -652,7 +652,9 @@ jobs:
             # The host witness emits numeric rows only for a complete ordered pair of pairs.
             test "$(grep -c '^WB_OBSERVER_COST phase=' "$stage/service-witness.log")" = 4
             if grep -Fxq 'WB_OBSERVER_COST unavailable' "$stage/service-witness.log"; then exit 1; fi
-            echo WB_PREPARED_OBSERVER_COST complete
+            test "$(grep -c '^WB_OBSERVER_CLIENT phase=' "$stage/service-witness.log")" = 2
+          if grep -Fxq 'WB_OBSERVER_CLIENT unavailable' "$stage/service-witness.log"; then exit 1; fi
+          echo WB_PREPARED_OBSERVER_COST complete
           fi
 
       - name: Matched prepared-prefix contrast after fresh watchdog failure
