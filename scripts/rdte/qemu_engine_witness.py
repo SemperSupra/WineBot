@@ -228,7 +228,8 @@ def trace_file_rows(lines):
     """Project only fixed producer-journal counts, independent of API screen acceptance."""
     rows = [line for line in lines if line.startswith("WB_TRACE_FILE")]
     pattern = (r"WB_TRACE_FILE scope=(initial|restart[1-3]) result=(?:unavailable|read "
-               r"file_events=([0-9]{1,4}) receipts=([0-9]) vk_types=([0-9]) pairs=([0-9]{1,4}))")
+               r"file_events=([0-9]{1,4}) receipts=([0-9]) vk_types=([0-9]) pairs=([0-9]{1,4}) "
+               r"window_events=([0-9]{1,4}) api_events=([0-9]{1,3}) matched_events=([0-9]{1,3}))")
     if len(rows) > 4:
         return None
     for index, row in enumerate(rows):
@@ -238,11 +239,12 @@ def trace_file_rows(lines):
             return None
         if match[2] is None:
             continue
-        count, received, types, pairs = map(int, match.groups()[1:])
+        count, received, types, pairs, window, api, matched = map(int, match.groups()[1:])
         wanted, vk_wanted = (3, 2) if index == 0 else (1, 1)
         if (not 0 < count <= 4096 or received > wanted or types > vk_wanted
                 or types > pairs or (pairs > 0) != (types > 0)
-                or 2 * pairs + received > count):
+                or 2 * pairs + received > window or window > count
+                or api > 200 or matched > min(window, api)):
             return None
     return rows
 
@@ -681,7 +683,8 @@ def self_test():
     for rows in invalid_screens:
         require(trace_screen_rows(rows, complete=True) is None)
     print(f"WB_TRACE_SCREEN_SELF_TEST positive=2 negative={len(invalid_screens)} scope=synthetic")
-    file_initial = "WB_TRACE_FILE scope=initial result=read file_events=205 receipts=3 vk_types=2 pairs=6"
+    file_initial = ("WB_TRACE_FILE scope=initial result=read file_events=205 receipts=3 vk_types=2 pairs=6 "
+                    "window_events=20 api_events=18 matched_events=17")
     file_restart = "WB_TRACE_FILE scope=restart1 result=unavailable"
     file_good = [file_initial, file_restart]
     require(trace_file_rows(file_good) == file_good)
@@ -694,6 +697,11 @@ def self_test():
         [file_initial.replace("pairs=6", "pairs=0")],
         [file_initial.replace("file_events=205", "file_events=5")],
         [file_initial, file_restart + " extra"],
+        [file_initial.replace("window_events=20", "window_events=206")],
+        [file_initial.replace("window_events=20", "window_events=14")],
+        [file_initial.replace("api_events=18", "api_events=201")],
+        [file_initial.replace("matched_events=17", "matched_events=19")],
+        [file_initial.replace("window_events=20 api_events=18 matched_events=17", "").rstrip()],
     ]
     for rows in invalid_files:
         require(trace_file_rows(rows) is None)

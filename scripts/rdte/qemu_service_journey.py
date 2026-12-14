@@ -253,9 +253,10 @@ def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *,
     require(scope in ("initial", "restart1", "restart2", "restart3"))
     latest = None
     latest_options = None
+    latest_events = None
 
     def captured_input(deadline):
-        nonlocal latest, latest_options
+        nonlocal latest, latest_options, latest_events
         events = windows_events(observer, session, start_ms, deadline=deadline)
         # The guest wall-clock and Wine FILETIME share an epoch. Require the
         # sampled timestamps and session fields to agree with the new input.
@@ -263,6 +264,7 @@ def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *,
                        end_ms=time.time_ns() // 1_000_000,
                        expected_keys=receipts, expected_vks=vks)
         latest_options = options
+        latest_events = events
         latest = trace_screen(events, **options)
         return trace_evidence(events, **options)
 
@@ -287,13 +289,15 @@ def wait_for_sampled_input(observer, session, title, start_ms, receipts, vks, *,
         # does not prove native delivery or exact simultaneous snapshots.
         root = os.environ.get("WB_WITNESS_ARTIFACT_ROOT")
         if root:
-            direct = producer_screen(root, **latest_options) if latest_options else None
+            direct = (producer_screen(root, response_events=latest_events, **latest_options)
+                      if latest_options and latest_events is not None else None)
             if direct is None:
                 print(f"WB_TRACE_FILE scope={scope} result=unavailable", flush=True)
             else:
-                count, received, types, pairs = direct
+                count, received, types, pairs, window, api, matched = direct
                 print(f"WB_TRACE_FILE scope={scope} result=read file_events={count} "
-                      f"receipts={received} vk_types={types} pairs={pairs}", flush=True)
+                      f"receipts={received} vk_types={types} pairs={pairs} "
+                      f"window_events={window} api_events={api} matched_events={matched}", flush=True)
 
 
 def wait_for_sampler_ready(observer, session, restart_ms):

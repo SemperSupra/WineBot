@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 
@@ -112,7 +113,39 @@ def trace_screen(events, *, session, title, start_ms, end_ms, expected_keys, exp
     return len(events), len(seen), len(types), pairs
 
 
-def producer_screen(root, **options):
+def window_overlap(file_events, response_events, *, start_ms, end_ms):
+    """Compare exact JSON record multiplicities within the same timestamp window.
+
+    The file snapshot is later than the API response. Counts are diagnostic,
+    not proof of retrieval loss, event causality or native delivery.
+    """
+    if (type(start_ms) is not int or type(end_ms) is not int
+            or not 0 <= start_ms <= end_ms):
+        return None
+
+    def scoped(records, limit):
+        if not isinstance(records, list) or len(records) > limit:
+            raise ValueError("invalid bounded record list")
+        counts = Counter()
+        for row in records:
+            if not isinstance(row, dict):
+                raise ValueError("invalid record")
+            ts = row.get("timestamp_epoch_ms")
+            if type(ts) is not int:
+                raise ValueError("invalid timestamp")
+            if start_ms <= ts <= end_ms:
+                counts[json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)] += 1
+        return counts
+
+    try:
+        direct = scoped(file_events, 4096)
+        response = scoped(response_events, 200)
+        return sum(direct.values()), sum(response.values()), sum((direct & response).values())
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def producer_screen(root, *, response_events=None, **options):
     """Read the scoped synthetic producer journal without following links.
 
     The file is the API's upstream journal, not a native input-event oracle.
@@ -143,7 +176,12 @@ def producer_screen(root, **options):
         if len(lines) > 4096:
             return None
         events = [json.loads(line) for line in lines]
-        return trace_screen(events, **options, max_events=4096)
+        screen = trace_screen(events, **options, max_events=4096)
+        if response_events is None or screen is None:
+            return screen
+        overlap = window_overlap(events, response_events, start_ms=options["start_ms"],
+                                 end_ms=options["end_ms"])
+        return screen + overlap if overlap is not None else None
     except (OSError, ValueError, TypeError, RecursionError):
         return None
     finally:
@@ -220,6 +258,22 @@ def self_test():
         if trace_screen(events, **options) != expected:
             raise RuntimeError(f"synthetic trace screen control {i} failed")
     print(f"PASS: {len(screens)} synthetic trace screen controls")
+    overlap_cases = [
+        ([down, up, *receipts], [up, down, *receipts], (4, 4, 4)),
+        ([down, down, up], [down, up, up], (3, 3, 2)),
+        ([down, dict(up, timestamp_epoch_ms=201)], [down], (1, 1, 1)),
+        ([down], [up], (1, 1, 0)),
+        ([], [], (0, 0, 0)),
+        ([down, {}], [down], None),
+        ([down], [dict(up, timestamp_epoch_ms=True)], None),
+        ([down], [down] * 201, None),
+        ([down] * 4097, [down], None),
+        ([dict(down, value=float("nan"))], [down], None),
+    ]
+    for file_rows, response_rows, expected in overlap_cases:
+        if window_overlap(file_rows, response_rows, start_ms=100, end_ms=200) != expected:
+            raise RuntimeError("synthetic trace overlap control failed")
+    print(f"PASS: {len(overlap_cases)} synthetic trace overlap controls")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         log = root / "sessions" / "s" / "logs" / "input_events_windows.jsonl"
@@ -238,6 +292,9 @@ def self_test():
             log.write_bytes(data)
             if producer_screen(root, **options) != expected:
                 raise RuntimeError("synthetic producer journal control failed")
+        log.write_bytes(payload)
+        if producer_screen(root, response_events=[down, up], **options) != (4, 2, 1, 1, 4, 2, 2):
+            raise RuntimeError("synthetic producer overlap integration control failed")
         log.unlink()
         target = root / "other.jsonl"
         target.write_bytes(payload)
@@ -249,7 +306,7 @@ def self_test():
             raise RuntimeError("synthetic missing producer journal control failed")
         if producer_screen(root, **(options | {"session": ".."})) is not None:
             raise RuntimeError("synthetic producer session control failed")
-    print(f"PASS: {len(cases) + 3} synthetic producer journal controls")
+    print(f"PASS: {len(cases) + 4} synthetic producer journal controls")
 
 
 if __name__ == "__main__":
