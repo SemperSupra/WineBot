@@ -320,6 +320,13 @@ async def _send_keys(
     result = safe_command(cmd, timeout=timeout)
     if not result.get("ok") and result.get("exit_code") == 42:
         return {"ok": False, "backend": "ahk", "error": "ahk_target_unresolved_or_inactive", "stderr": ""}
+    if not result.get("ok"):
+        # Preserve only the fixed command-substrate error classes; never
+        # forward arbitrary error strings from the command helper.
+        if result.get("error") == "timeout":
+            return {"ok": False, "backend": "ahk", "error": "ahk_command_timeout", "stderr": ""}
+        if result.get("error") == "command not found":
+            return {"ok": False, "backend": "ahk", "error": "ahk_command_not_found", "stderr": ""}
     return {
         "ok": result.get("ok", False),
         "backend": "ahk",
