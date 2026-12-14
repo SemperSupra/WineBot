@@ -6,6 +6,7 @@ on:
       - '.github/workflows/qemu-venue-witness.yml'
       - 'scripts/rdte/qemu_venue_witness.py'
       - 'scripts/rdte/qemu_engine_witness.py'
+      - 'scripts/rdte/qemu_effect_transport_control.py'
       - 'scripts/rdte/qemu_service_probe.sh'
       - 'scripts/rdte/qemu_prefix_progress.py'
       - 'scripts/rdte/qemu_service_journey.py'
@@ -66,6 +67,12 @@ jobs:
           install -d -m 0700 "$RUNNER_TEMP/winebot-linux"
           sudo install -m 0644 "/boot/vmlinuz-$release" "$RUNNER_TEMP/winebot-linux/kernel"
           sudo install -m 0644 "/boot/config-$release" "$RUNNER_TEMP/winebot-linux/config"
+      - name: Independently qualify retired synthetic ext4 effect transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/rdte/qemu_effect_transport_control.py
+          python3 -O scripts/rdte/qemu_effect_transport_control.py
       - name: Boot real Linux and verify tracefs, cgroup and read-only storage controls
         shell: bash
         run: |
