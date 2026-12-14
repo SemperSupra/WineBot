@@ -51,6 +51,39 @@ def test_input_events_tail_is_bounded_and_filtered(tmp_path):
     assert [item["event"] for item in payload["events"]] == ["a3", "a4"]
 
 
+def test_input_events_ignore_non_object_json_records(tmp_path):
+    session_dir = tmp_path / "session-object-records"
+    log_path = session_dir / "logs" / "input_events.jsonl"
+    old = {"timestamp_epoch_ms": 1, "origin": "agent", "event": "old"}
+    user = {"timestamp_epoch_ms": 2, "origin": "user", "event": "user"}
+    recent = {
+        "timestamp_epoch_ms": 3,
+        "origin": "agent",
+        "event": "recent",
+        "extension": {"preserved": True},
+    }
+    _write_jsonl(
+        log_path,
+        [old, None, 17, [1], True, '"scalar"', "not-json", user, recent],
+    )
+
+    with patch.dict(os.environ, {"API_TOKEN": "test-token"}), patch(
+        "api.routers.input.read_session_dir", return_value=str(session_dir)
+    ):
+        for query, expected in (
+            ("limit=9", [old, user, recent]),
+            ("limit=9&origin=agent", [old, recent]),
+            ("limit=9&since_epoch_ms=2", [user, recent]),
+            ("limit=3", [user, recent]),
+        ):
+            response = client.get(
+                f"/input/events?{query}", headers={"X-API-Key": "test-token"}
+            )
+            assert response.status_code == 200
+            assert response.json()["events"] == expected
+            assert response.json()["log_path"] == str(log_path)
+
+
 def test_lifecycle_events_tail_ignores_invalid_json(tmp_path):
     session_dir = tmp_path / "session-2"
     log_path = session_dir / "logs" / "lifecycle.jsonl"

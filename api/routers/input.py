@@ -385,6 +385,8 @@ def input_events(
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(event, dict):
+            continue
         if since_epoch_ms is not None:
             try:
                 if int(event.get("timestamp_epoch_ms", 0)) < since_epoch_ms:
