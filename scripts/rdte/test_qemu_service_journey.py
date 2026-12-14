@@ -135,6 +135,30 @@ class LoopbackTransportTests(unittest.TestCase):
             self.assertEqual(requests, [(b"GET /fixture HTTP/1.1\r\n", b"")])
 
 
+    def test_only_exact_keyboard_target_refusal_is_projected(self):
+        exact = b'{"detail":"Key injection failed: ahk_target_unresolved_or_inactive"}'
+        for path, body, payload, expected in (
+            ("/input/key", {}, exact, "keyboard_target_unresolved_or_inactive"),
+            ("/input/key", {}, exact + b" " * 4097, None),
+            ("/input/key", {}, exact.replace(b'"}', b' private"}'), None),
+            ("/input/key", {}, b'{"detail":"private-value"}', None),
+            ("/input/key", {}, b'invalid json', None),
+            ("/input/key", {}, b'{"detail":["private-value"]}', None),
+            ("/other", {}, exact, None),
+            ("/input/key", None, exact, None),
+        ):
+            response = (f"HTTP/1.1 500 Fixture\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+                        + payload)
+
+            def reply(stream, *, response=response):
+                stream.write(response)
+
+            with self.subTest(path=path, expected=expected), self.endpoint(reply) as requests:
+                self.assertEqual(probe.request(path, "fixture-token", body, timeout=1),
+                                 (500, expected))
+            self.assertEqual(len(requests), 1)
+
+
 class EditorJourneyTests(unittest.TestCase):
     def test_positive_condition_at_or_after_deadline_is_refused(self):
         for end in (112, 113):
@@ -158,6 +182,9 @@ class EditorJourneyTests(unittest.TestCase):
             ((423, None), "keyboard_policy_denied", ValueError),
             ((403, None), "keyboard_auth_denied", ValueError),
             ((500, None), "keyboard_server_error", ValueError),
+            ((500, "keyboard_target_unresolved_or_inactive"), "keyboard_target_unresolved_or_inactive", ValueError),
+            ((500, "private-value"), "keyboard_server_error", ValueError),
+            ((503, "keyboard_target_unresolved_or_inactive"), "keyboard_server_error", ValueError),
             ((429, None), "keyboard_http_other", ValueError),
             ((200, None), "keyboard_receipt_invalid", ValueError),
             ((200, {"private": "do-not-project"}), "keyboard_receipt_invalid", ValueError),

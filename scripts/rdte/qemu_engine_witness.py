@@ -487,6 +487,7 @@ SERVICE_DIAGNOSTICS = {
         "keyboard_policy_denied",
         "keyboard_auth_denied",
         "keyboard_server_error",
+        "keyboard_target_unresolved_or_inactive",
         "keyboard_http_other",
         "keyboard_transport_failed",
         "keyboard_deadline",
@@ -915,14 +916,14 @@ def self_test():
                                 b"WB_SERVICE_API_STAGE private\n")
             == ["WB_SERVICE_API_STAGE keyboard", "WB_SERVICE_DIAGNOSTIC editor_process_timeout",
                 "WB_SERVICE_DIAGNOSTIC sampler_event_attempts_exhausted"])
-    keyboard_labels = ("keyboard_policy_denied", "keyboard_auth_denied", "keyboard_server_error", "keyboard_http_other", "keyboard_transport_failed", "keyboard_deadline", "keyboard_response_invalid", "keyboard_receipt_invalid", "keyboard_trace_reused")
+    keyboard_labels = ("keyboard_policy_denied", "keyboard_auth_denied", "keyboard_server_error", "keyboard_target_unresolved_or_inactive", "keyboard_http_other", "keyboard_transport_failed", "keyboard_deadline", "keyboard_response_invalid", "keyboard_receipt_invalid", "keyboard_trace_reused")
     for label in keyboard_labels:
         marker = "WB_SERVICE_DIAGNOSTIC " + label
         require(failure_diagnostics((marker + "\n" + marker + " private\n").encode()) == [marker])
     require(failure_diagnostics(b"WB_SERVICE_DIAGNOSTIC keyboard_private\n") == [])
     print("WB_SERVICE_SELF_TEST serial_positive=1 serial_negative=13 "
-          "effect_positive=3 effect_negative=5 keyboard_projection_positive=9 "
-          "keyboard_projection_negative=10 scope=synthetic")
+          "effect_positive=3 effect_negative=5 keyboard_projection_positive=10 "
+          "keyboard_projection_negative=11 scope=synthetic")
 
 
 def witness(kernel, busybox, release, rootfs, transfer=None, cpu_model="max", service=None):

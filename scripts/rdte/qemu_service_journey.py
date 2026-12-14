@@ -89,6 +89,18 @@ def _interrupt_socket(transport):
         transport.shutdown(socket.SHUT_RDWR)
 
 
+def keyboard_error_projection(payload):
+    """Recognize only the pinned API's exact target refusal, never arbitrary stderr."""
+    try:
+        result = json.loads(payload)
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    if (isinstance(result, dict)
+            and result == {"detail": "Key injection failed: ahk_target_unresolved_or_inactive"}):
+        return "keyboard_target_unresolved_or_inactive"
+    return None
+
+
 def request(path, token, body=None, *, timeout=30, deadline=None):
     """Make one fixed-loopback request within the shorter of the two budgets."""
     require(path.startswith("/") and not path.startswith("//"))
@@ -119,6 +131,13 @@ def request(path, token, body=None, *, timeout=30, deadline=None):
                 _remaining(request_deadline)
                 require(len(payload) <= MAX_REPLY_BYTES and response.length in (None, 0))
                 result = json.loads(payload)
+            elif status == 500 and path == "/input/key" and body is not None:
+                # The pinned API exposes an exact safe target-refusal detail.
+                # All other bodies remain unclassified; do not emit any bytes.
+                payload = response.read(4097)
+                _remaining(request_deadline)
+                if len(payload) <= 4096 and response.length in (None, 0):
+                    result = keyboard_error_projection(payload)
     except (OSError, http.client.HTTPException, ValueError) as error:
         if isinstance(error, TimeoutError) or time.monotonic() >= request_deadline:
             raise ObservationDeadline("synthetic API response deadline") from None
@@ -228,6 +247,8 @@ def send_key(writer, title, keys):
     if status != 200:
         reason = ("keyboard_policy_denied" if status == 423
                   else "keyboard_auth_denied" if status in (401, 403)
+                  else "keyboard_target_unresolved_or_inactive"
+                  if status == 500 and result == "keyboard_target_unresolved_or_inactive"
                   else "keyboard_server_error" if 500 <= status < 600
                   else "keyboard_http_other")
         print("WB_SERVICE_DIAGNOSTIC " + reason, flush=True)
