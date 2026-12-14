@@ -12,6 +12,8 @@ from contextlib import nullcontext
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 
 from api.core.broker import broker
 from api.core.models import (
@@ -383,7 +385,7 @@ def input_events(
     for line in raw_lines:
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(event, dict):
             continue
@@ -396,14 +398,18 @@ def input_events(
         if origin is not None:
             if event.get("origin") != origin:
                 continue
-        # A corrupt record must not poison the entire JSON response.
+        # Validate both the raw record and the framework's actual response encoding.
+        # The envelope matches the response nesting, including extension fields.
         try:
             json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            encoded = jsonable_encoder({"events": [event], "log_path": path})["events"][0]
+            JSONResponse({"events": [encoded], "log_path": path})
         except (ValueError, RecursionError):
             continue
-        events.append(event)
+        events.append(encoded)
 
-    return {"events": events, "log_path": path}
+    # Avoid a second recursive framework encoding pass over validated records.
+    return JSONResponse({"events": events, "log_path": path})
 
 
 @router.post("/mouse/click")

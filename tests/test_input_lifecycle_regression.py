@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 
 from api.core.models import InputTraceStartModel, InputTraceStopModel
@@ -200,20 +201,24 @@ def test_input_events_ignore_unserializable_json_objects(tmp_path):
         '{"nested":[1e999]}',
         r'"\ud800"',
         r'{"\udfff":true}',
+        "9" * 5000,
+        "[" * 10000 + "0" + "]" * 10000,
+        '{"x":' * 10000 + "0" + "}" * 10000,
     ]
     invalid_rows = [
         '{"origin":"agent","timestamp_epoch_ms":2,"v":' + value + "}"
         for value in invalid_values
     ]
     _write_jsonl(log_path, [old, *invalid_rows, user, recent])
+    limit = len(invalid_rows) + 3
 
     with patch.dict(os.environ, {"API_TOKEN": "test-token"}), patch(
         "api.routers.input.read_session_dir", return_value=str(session_dir)
     ):
         for query, expected in (
-            ("limit=9", [old, user, recent]),
-            ("limit=9&origin=agent", [old, recent]),
-            ("limit=9&since_epoch_ms=2", [user, recent]),
+            (f"limit={limit}", [old, user, recent]),
+            (f"limit={limit}&origin=agent", [old, recent]),
+            (f"limit={limit}&since_epoch_ms=2", [user, recent]),
             ("limit=3", [user, recent]),
         ):
             response = client.get(
@@ -221,3 +226,37 @@ def test_input_events_ignore_unserializable_json_objects(tmp_path):
             )
             assert response.status_code == 200
             assert response.json() == {"events": expected, "log_path": str(log_path)}
+
+
+def test_input_events_guard_framework_encoding(tmp_path):
+    session_dir = tmp_path / "session-framework-encoding"
+    log_path = session_dir / "logs" / "input_events.jsonl"
+    old = {"timestamp_epoch_ms": 1, "origin": "agent", "event": "old"}
+    bad = {"timestamp_epoch_ms": 2, "origin": "agent", "event": "bad"}
+    recent = {
+        "timestamp_epoch_ms": 3,
+        "origin": "user",
+        "event": "recent",
+        "extension": {"_sa_hidden": 1, "visible": "ไทย", "number": 1.25},
+    }
+    _write_jsonl(log_path, [old, bad, recent])
+    expected = jsonable_encoder({"events": [old, recent], "log_path": str(log_path)})
+
+    def encode_record(payload):
+        # Independent deterministic control for the framework failure boundary.
+        if payload["events"][0]["event"] == "bad":
+            raise RecursionError("synthetic encoder failure")
+        return jsonable_encoder(payload)
+
+    with (
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+        patch("api.routers.input.read_session_dir", return_value=str(session_dir)),
+        patch("api.routers.input.jsonable_encoder", side_effect=encode_record),
+    ):
+        response = client.get(
+            "/input/events?limit=3", headers={"X-API-Key": "test-token"}
+        )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["X-Request-ID"]
+    assert response.json() == expected
