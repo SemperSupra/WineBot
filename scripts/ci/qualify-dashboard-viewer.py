@@ -466,7 +466,9 @@ def qualify(emit_images=False):
             {"timestamp_utc": f"bulk-{i}", "kind": "event", "message": f"bulk {i}"}
             for i in range(501)
         ]
-        expect(log.locator(".log-entry")).to_have_count(500)
+        # Normal polling alone can take five seconds, before response processing.
+        # Allow a bounded poll and render window without weakening eviction checks.
+        expect(log.locator(".log-entry")).to_have_count(500, timeout=15_000)
         expect(log).to_contain_text("bulk 500")
         expect(page.locator("#log-retention")).to_contain_text("source journal unchanged")
         expect(page.locator("#log-clear")).to_be_focused()
