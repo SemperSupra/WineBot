@@ -10,6 +10,7 @@ import argparse
 import base64
 import hashlib
 import json
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -74,7 +75,13 @@ READ_REQUESTS = {
     "/sessions": "limit=3", "/sessions/ui-fixture/control": "",
     "/sessions/ui-fixture/artifacts": "", "/input/trace/client/status": "",
     "/input/events": "limit=1&origin=agent",
+    "/screenshot": "", "/sessions/ui-fixture/artifacts/synthetic.png": "",
 }
+
+# Original constant 1×1 PNG fixture; no real desktop data.
+SCREENSHOT = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+)
 
 
 def fixture_status(method, url):
@@ -170,7 +177,7 @@ def qualify(emit_images=False):
     errors = []
     input_calls = []
     unexpected = []
-    fixture_state = {"mode": "runtime", "click_status": 200}
+    fixture_state = {"mode": "runtime", "click_status": 200, "events": [], "captured": False}
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page(
@@ -208,6 +215,20 @@ def qualify(emit_images=False):
                 route.fulfill(status=200, content_type="text/html", body=ui)
             elif url.path == "/ui/core/rfb.js":
                 route.fulfill(status=200, content_type="text/javascript", body=DISPLAY)
+            elif url.path == "/lifecycle/events":
+                route.fulfill(status=200, json={"events": fixture_state["events"]})
+            elif url.path == "/screenshot":
+                fixture_state["captured"] = True
+                route.fulfill(
+                    status=200, content_type="image/png", body=SCREENSHOT,
+                    headers={"X-Screenshot-Path": "synthetic.png"},
+                )
+            elif url.path == "/sessions/ui-fixture/artifacts/synthetic.png":
+                route.fulfill(status=200, content_type="image/png", body=SCREENSHOT)
+            elif url.path == "/sessions/ui-fixture/artifacts" and fixture_state["captured"]:
+                route.fulfill(status=200, json={"artifacts": [
+                    {"path": "synthetic.png", "mtime": 1, "size": len(SCREENSHOT)},
+                ]})
             else:
                 route.fulfill(
                     status=200,
@@ -405,6 +426,77 @@ def qualify(emit_images=False):
         expect(page.locator("#badge-release-channel")).to_be_hidden()
         expect(page.locator("#btn-record-start")).to_be_disabled()
         expect(page.locator("#btn-record-resume")).to_be_disabled()
+        # Exercise the actual lifecycle polling path, including malformed records
+        # and delimiter collisions; the fixture intentionally injects invalid data.
+        fixture_state["mode"] = "instrumented"
+        fixture_state["events"] = [
+            {"timestamp_utc": "fixture", "kind": "ready|other", "message": "done"},
+            None, {"kind": {"toString": None, "valueOf": None}},
+            {"timestamp_utc": "fixture", "kind": "ready", "message": "other|done"},
+            {"timestamp_utc": "fixture", "kind": "warn", "message": "ไทย Deutsch"},
+        ]
+        page.reload()
+        page.wait_for_selector("#app-ready-marker", state="attached")
+        log = page.locator("#log-entries")
+        expect(log).to_contain_text("ready|other done")
+        expect(log).to_contain_text("ready other|done")
+        expect(log).to_contain_text("ไทย Deutsch")
+        expect(page.locator("#badge-health")).to_have_class(
+            re.compile(r"\bok\b")
+        )
+        expect(log.get_by_text("ready|other done", exact=True)).to_have_count(1)
+        expect(log.get_by_text("ready other|done", exact=True)).to_have_count(1)
+        # Wait for a repeated real poll before checking deduplication.
+        with page.expect_response(lambda response: "/lifecycle/events?" in response.url):
+            pass
+        expect(log.get_by_text("ready|other done", exact=True)).to_have_count(1)
+        fixture_state["events"] = []
+        page.locator("#btn-screenshot").click()
+        link = log.get_by_role("link", name="Download", exact=True)
+        expect(link).to_have_count(1)
+        blob_url = link.get_attribute("href")
+        assert blob_url and blob_url.startswith("blob:")
+        with page.expect_download() as downloaded:
+            link.click()
+        assert downloaded.value.path().read_bytes() == SCREENSHOT
+        # Deliberately oversized response stresses the display boundary; this
+        # is NOT evidence that the actual server violates its six-record limit.
+        link.focus()
+        fixture_state["events"] = [
+            {"timestamp_utc": f"bulk-{i}", "kind": "event", "message": f"bulk {i}"}
+            for i in range(501)
+        ]
+        expect(log.locator(".log-entry")).to_have_count(500)
+        expect(log).to_contain_text("bulk 500")
+        expect(page.locator("#log-retention")).to_contain_text("source journal unchanged")
+        expect(page.locator("#log-clear")).to_be_focused()
+        assert page.evaluate(
+            "async url => { try { await fetch(url); return false; } catch { return true; } }",
+            blob_url,
+        ), "Evicted screenshot URL remained accessible"
+        fixture_state["events"] = []
+        # Existing artifact route remains separate from the retired local URL.
+        expect(page.locator("#artifacts-thumbs a")).to_have_count(1)
+        artifact_url = page.locator("#artifacts-thumbs a").get_attribute("href")
+        assert artifact_url == "/sessions/ui-fixture/artifacts/synthetic.png"
+        assert bytes(page.evaluate(
+            "async url => Array.from(new Uint8Array(await (await fetch(url)).arrayBuffer()))",
+            artifact_url,
+        )) == SCREENSHOT
+        page.locator("#btn-screenshot").click()
+        expect(link).to_have_count(1)
+        clear_url = link.get_attribute("href")
+        page.locator("#log-clear").click()
+        expect(page.locator("#log-retention")).to_be_hidden()
+        expect(log).to_contain_text("Log cleared.")
+        assert page.evaluate(
+            "async url => { try { await fetch(url); return false; } catch { return true; } }",
+            clear_url,
+        ), "Cleared screenshot URL remained accessible"
+        with page.expect_download() as direct:
+            page.locator("#btn-screenshot-download").click()
+        assert direct.value.path().read_bytes() == SCREENSHOT
+        print("UI_EVIDENCE_SCOPE=synthetic_observation_retention_and_screenshot_controls_pass")
         assert not errors, errors
         assert not unexpected, unexpected
         browser.close()

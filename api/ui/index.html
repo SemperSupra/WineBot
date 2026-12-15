@@ -694,6 +694,7 @@
       padding-bottom: 10px;
     }
 
+    #log-console.collapsed #log-retention,
     #log-console.collapsed .log-entries {
       display: none;
     }
@@ -1167,6 +1168,7 @@
           <button id="log-clear" class="secondary">Clear</button>
         </div>
       </div>
+      <div id="log-retention" class="hint" hidden></div>
       <div id="log-entries" class="log-entries"></div>
     </div>
   </div>
@@ -1463,6 +1465,10 @@
     const logToggleBtn = document.getElementById("log-toggle");
     const logEntries = document.getElementById("log-entries");
     const logClearBtn = document.getElementById("log-clear");
+    const logRetention = document.getElementById("log-retention");
+    const logObjectUrls = new WeakMap();
+    const MAX_DISPLAYED_LOG_ENTRIES = 500;
+    let evictedDisplayEntries = 0;
 
     const API_TOKEN_KEY = "winebot_api_token";
     const VNC_PASSWORD_KEY = "winebot_vnc_password";
@@ -1733,8 +1739,28 @@
       setBadge(element, `${label}: ${status}`, running ? "ok" : "error");
     }
 
+    function updateLogRetention() {
+      logRetention.hidden = evictedDisplayEntries === 0;
+      logRetention.textContent = evictedDisplayEntries
+        ? `${evictedDisplayEntries} older display entries removed; source journal unchanged.`
+        : "";
+    }
+
+    function retireLogEntry(entry) {
+      if (entry.contains(document.activeElement)) {
+        logClearBtn.focus();
+      }
+      const ownedUrl = logObjectUrls.get(entry);
+      if (ownedUrl) {
+        URL.revokeObjectURL(ownedUrl);
+        logObjectUrls.delete(entry);
+      }
+      entry.remove();
+    }
+
     function logMessage(level, message, options = {}) {
       if (!logEntries) {
+        if (options.ownedObjectUrl) URL.revokeObjectURL(options.ownedObjectUrl);
         return;
       }
       const entry = document.createElement("div");
@@ -1759,7 +1785,13 @@
       }
       entry.appendChild(time);
       entry.appendChild(msg);
+      if (options.ownedObjectUrl) logObjectUrls.set(entry, options.ownedObjectUrl);
       logEntries.appendChild(entry);
+      while (logEntries.childElementCount > MAX_DISPLAYED_LOG_ENTRIES) {
+        retireLogEntry(logEntries.firstElementChild);
+        evictedDisplayEntries += 1;
+      }
+      updateLogRetention();
       logEntries.scrollTop = logEntries.scrollHeight;
     }
 
@@ -1768,7 +1800,13 @@
         return;
       }
       events.forEach((event) => {
-        const key = `${event.timestamp_utc}|${event.kind}|${event.message}`;
+        if (event === null || typeof event !== "object" || Array.isArray(event) ||
+            [event.timestamp_utc, event.kind, event.message].some(
+              value => value !== undefined && typeof value !== "string"
+            )) {
+          return;
+        }
+        const key = JSON.stringify([event.timestamp_utc, event.kind, event.message]);
         if (loggedEvents.has(key)) {
           return;
         }
@@ -2503,9 +2541,16 @@
           const anchor = document.createElement("a");
           anchor.href = url;
           anchor.download = filename;
-          anchor.click();
+          try {
+            anchor.click();
+          } finally {
+            // Give the browser its download task before retiring this transient URL.
+            setTimeout(() => URL.revokeObjectURL(url), 0);
+          }
         } else {
-          logMessage("info", message, { link: url, linkLabel: "Download", downloadName: filename });
+          logMessage("info", message, {
+            link: url, linkLabel: "Download", downloadName: filename, ownedObjectUrl: url
+          });
         }
         updateArtifacts(statusSnapshot.sessionId);
       } catch (err) {
@@ -2762,7 +2807,9 @@
         return;
       }
       logClearBtn.addEventListener("click", () => {
-        logEntries.innerHTML = "";
+        while (logEntries.firstElementChild) retireLogEntry(logEntries.firstElementChild);
+        evictedDisplayEntries = 0;
+        updateLogRetention();
         loggedEvents.clear();
         loggedEventOrder.length = 0;
         logMessage("info", "Log cleared.");
