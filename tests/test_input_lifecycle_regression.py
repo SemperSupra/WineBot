@@ -319,3 +319,60 @@ def test_lifecycle_events_guard_framework_encoding(tmp_path):
     assert response.headers["content-type"] == "application/json"
     assert response.headers["X-Request-ID"]
     assert response.json() == expected
+
+
+def test_lifecycle_journal_committed_strict_bounded_records(tmp_path, caplog):
+    from api.utils.files import LIFECYCLE_RECORD_MAX_BYTES, LIFECYCLE_TAIL_MAX_BYTES
+
+    session_dir = tmp_path / "session-journal"
+    path = session_dir / "logs" / "lifecycle.jsonl"
+    path.parent.mkdir(parents=True)
+    valid = '{"kind":"ok","message":"ไทย Grüße"}'.encode("utf-8")
+    path.write_bytes(
+        b"x" * (LIFECYCLE_TAIL_MAX_BYTES + 100) + b"\n"
+        + b'{"kind":"\xff"}\n'
+        + b'{"kind":"ambiguous","kind":"other"}\n'
+        + b'{"nested":{"v":1,"v":2}}\n'
+        + b'{"kind":"' + b"x" * LIFECYCLE_RECORD_MAX_BYTES + b'"}\n'
+        + valid + b'\n{"kind":"unfinished"}'
+    )
+    with (
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+        patch("api.routers.lifecycle.read_session_dir", return_value=str(session_dir)),
+    ):
+        response = client.get("/lifecycle/events?limit=10", headers={"X-API-Key": "test-token"})
+        assert response.status_code == 200
+        assert response.json() == {"events": [{"kind": "ok", "message": "ไทย Grüße"}]}
+        assert "Lifecycle journal rejected records: 4" in caplog.text
+        assert "Lifecycle journal tail budget exhausted" in caplog.text
+        assert "Lifecycle journal has incomplete trailing record" in caplog.text
+        with path.open("ab") as handle:
+            handle.write(b"\n")
+        response = client.get("/lifecycle/events?limit=2", headers={"X-API-Key": "test-token"})
+        assert response.json() == {"events": [
+            {"kind": "ok", "message": "ไทย Grüße"}, {"kind": "unfinished"}
+        ]}
+
+
+def test_lifecycle_journal_producer_refuses_invalid_and_reports_failure(tmp_path, caplog):
+    from api.utils.files import LIFECYCLE_RECORD_MAX_BYTES, append_lifecycle_event
+
+    session_dir = str(tmp_path)
+    append_lifecycle_event(session_dir, "ok", "ไทย Grüße")
+    path = tmp_path / "logs" / "lifecycle.jsonl"
+    original = path.read_bytes()
+    assert original.endswith(b"\n")
+    assert json.loads(original)["message"] == "ไทย Grüße"
+    for extra in (
+        {"v": float("nan")},
+        {"v": "\ud800"},
+        {1: "first", "1": "second"},
+        {"v": "x" * LIFECYCLE_RECORD_MAX_BYTES},
+    ):
+        append_lifecycle_event(session_dir, "bad", "bad", extra=extra)
+        assert path.read_bytes() == original
+    with patch("builtins.open", side_effect=OSError("private-marker")):
+        append_lifecycle_event(session_dir, "bad", "bad")
+    assert path.read_bytes() == original
+    assert caplog.text.count("Lifecycle journal append failed") == 5
+    assert "private-marker" not in caplog.text

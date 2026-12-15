@@ -3,6 +3,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -150,6 +151,56 @@ def performance_metrics_log_path(session_dir: str) -> str:
     return os.path.join(session_dir, "logs", "perf_metrics.jsonl")
 
 
+LIFECYCLE_RECORD_MAX_BYTES: Final[int] = 64 * 1024
+LIFECYCLE_TAIL_MAX_BYTES: Final[int] = 1024 * 1024
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def decode_lifecycle_record(line: bytes) -> dict[str, Any]:
+    if len(line) > LIFECYCLE_RECORD_MAX_BYTES:
+        raise ValueError("oversized lifecycle record")
+    event = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_json_fields)
+    if not isinstance(event, dict):
+        raise ValueError("non-object lifecycle record")
+    json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return event
+
+
+def read_lifecycle_tail(path: str, limit: int) -> list[bytes]:
+    """Return recent committed nonblank records, within a fixed byte budget."""
+    if limit < 1:
+        return []
+    with open(path, "rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        start = max(0, size - LIFECYCLE_TAIL_MAX_BYTES)
+        handle.seek(start)
+        data = handle.read(size - start)
+    if len(data) != size - start:
+        logging.getLogger("winebot").warning("Lifecycle journal changed during tail read")
+        return []
+    if start:
+        # The first fragment may not begin at a record boundary.
+        _, separator, data = data.partition(b"\n")
+        if not separator:
+            logging.getLogger("winebot").warning("Lifecycle journal tail budget exhausted")
+            return []
+    parts = data.split(b"\n")
+    if parts[-1].strip():
+        logging.getLogger("winebot").warning("Lifecycle journal has incomplete trailing record")
+    lines = [line for line in parts[:-1] if line.strip()]
+    if start and len(lines) < limit:
+        logging.getLogger("winebot").warning("Lifecycle journal tail budget exhausted")
+    return lines[-limit:]
+
+
 def append_lifecycle_event(
     session_dir: str | None,
     kind: str,
@@ -174,11 +225,13 @@ def append_lifecycle_event(
         from api.core.operations import operation_correlation
 
         event.update(operation_correlation())
+        record = json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        decode_lifecycle_record(record)
         os.makedirs(os.path.join(session_dir, "logs"), exist_ok=True)
-        with open(lifecycle_log_path(session_dir), "a") as f:
-            f.write(json.dumps(event) + "\n")
+        with open(lifecycle_log_path(session_dir), "ab") as f:
+            f.write(record + b"\n")
     except Exception:
-        pass
+        logging.getLogger("winebot").warning("Lifecycle journal append failed")
 
 
 def input_trace_log_path(session_dir: str) -> str:

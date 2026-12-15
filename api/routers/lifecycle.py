@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -435,24 +436,23 @@ def lifecycle_events(limit: int = 100):
     if not os.path.exists(path):
         return {"events": []}
 
-    from api.utils.files import read_file_tail_lines
-    raw_lines = read_file_tail_lines(path, limit=limit)
+    from api.utils.files import decode_lifecycle_record, read_lifecycle_tail
+
+    raw_lines = read_lifecycle_tail(path, limit=limit)
     events = []
+    rejected = 0
     for line in raw_lines:
         try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(event, dict):
-            continue
-        # Isolate corrupt records at both JSON and framework encoding boundaries.
-        try:
-            json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            event = decode_lifecycle_record(line)
+            # Isolate corrupt records at the framework encoding boundary too.
             encoded = jsonable_encoder({"events": [event]})["events"][0]
             JSONResponse({"events": [encoded]})
         except (ValueError, RecursionError):
+            rejected += 1
             continue
         events.append(encoded)
+    if rejected:
+        logging.getLogger("winebot").warning("Lifecycle journal rejected records: %d", rejected)
     return JSONResponse({"events": events})
 
 
