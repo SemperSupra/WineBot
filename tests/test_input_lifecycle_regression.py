@@ -327,7 +327,7 @@ def test_lifecycle_journal_committed_strict_bounded_records(tmp_path, caplog):
     session_dir = tmp_path / "session-journal"
     path = session_dir / "logs" / "lifecycle.jsonl"
     path.parent.mkdir(parents=True)
-    valid = '{"kind":"ok","message":"ไทย Grüße"}'.encode("utf-8")
+    valid = '{"kind":"ok","message":"ไทย Grüße"}'.encode()
     path.write_bytes(
         b"x" * (LIFECYCLE_TAIL_MAX_BYTES + 100) + b"\n"
         + b'{"kind":"\xff"}\n'
