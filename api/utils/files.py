@@ -175,19 +175,21 @@ def decode_lifecycle_record(line: bytes) -> dict[str, Any]:
 
 
 def read_lifecycle_tail(path: str, limit: int) -> list[bytes]:
-    """Return recent committed nonblank records, within a fixed byte budget."""
+    """Return recent committed nonblank records, within the byte budget plus one boundary byte."""
     if limit < 1:
         return []
     with open(path, "rb") as handle:
         size = handle.seek(0, os.SEEK_END)
         start = max(0, size - LIFECYCLE_TAIL_MAX_BYTES)
-        handle.seek(start)
-        data = handle.read(size - start)
-    if len(data) != size - start:
+        witness = int(start > 0)
+        handle.seek(start - witness)
+        raw = handle.read(size - start + witness)
+    if len(raw) != size - start + witness:
         logging.getLogger("winebot").warning("Lifecycle journal changed during tail read")
         return []
-    if start:
-        # The first fragment may not begin at a record boundary.
+    data = raw[witness:]
+    if witness and raw[:1] != b"\n":
+        # Only discard a fragment when the preceding byte is not a delimiter.
         _, separator, data = data.partition(b"\n")
         if not separator:
             logging.getLogger("winebot").warning("Lifecycle journal tail budget exhausted")

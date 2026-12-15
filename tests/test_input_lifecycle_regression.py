@@ -376,3 +376,23 @@ def test_lifecycle_journal_producer_refuses_invalid_and_reports_failure(tmp_path
     assert path.read_bytes() == original
     assert caplog.text.count("Lifecycle journal append failed") == 5
     assert "private-marker" not in caplog.text
+
+
+def test_lifecycle_tail_preserves_exact_record_boundary(tmp_path):
+    from api.utils.files import LIFECYCLE_TAIL_MAX_BYTES, read_lifecycle_tail
+
+    path = tmp_path / "lifecycle.jsonl"
+    record = '{"kind":"ok","message":"ไทย Grüße"}'.encode()
+    second = b'{"kind":"next"}'
+    for tail, expected in (
+        (second + b"\n", [record, second]),
+        (b"", [record]),
+        (b'{"kind":"unfinished"}', [record]),
+    ):
+        padding = LIFECYCLE_TAIL_MAX_BYTES - len(record) - 1 - len(tail)
+        path.write_bytes(b"older\n" + record + b"\n" + b"\n" * padding + tail)
+        assert read_lifecycle_tail(str(path), 10) == expected
+    path.write_bytes(b"x" * LIFECYCLE_TAIL_MAX_BYTES + b"\n" + second + b"\n")
+    assert read_lifecycle_tail(str(path), 10) == [second]
+    path.write_bytes(b"x" * (LIFECYCLE_TAIL_MAX_BYTES + 5))
+    assert read_lifecycle_tail(str(path), 10) == []
