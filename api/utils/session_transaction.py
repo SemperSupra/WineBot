@@ -1,14 +1,47 @@
 """Prepare startup session before publishing its pointer; preserve handover intent."""
 
+import asyncio
 import contextlib
 import os
 import stat
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextvars import copy_context
+from functools import partial
 from pathlib import Path
+from typing import ParamSpec, TypeVar
 
 MARKER = "session.transition.json"
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def await_transaction_worker(
+    func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
+) -> _T:
+    """Keep the caller's transaction fence until the executor work is terminal."""
+    context = copy_context()
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, context.run, partial(func, *args, **kwargs)
+    )
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            if worker.cancelled():
+                raise
+            cancelled = True
+            continue
+        except Exception:
+            if cancelled:
+                raise asyncio.CancelledError from None
+            raise
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
 
 
 @contextlib.contextmanager

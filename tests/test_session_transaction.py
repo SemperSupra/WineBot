@@ -121,3 +121,72 @@ def test_lock_symlink_refusal(tmp_path):
         prepare(pointer, root / "new", root, tmp_path / "fallback", "new", False)
     if sentinel.read_bytes() != b"preserve" or pointer.exists() or list(root.iterdir()):
         pytest.fail("symlink refusal changed data")
+
+
+@pytest.mark.parametrize("cancellations", [0, 1, 3])
+@pytest.mark.parametrize("worker_failure", [False, True])
+def test_transaction_worker_retains_fence_until_terminal(tmp_path, cancellations, worker_failure):
+    import asyncio
+    import threading
+    from contextvars import ContextVar
+
+    authority = prepare.__globals__["session_transaction"]
+    run_worker = prepare.__globals__["await_transaction_worker"]
+    pointer = tmp_path / "pointer"
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    request = ContextVar("request", default="missing")
+
+    def effect():
+        entered.set()
+        try:
+            if not release.wait(5):
+                raise RuntimeError("synthetic worker timed out")
+            (tmp_path / "effect").write_text(request.get(), encoding="utf-8")
+            if worker_failure:
+                raise ValueError("synthetic worker failure")
+            return 42
+        finally:
+            finished.set()
+
+    async def holder():
+        request.set("synthetic-context")
+        with authority(pointer) as acquired:
+            if not acquired:
+                pytest.fail("initial transaction fence unavailable")
+            return await run_worker(effect)
+
+    async def exercise():
+        task = asyncio.create_task(holder())
+        try:
+            if not await asyncio.to_thread(entered.wait, 2):
+                pytest.fail("worker did not begin")
+            for _ in range(cancellations):
+                task.cancel()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                with authority(pointer) as acquired:
+                    if acquired or finished.is_set():
+                        pytest.fail("transaction released while worker remained active")
+            release.set()
+            if cancellations:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            elif worker_failure:
+                with pytest.raises(ValueError, match="synthetic worker failure"):
+                    await task
+            elif await task != 42:
+                pytest.fail("worker result changed")
+            if not finished.is_set():
+                pytest.fail("caller returned before worker finished")
+            with authority(pointer) as acquired:
+                if not acquired:
+                    pytest.fail("transaction fence not released")
+            if (tmp_path / "effect").read_text(encoding="utf-8") != "synthetic-context":
+                pytest.fail("worker context or effect changed")
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())

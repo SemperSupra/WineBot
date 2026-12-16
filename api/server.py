@@ -59,6 +59,7 @@ from api.utils.files import (
 )
 from api.utils.logging import logger
 from api.utils.process import reap_finished_tracked_processes
+from api.utils.session_transaction import await_transaction_worker
 
 NOVNC_CORE_DIR = "/usr/share/novnc/core"
 NOVNC_VENDOR_DIR = "/usr/share/novnc/vendor"
@@ -141,7 +142,7 @@ async def _prepare_runtime():
         interrupted_id = active_handover_operation_id(session_dir)
         await reconcile_operation(interrupted_id, "reconciliation_started")
         try:
-            await asyncio.to_thread(reconcile_active_handover, session_dir, profile_link)
+            await await_transaction_worker(reconcile_active_handover, session_dir, profile_link)
         except Exception:
             await reconcile_operation(interrupted_id, "reconciliation_failed")
             raise
