@@ -336,3 +336,21 @@ def test_generated_session_collision_preserves_existing_bytes(tmp_path, suffix):
 
     assert list(tmp_path.iterdir()) == [existing]
     assert (existing / "synthetic").read_bytes() == b"existing-session"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux directory flock witness")
+def test_contended_session_reuse_refuses_before_mutation(tmp_path):
+    from api.utils import files
+
+    current = tmp_path / "session-current"
+    current.mkdir()
+    (current / "synthetic").write_bytes(b"existing-session")
+    with patch.object(files, "read_session_dir", return_value=str(current)):
+        with files._session_root_fence(str(tmp_path)) as acquired:
+            assert acquired
+            with pytest.raises(BlockingIOError, match="Session root busy"):
+                files.ensure_session_dir(str(tmp_path))
+            assert sorted(p.name for p in current.iterdir()) == ["synthetic"]
+        assert files.ensure_session_dir(str(tmp_path)) == str(current)
+    assert (current / "synthetic").read_bytes() == b"existing-session"
+    assert (current / "logs").is_dir()

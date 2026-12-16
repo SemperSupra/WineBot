@@ -1011,16 +1011,14 @@ def _reuse_session_dir() -> str | None:
 
 
 def ensure_session_dir(session_root: str | None = None) -> str | None:
-    if (session_dir := _reuse_session_dir()) is not None:
-        return session_dir
     root = session_root or config.WINEBOT_SESSION_ROOT
     safe_root = validate_path(root)
     os.makedirs(safe_root, exist_ok=True)
     with _session_root_fence(safe_root) as acquired:
         if not acquired:
             raise BlockingIOError("Session root busy; creation refused")
-        # A concurrent creator may have committed between the first read
-        # and acquisition. Re-read before creating another session.
+        # Reuse also writes session directories and mode markers. Keep it
+        # inside the same fence as creation and retention.
         if (session_dir := _reuse_session_dir()) is not None:
             return session_dir
         return _create_session_dir_locked(safe_root)
