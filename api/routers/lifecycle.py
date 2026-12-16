@@ -3,6 +3,7 @@ import contextlib
 import json
 import logging
 import os
+from pathlib import Path
 import signal
 import subprocess
 import threading
@@ -53,6 +54,7 @@ from api.utils.files import (
     read_session_state,
     recorder_running,
     resolve_session_dir,
+    session_transaction_fence,
     validate_path,
     write_instance_state,
     write_session_control_mode,
@@ -61,9 +63,21 @@ from api.utils.files import (
     write_session_state,
 )
 from api.utils.process import find_processes, safe_command
+from api.utils.session_transaction import pending as session_handover_pending
 
 router = APIRouter(tags=["lifecycle"])
 session_transition_lock = asyncio.Lock()
+
+
+@contextlib.asynccontextmanager
+async def _session_transition_fence():
+    async with session_transition_lock:
+        with session_transaction_fence() as acquired:
+            if not acquired:
+                raise HTTPException(status_code=409, detail="Session transaction busy")
+            yield
+
+
 shutdown_transition_lock = asyncio.Lock()
 _shutdown_in_progress = False
 _shutdown_mode = ""
@@ -913,7 +927,7 @@ async def suspend_session(
     op_started = time.perf_counter()
     if data is None:
         data = SessionSuspendModel()
-    async with session_transition_lock:
+    async with _session_transition_fence():
         current_session = read_session_dir()
         try:
             session_id_part = data.session_id or data.session_dir
@@ -1009,7 +1023,7 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
     op_started = time.perf_counter()
     if data is None:
         data = SessionResumeModel()
-    async with session_transition_lock:
+    async with _session_transition_fence():
         current_session = read_session_dir()
         operation_id = await create_operation(
             "session_resume",
@@ -1030,6 +1044,9 @@ async def resume_session(data: SessionResumeModel | None = Body(default=None)):
         if not os.path.isdir(target_dir):
             await fail_operation(operation_id, error="Session directory not found")
             raise HTTPException(status_code=404, detail="Session directory not found")
+        if (current_session and session_handover_pending(Path(current_session))) or session_handover_pending(Path(target_dir)):
+            await fail_operation(operation_id, error="Pending handover requires reconciliation")
+            raise HTTPException(status_code=409, detail="Pending handover requires reconciliation")
         await heartbeat_operation(
             operation_id,
             phase="validate_target",

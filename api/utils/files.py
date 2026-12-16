@@ -29,6 +29,7 @@ from api.core.constants import (
 from api.core.session_context import set_current_session_dir
 from api.core.versioning import ARTIFACT_SCHEMA_VERSION, EVENT_SCHEMA_VERSION
 from api.utils.config import config
+from api.utils.session_transaction import session_transaction
 from api.utils.process import pid_running
 
 fcntl: Any
@@ -973,6 +974,10 @@ def read_session_control_mode(session_dir: str) -> str:
     return get_session_control_mode_default()
 
 
+def session_transaction_fence() -> contextlib.AbstractContextManager[bool]:
+    return session_transaction(Path(SESSION_FILE))
+
+
 @contextlib.contextmanager
 def _session_root_fence(root: str) -> Iterator[bool]:
     """Cooperative creation/retention fence on the stable Linux root inode."""
@@ -1013,15 +1018,19 @@ def _reuse_session_dir() -> str | None:
 def ensure_session_dir(session_root: str | None = None) -> str | None:
     root = session_root or config.WINEBOT_SESSION_ROOT
     safe_root = validate_path(root)
-    os.makedirs(safe_root, exist_ok=True)
-    with _session_root_fence(safe_root) as acquired:
-        if not acquired:
-            raise BlockingIOError("Session root busy; creation refused")
-        # Reuse also writes session directories and mode markers. Keep it
-        # inside the same fence as creation and retention.
-        if (session_dir := _reuse_session_dir()) is not None:
-            return session_dir
-        return _create_session_dir_locked(safe_root)
+    with session_transaction_fence() as transaction:
+        if not transaction:
+            raise BlockingIOError("Session transaction busy; creation refused")
+        os.makedirs(safe_root, exist_ok=True)
+        with _session_root_fence(safe_root) as acquired:
+            if not acquired:
+                raise BlockingIOError("Session root busy; creation refused")
+            current = read_session_dir()
+            if current and _session_handover_pending(current):
+                raise RuntimeError("Pending handover requires reconciliation")
+            if (session_dir := _reuse_session_dir()) is not None:
+                return session_dir
+            return _create_session_dir_locked(safe_root)
 
 
 def _create_session_dir_locked(safe_root: str) -> str:
@@ -1338,10 +1347,13 @@ def cleanup_old_sessions(
     root = os.path.realpath(config.WINEBOT_SESSION_ROOT)
     if not os.path.isdir(root):
         return 0
-    with _session_root_fence(root) as acquired:
-        if not acquired:
+    with session_transaction_fence() as transaction:
+        if not transaction:
             return 0
-        return _cleanup_old_sessions_locked(root, max_sessions, ttl_days)
+        with _session_root_fence(root) as acquired:
+            if not acquired:
+                return 0
+            return _cleanup_old_sessions_locked(root, max_sessions, ttl_days)
 
 
 def _session_handover_pending(path: str) -> bool:

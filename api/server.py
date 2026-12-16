@@ -54,6 +54,7 @@ from api.utils.files import (
     link_wine_user_dir,
     read_session_control_mode,
     read_session_dir,
+    session_transaction_fence,
     write_instance_state,
 )
 from api.utils.logging import logger
@@ -167,7 +168,10 @@ async def lifespan(_app: FastAPI):
     try:
         await admit_request(read_session_dir())
         startup_id = await create_operation(startup.kind)
-        await _prepare_runtime()
+        with session_transaction_fence() as acquired:
+            if not acquired:
+                raise RuntimeError("Session transaction busy during startup")
+            await _prepare_runtime()
         await operation_step("runtime_ready", 95, event="reconciled")
         await complete_operation(startup_id)
     except BaseException:

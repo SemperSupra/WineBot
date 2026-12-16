@@ -20,22 +20,20 @@ else
     SESSION_DIR="${SESSION_ROOT}/${SESSION_ID}"
 fi
 
+SESSION_SETUP="$(python3 -m api.utils.session_transaction "$SESSION_DIR" "$SESSION_ROOT" "$SESSION_ID" "$RESUMED")" || exit 1
+mapfile -t SESSION_SETUP_FIELDS <<< "$SESSION_SETUP"
+if [ "${#SESSION_SETUP_FIELDS[@]}" -ne 4 ]; then
+    echo "ERROR: Invalid session preparation result." >&2
+    exit 1
+fi
+SESSION_DIR="${SESSION_SETUP_FIELDS[0]}"
+SESSION_ROOT="${SESSION_SETUP_FIELDS[1]}"
+SESSION_ID="${SESSION_SETUP_FIELDS[2]}"
+RESUMED="${SESSION_SETUP_FIELDS[3]}"
 export WINEBOT_SESSION_ROOT="$SESSION_ROOT"
 export WINEBOT_SESSION_ID="$SESSION_ID"
 export WINEBOT_SESSION_DIR="$SESSION_DIR"
 export WINEBOT_SESSION_RESUMED="$RESUMED"
-echo "$SESSION_DIR" > /tmp/winebot_current_session
-
-if ! mkdir -p "$SESSION_DIR/logs" "$SESSION_DIR/screenshots" "$SESSION_DIR/scripts"; then
-    FALLBACK_SESSION_ROOT="/tmp/winebot-sessions"
-    echo "WARN: Unable to create session dir at ${SESSION_DIR}; falling back to ${FALLBACK_SESSION_ROOT}." >&2
-    SESSION_ROOT="$FALLBACK_SESSION_ROOT"
-    SESSION_DIR="${SESSION_ROOT}/${SESSION_ID}"
-    export WINEBOT_SESSION_ROOT="$SESSION_ROOT"
-    export WINEBOT_SESSION_DIR="$SESSION_DIR"
-    echo "$SESSION_DIR" > /tmp/winebot_current_session
-    mkdir -p "$SESSION_DIR/logs" "$SESSION_DIR/screenshots" "$SESSION_DIR/scripts"
-fi
 
 # --- Xvfb Setup ---
 rm -f "/tmp/.X${DISPLAY##*:}-lock" "/tmp/.X11-unix/X${DISPLAY##*:}"
