@@ -1214,6 +1214,76 @@ async def follow_file(path: str, sleep_sec: float = 0.5):
             yield line.rstrip("\n")
 
 
+def read_committed_lifecycle_lines(path: str, limit: int) -> list[str]:
+    """Return bounded, validated lifecycle text without inventing delimiters."""
+    lines = []
+    rejected = 0
+    for raw in read_lifecycle_tail(path, limit):
+        try:
+            decode_lifecycle_record(raw)
+            lines.append(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            rejected += 1
+    if rejected:
+        logging.getLogger("winebot").warning("Rejected %d lifecycle journal records", rejected)
+    return lines
+
+
+async def follow_lifecycle_file(path: str, sleep_sec: float = 0.5):
+    """Follow only complete, bounded lifecycle records in the opened generation."""
+    logger = logging.getLogger("winebot")
+    try:
+        with open(path, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            offset = handle.seek(0, os.SEEK_END)
+            discard = False
+            if offset:
+                handle.seek(offset - 1)
+                discard = handle.read(1) != b"\n"
+            pending = bytearray()
+            warned = False
+            while True:
+                current = os.stat(path)
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino) or current.st_size < handle.tell():
+                    logger.warning("Lifecycle journal generation changed; follow ended")
+                    return
+                chunk = handle.readline(LIFECYCLE_RECORD_MAX_BYTES + 1)
+                if not chunk:
+                    await asyncio.sleep(sleep_sec)
+                    continue
+                committed = chunk.endswith(b"\n")
+                payload = chunk[:-1] if committed else chunk
+                if not discard:
+                    if len(pending) + len(payload) > LIFECYCLE_RECORD_MAX_BYTES:
+                        discard = True
+                        pending.clear()
+                        if not warned:
+                            logger.warning("Rejected lifecycle journal record during follow")
+                            warned = True
+                    else:
+                        pending.extend(payload)
+                if committed:
+                    if not discard:
+                        try:
+                            decode_lifecycle_record(bytes(pending))
+                            line = pending.decode("utf-8")
+                        except (ValueError, RecursionError):
+                            if not warned:
+                                logger.warning("Rejected lifecycle journal record during follow")
+                                warned = True
+                        else:
+                            current = os.stat(path)
+                            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino) or current.st_size < handle.tell():
+                                logger.warning("Lifecycle journal generation changed; follow ended")
+                                return
+                            yield line
+                    discard = False
+                    pending.clear()
+                await asyncio.sleep(0)
+    except OSError:
+        logger.warning("Lifecycle journal unavailable; follow ended")
+
+
 def cleanup_old_sessions(
     max_sessions: int | None = None, ttl_days: int | None = None
 ) -> int:

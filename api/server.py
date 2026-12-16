@@ -443,8 +443,10 @@ async def tail_logs(
         raise HTTPException(status_code=404, detail=f"Log source '{source}' not found")
 
     if not follow:
-        from api.utils.files import read_file_tail_lines
-        content = read_file_tail_lines(path, limit=lines)
+        from api.utils.files import read_committed_lifecycle_lines, read_file_tail_lines
+
+        reader = read_committed_lifecycle_lines if source == "lifecycle" else read_file_tail_lines
+        content = reader(path, lines)
         return {"source": source, "lines": content}
 
     try:
@@ -462,10 +464,10 @@ async def tail_logs(
         )
 
     async def log_generator():
-        from api.utils.files import follow_file
+        from api.utils.files import follow_file, follow_lifecycle_file
 
         idle_timeout = max(1, int(config.WINEBOT_LOG_FOLLOW_IDLE_TIMEOUT_SECONDS))
-        stream = follow_file(path)
+        stream = follow_lifecycle_file(path) if source == "lifecycle" else follow_file(path)
         try:
             while True:
                 try:
