@@ -14,9 +14,9 @@ from pathlib import Path
 MARKER = "session.transition.json"
 
 
-async def await_transaction_worker[**_P, _T](
-    func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
-) -> _T:
+async def await_transaction_worker[**P, T](
+    func: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
     """Keep the caller's transaction fence until the executor work is terminal."""
     context = copy_context()
     worker = asyncio.get_running_loop().run_in_executor(
