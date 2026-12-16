@@ -356,5 +356,35 @@ class StateInitializerPreflightTests(unittest.TestCase):
                 )
 
 
+class BuildDiagnosticPrivacyTests(unittest.TestCase):
+    def test_categories_only_never_echoes_build_detail(self):
+        script = ROOT / "scripts/ci/project-candidate-build-log.py"
+        cases = (
+            ("auth.docker.io/token: 429 Too Many Requests", "registry_auth_http_429"),
+            ("You have reached your pull rate limit", "registry_pull_limit"),
+            ("Unable to locate package SYNTHETIC_PRIVATE", "apt_missing_package"),
+            ("Temporary failure resolving SYNTHETIC_PRIVATE", "dns_resolution"),
+            ("unrecognized SYNTHETIC_PRIVATE", "unknown"),
+            ("auth.docker.io/token: 401 Unauthorized", "unknown"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "build.log"
+            for message, category in cases:
+                with self.subTest(category=category):
+                    log.write_text(message + "\nSYNTHETIC_PRIVATE", encoding="utf-8")
+                    result = subprocess.run(
+                        ["python3", str(script), str(log), "--categories-only"],
+                        capture_output=True, text=True, timeout=8, check=True,
+                    )
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(result.stdout, f"WINE11_CANDIDATE_BUILD category={category}\n")
+            log.write_bytes(b"auth.docker.io/token: 429 " + b"x" * 262145)
+            result = subprocess.run(
+                ["python3", str(script), str(log), "--categories-only"],
+                capture_output=True, text=True, timeout=8, check=True,
+            )
+            self.assertEqual(result.stdout, "WINE11_CANDIDATE_BUILD category=unknown\n")
+
+
 if __name__ == "__main__":
     unittest.main()

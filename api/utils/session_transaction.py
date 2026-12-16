@@ -10,15 +10,11 @@ from collections.abc import Callable, Iterator
 from contextvars import copy_context
 from functools import partial
 from pathlib import Path
-from typing import ParamSpec, TypeVar
 
 MARKER = "session.transition.json"
 
-_P = ParamSpec("_P")
-_T = TypeVar("_T")
 
-
-async def await_transaction_worker(
+async def await_transaction_worker[**_P, _T](
     func: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs
 ) -> _T:
     """Keep the caller's transaction fence until the executor work is terminal."""
