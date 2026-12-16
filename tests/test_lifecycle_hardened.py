@@ -262,3 +262,77 @@ async def test_broker_concurrency_renew_vs_revoke():
     # If revoke happened first, renew fails.
     # If renew happened first, revoke still works and final state is USER.
     assert "revoked" in results
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux directory flock witness")
+@pytest.mark.parametrize("retention", [{"max_sessions": 0}, {"ttl_days": 0}])
+def test_session_creation_fences_retention_until_pointer_commit(tmp_path, retention):
+    from api.utils import files
+
+    root = tmp_path / "sessions"
+    root.mkdir()
+    retired = root / "session-1234567890-abcdef.tmp"
+    retired.mkdir()
+    (retired / "synthetic").write_bytes(b"explicit-session-id")
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    pointer = [None]
+    original_manifest = files.write_session_manifest
+    observed = []
+
+    def prepare(path, session_id):
+        original_manifest(path, session_id)
+        observed.append(files.cleanup_old_sessions(**retention))
+        assert os.path.isfile(os.path.join(path, "session.json"))
+
+    def publish(path):
+        observed.append(files.cleanup_old_sessions(**retention))
+        assert os.path.isfile(os.path.join(path, "session.json"))
+        pointer[0] = path
+
+    with patch.object(files.config, "WINEBOT_SESSION_ROOT", str(alias)), patch.object(
+        files, "read_session_dir", side_effect=lambda: pointer[0]
+    ), patch.object(files, "write_session_manifest", side_effect=prepare), patch.object(
+        files, "write_session_dir", side_effect=publish
+    ):
+        committed = files.ensure_session_dir(str(root))
+        assert observed == [0, 0]
+        assert committed == pointer[0]
+        assert retired.is_dir()
+        assert files.cleanup_old_sessions(**retention) == 1
+        assert not retired.exists()
+        assert os.path.isfile(os.path.join(committed, "session.json"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux directory flock witness")
+def test_contended_session_creation_refuses_without_mutation(tmp_path):
+    from api.utils import files
+
+    with patch.object(files, "read_session_dir", return_value=None):
+        with files._session_root_fence(str(tmp_path)) as acquired:
+            assert acquired
+            with pytest.raises(BlockingIOError, match="Session root busy"):
+                files.ensure_session_dir(str(tmp_path))
+            assert list(tmp_path.iterdir()) == []
+        with files._session_root_fence(str(tmp_path)) as acquired:
+            assert acquired
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux directory flock witness")
+@pytest.mark.parametrize("suffix", ["", ".tmp"])
+def test_generated_session_collision_preserves_existing_bytes(tmp_path, suffix):
+    from api.utils import files
+
+    existing = tmp_path / f"session-1234567890-abcdef{suffix}"
+    existing.mkdir()
+    (existing / "synthetic").write_bytes(b"existing-session")
+    identifier = files.uuid.UUID("abcdef00-0000-0000-0000-000000000000")
+
+    with patch.object(files, "read_session_dir", return_value=None), patch.object(
+        files.time, "time", return_value=1234567890
+    ), patch.object(files.uuid, "uuid4", return_value=identifier):
+        with pytest.raises(FileExistsError):
+            files.ensure_session_dir(str(tmp_path))
+
+    assert list(tmp_path.iterdir()) == [existing]
+    assert (existing / "synthetic").read_bytes() == b"existing-session"

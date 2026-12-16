@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -972,7 +973,25 @@ def read_session_control_mode(session_dir: str) -> str:
     return get_session_control_mode_default()
 
 
-def ensure_session_dir(session_root: str | None = None) -> str | None:
+@contextlib.contextmanager
+def _session_root_fence(root: str) -> Iterator[bool]:
+    """Cooperative creation/retention fence on the stable Linux root inode."""
+    if os.name != "posix":  # Windows host tests only; no native fence claim.
+        yield True
+        return
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _reuse_session_dir() -> str | None:
     session_dir = read_session_dir()
     if not isinstance(session_dir, str) or not session_dir:
         session_dir = None
@@ -988,19 +1007,35 @@ def ensure_session_dir(session_root: str | None = None) -> str | None:
             session_dir = None
         else:
             return session_dir
-    if session_dir is None:
-        pass
+    return None
+
+
+def ensure_session_dir(session_root: str | None = None) -> str | None:
+    if (session_dir := _reuse_session_dir()) is not None:
+        return session_dir
     root = session_root or config.WINEBOT_SESSION_ROOT
     safe_root = validate_path(root)
     os.makedirs(safe_root, exist_ok=True)
-    import uuid
+    with _session_root_fence(safe_root) as acquired:
+        if not acquired:
+            raise BlockingIOError("Session root busy; creation refused")
+        # A concurrent creator may have committed between the first read
+        # and acquisition. Re-read before creating another session.
+        if (session_dir := _reuse_session_dir()) is not None:
+            return session_dir
+        return _create_session_dir_locked(safe_root)
 
+
+def _create_session_dir_locked(safe_root: str) -> str:
     session_id = f"session-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     session_dir = os.path.join(safe_root, session_id)
     temp_dir = f"{session_dir}.tmp"
 
+    # Never adopt or remove an existing explicit session or abandoned stage.
+    if os.path.lexists(session_dir):
+        raise FileExistsError("Generated session destination already exists")
+    os.mkdir(temp_dir)
     try:
-        os.makedirs(temp_dir, exist_ok=True)
         # Initialize structure in temp dir
         ensure_session_subdirs(temp_dir)
         write_session_manifest(temp_dir, session_id)
@@ -1301,14 +1336,23 @@ async def follow_lifecycle_file(path: str, sleep_sec: float = 0.5):
 def cleanup_old_sessions(
     max_sessions: int | None = None, ttl_days: int | None = None
 ) -> int:
-    """Delete old sessions based on count and/or age."""
-    import shutil
-
-    root = config.WINEBOT_SESSION_ROOT
+    """Delete old sessions by count/age, deferring on creation contention."""
+    root = os.path.realpath(config.WINEBOT_SESSION_ROOT)
     if not os.path.isdir(root):
         return 0
+    with _session_root_fence(root) as acquired:
+        if not acquired:
+            return 0
+        return _cleanup_old_sessions_locked(root, max_sessions, ttl_days)
+
+
+def _cleanup_old_sessions_locked(
+    root: str, max_sessions: int | None, ttl_days: int | None
+) -> int:
+    import shutil
 
     current_session = read_session_dir()
+    current_path = os.path.realpath(current_session) if current_session else None
     sessions: list[dict[str, Any]] = []
     for name in os.listdir(root):
         if not name.startswith("session-"):
@@ -1316,9 +1360,7 @@ def cleanup_old_sessions(
         path = os.path.join(root, name)
         if not os.path.isdir(path):
             continue
-        if current_session and os.path.abspath(path) == os.path.abspath(
-            current_session
-        ):
+        if current_path and os.path.realpath(path) == current_path:
             continue
         sessions.append({"path": path, "mtime": os.path.getmtime(path)})
 
