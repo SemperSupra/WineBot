@@ -175,7 +175,7 @@ def decode_lifecycle_record(line: bytes) -> dict[str, Any]:
 
 
 def read_lifecycle_tail(path: str, limit: int) -> list[bytes]:
-    """Return recent committed nonblank records, within the byte budget plus one boundary byte."""
+    """Return recent valid committed records, within the byte budget plus one boundary byte."""
     if limit < 1:
         return []
     with open(path, "rb") as handle:
@@ -197,10 +197,24 @@ def read_lifecycle_tail(path: str, limit: int) -> list[bytes]:
     parts = data.split(b"\n")
     if parts[-1].strip():
         logging.getLogger("winebot").warning("Lifecycle journal has incomplete trailing record")
-    lines = [line for line in parts[:-1] if line.strip()]
+    lines: list[bytes] = []
+    rejected = 0
+    for line in reversed(parts[:-1]):
+        if not line.strip():
+            continue
+        try:
+            decode_lifecycle_record(line)
+        except (ValueError, RecursionError):
+            rejected += 1
+            continue
+        lines.append(line)
+        if len(lines) == limit:
+            break
+    if rejected:
+        logging.getLogger("winebot").warning("Lifecycle journal rejected records: %d", rejected)
     if start and len(lines) < limit:
         logging.getLogger("winebot").warning("Lifecycle journal tail budget exhausted")
-    return lines[-limit:]
+    return lines[::-1]
 
 
 def append_lifecycle_event(

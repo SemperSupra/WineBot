@@ -606,3 +606,26 @@ def test_lifecycle_follow_committed_bounds_and_generation(tmp_path):
             await stream.aclose()
 
     asyncio.run(exercise())
+
+
+def test_lifecycle_snapshot_limit_counts_valid_records(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / "lifecycle.jsonl"
+    original = (
+        b'{"id":0}\n{"id":1}\n{"bad":1,"bad":2}\n'
+        b'\xff\n{"id":2}\n[]\n{"id":3}'
+    )
+    path.write_bytes(original)
+    with (
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+        patch("api.utils.files.read_session_dir", return_value=str(tmp_path)),
+        patch("api.routers.lifecycle.read_session_dir", return_value=str(tmp_path)),
+    ):
+        raw = client.get("/logs/tail?source=lifecycle&lines=2", headers=_auth())
+        events = client.get("/lifecycle/events?limit=2", headers=_auth())
+    assert raw.status_code == 200
+    assert raw.json() == {"source": "lifecycle", "lines": ['{"id":1}', '{"id":2}']}
+    assert events.status_code == 200
+    assert events.json() == {"events": [{"id": 1}, {"id": 2}]}
+    assert path.read_bytes() == original
