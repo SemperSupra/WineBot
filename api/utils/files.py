@@ -1344,15 +1344,46 @@ def cleanup_old_sessions(
         return _cleanup_old_sessions_locked(root, max_sessions, ttl_days)
 
 
+def _session_handover_pending(path: str) -> bool:
+    """An intent or unfinished intent write requires recovery before retention."""
+    for name in ("session.transition.json", "session.transition.json.tmp"):
+        try:
+            os.lstat(os.path.join(path, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        else:
+            return True
+    return False
+
+
 def _cleanup_old_sessions_locked(
     root: str, max_sessions: int | None, ttl_days: int | None
 ) -> int:
     import shutil
 
+    # The pointer reader deliberately collapses missing/unreadable/empty into
+    # None. That is not proof that there is no active session. Do not delete
+    # anything until the active owner and pending recovery are unambiguous.
     current_session = read_session_dir()
-    current_path = os.path.realpath(current_session) if current_session else None
+    if not current_session or not os.path.isabs(current_session):
+        return 0
+    try:
+        current_path = os.path.realpath(current_session, strict=True)
+        if not os.path.isdir(current_path) or _session_handover_pending(current_path):
+            return 0
+        names = os.listdir(root)
+        # Include explicit IDs, and check the active path even outside root.
+        # A marker may be the only remaining durable reference to its peer.
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.isdir(path) and _session_handover_pending(path):
+                return 0
+    except OSError:
+        return 0
     sessions: list[dict[str, Any]] = []
-    for name in os.listdir(root):
+    for name in names:
         if not name.startswith("session-"):
             continue
         path = os.path.join(root, name)

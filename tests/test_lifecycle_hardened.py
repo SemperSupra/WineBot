@@ -354,3 +354,75 @@ def test_contended_session_reuse_refuses_before_mutation(tmp_path):
         assert files.ensure_session_dir(str(tmp_path)) == str(current)
     assert (current / "synthetic").read_bytes() == b"existing-session"
     assert (current / "logs").is_dir()
+
+
+
+@pytest.mark.parametrize("retention", [{"max_sessions": 0}, {"ttl_days": 0}])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "normal", "absent", "relative", "missing", "regular",
+        "active-marker", "retired-marker", "active-tmp", "explicit-id-marker",
+        "outside-active-marker", "dangling-marker", "marker-io-error",
+    ],
+)
+def test_retention_defers_uncertain_owner_or_pending_handover(tmp_path, retention, scenario):
+    from api.utils import files
+
+    root = tmp_path / "sessions"
+    root.mkdir()
+    active = root / "session-active"
+    retired = root / "session-retired"
+    for path in (active, retired):
+        path.mkdir()
+        (path / "data").write_bytes(path.name.encode())
+        os.utime(path, (1, 1))
+    pointer = str(active)
+    if scenario == "absent":
+        pointer = None
+    elif scenario == "relative":
+        pointer = "session-active"
+    elif scenario == "missing":
+        pointer = str(root / "missing")
+    elif scenario == "regular":
+        path = root / "not-directory"
+        path.write_text("file")
+        pointer = str(path)
+    elif scenario == "active-marker":
+        (active / "session.transition.json").write_text("{}")
+    elif scenario == "retired-marker":
+        (retired / "session.transition.json").write_text("{}")
+    elif scenario == "active-tmp":
+        (active / "session.transition.json.tmp").write_text("partial")
+    elif scenario == "explicit-id-marker":
+        path = root / "manual-id"
+        path.mkdir()
+        (path / "session.transition.json").write_text("{}")
+    elif scenario == "outside-active-marker":
+        path = tmp_path / "external"
+        path.mkdir()
+        (path / "session.transition.json").write_text("{}")
+        pointer = str(path)
+    elif scenario == "dangling-marker":
+        if os.name != "posix":
+            pytest.skip("Linux symlink witness")
+        (retired / "session.transition.json").symlink_to(root / "nonexistent")
+
+    real_lstat = os.lstat
+
+    def checked_lstat(path, *args, **kwargs):
+        if scenario == "marker-io-error" and str(path) == str(retired / "session.transition.json"):
+            raise PermissionError("synthetic marker stat refusal")
+        return real_lstat(path, *args, **kwargs)
+
+    with patch.object(files.config, "WINEBOT_SESSION_ROOT", str(root)), patch.object(
+        files, "read_session_dir", return_value=pointer
+    ), patch.object(os, "lstat", side_effect=checked_lstat):
+        result = files.cleanup_old_sessions(**retention)
+
+    assert result == (1 if scenario == "normal" else 0)
+    assert (active / "data").read_bytes() == b"session-active"
+    if scenario == "normal":
+        assert not retired.exists()
+    else:
+        assert (retired / "data").read_bytes() == b"session-retired"
