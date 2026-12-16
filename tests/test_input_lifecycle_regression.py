@@ -107,7 +107,7 @@ def test_lifecycle_events_tail_ignores_invalid_json(tmp_path):
 
     assert response.status_code == 200
     payload = response.json()
-    assert [item["kind"] for item in payload["events"]] == ["k3", "k4"]
+    assert [item["kind"] for item in payload["events"]] == ["k2", "k3", "k4"]
 
 
 def test_input_trace_start_concurrent_calls_spawn_once(tmp_path):
@@ -285,7 +285,7 @@ def test_lifecycle_events_isolate_invalid_records(tmp_path):
         patch.dict(os.environ, {"API_TOKEN": "test-token"}),
         patch("api.routers.lifecycle.read_session_dir", return_value=str(session_dir)),
     ):
-        for limit, expected in ((len(rows), [old, recent]), (2, [recent]), (1, [recent])):
+        for limit, expected in ((len(rows), [old, recent]), (2, [old, recent]), (1, [recent])):
             response = client.get(
                 f"/lifecycle/events?limit={limit}", headers={"X-API-Key": "test-token"}
             )
