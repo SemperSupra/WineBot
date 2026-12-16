@@ -14,6 +14,7 @@ pytest \
   tests/test_input_keyboard_conformance.py \
   tests/test_input_lifecycle_regression.py \
   tests/test_lifecycle_hardened.py \
+  tests/test_session_transaction.py \
   tests/test_profile_matrix.py \
   tests/test_policy.py \
   tests/test_process_timeout.py \
