@@ -29,8 +29,8 @@ from api.core.constants import (
 from api.core.session_context import set_current_session_dir
 from api.core.versioning import ARTIFACT_SCHEMA_VERSION, EVENT_SCHEMA_VERSION
 from api.utils.config import config
-from api.utils.session_transaction import session_transaction
 from api.utils.process import pid_running
+from api.utils.session_transaction import session_transaction
 
 fcntl: Any
 try:
