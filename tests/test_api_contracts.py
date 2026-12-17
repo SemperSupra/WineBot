@@ -6,9 +6,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from api.core.models import ControlPolicyMode, RecorderState
+from api.core.recorder_capture import RecorderCapture
 from api.server import app
 
 client = TestClient(app)
+_CAPTURE = RecorderCapture(1234, "fixture", 42, "capture-" + "0" * 32)
 
 
 def _auth():
@@ -36,8 +38,10 @@ def test_lifecycle_reset_workspace_starts_explorer_when_missing():
     mock_run.assert_called_once()
 
 
-def test_recording_pause_and_resume_contract():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+@patch("api.routers.recording.capture_phase", side_effect=["paused", "recording"])
+def test_recording_pause_and_resume_contract(mock_phase, mock_capture):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -70,8 +74,10 @@ def test_recording_pause_and_resume_contract():
     assert resume_body["converged"] is True
 
 
-def test_recording_resume_requested_contract():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+@patch("api.routers.recording.capture_phase", return_value="paused")
+def test_recording_resume_requested_contract(mock_phase, mock_capture):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -97,8 +103,9 @@ def test_recording_resume_requested_contract():
     assert body.get("recording_timeline_id", "").startswith("timeline-")
 
 
-def test_recording_stop_requested_contract():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+def test_recording_stop_requested_contract(mock_capture):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -122,8 +129,9 @@ def test_recording_stop_requested_contract():
     assert body.get("recording_timeline_id", "").startswith("timeline-")
 
 
-def test_recording_stop_timeout_returns_async_contract_without_long_grace():
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+@patch("api.routers.recording.current_capture", return_value=_CAPTURE)
+def test_recording_stop_timeout_returns_async_contract_without_long_grace(mock_capture):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value="/tmp/s1"):
             with patch("api.routers.recording.recorder_running", return_value=True):
                 with patch(
@@ -518,7 +526,7 @@ def test_recording_stop_returns_operation_id(tmp_path):
     session_dir.mkdir()
     (session_dir / "session.json").write_text("{}", encoding="utf-8")
 
-    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RECORD": "1"}):
+    with patch.dict(os.environ, {"API_TOKEN": "test-token", "WINEBOT_RUNTIME_MODE": "instrumented", "WINEBOT_RECORD": "1"}):
         with patch("api.routers.recording.read_session_dir", return_value=str(session_dir)):
             with patch("api.routers.recording.recorder_running", return_value=False):
                 response = client.post("/recording/stop", headers=_auth())
@@ -530,3 +538,94 @@ def test_recording_stop_returns_operation_id(tmp_path):
     assert body["result"] == "converged"
     assert body["converged"] is True
     assert body.get("operation_id")
+
+
+def test_lifecycle_log_snapshot_excludes_uncommitted_and_invalid_records(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "lifecycle.jsonl").write_bytes(
+        b'{"id":1}\n{"bad":1,"bad":2}\n\xff\n{"id":2}'
+    )
+    (logs / "api.log").write_bytes(b"ordinary raw text")
+    with patch.dict(os.environ, {"API_TOKEN": "test-token"}):
+        with patch("api.utils.files.read_session_dir", return_value=str(tmp_path)):
+            lifecycle_response = client.get("/logs/tail?source=lifecycle", headers=_auth())
+            raw_response = client.get("/logs/tail?source=api", headers=_auth())
+    assert lifecycle_response.status_code == 200
+    assert lifecycle_response.json() == {"source": "lifecycle", "lines": ['{"id":1}']}
+    assert raw_response.status_code == 200
+    assert raw_response.json() == {"source": "api", "lines": ["ordinary raw text"]}
+
+
+def test_lifecycle_follow_committed_bounds_and_generation(tmp_path):
+    from api.utils.files import LIFECYCLE_RECORD_MAX_BYTES, follow_lifecycle_file
+
+    path = tmp_path / "lifecycle.jsonl"
+    path.write_bytes(b'{"id":1}\n{"id":2}')
+
+    def append(payload):
+        with path.open("ab") as handle:
+            handle.write(payload)
+
+    async def exercise():
+        stream = follow_lifecycle_file(str(path), sleep_sec=0.001)
+        try:
+            task = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            append(b'\n{"id":3}')
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            append(b"\n")
+            assert await asyncio.wait_for(task, 2) == '{"id":3}'
+
+            task = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            append(b'{"bad":1,"bad":2}\n\xff\n' + b"a" * (LIFECYCLE_RECORD_MAX_BYTES + 1) + b'\n{"id":4}\n')
+            assert await asyncio.wait_for(task, 2) == '{"id":4}'
+
+            task = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            raw = b'{"v":"' + b"x" * (LIFECYCLE_RECORD_MAX_BYTES - 8) + b'"}'
+            append(raw)
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            append(b"\n")
+            assert (await asyncio.wait_for(task, 2)).encode() == raw
+
+            task = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            path.rename(path.with_suffix(".old"))
+            path.write_bytes(b'{"id":5}\n')
+            try:
+                await asyncio.wait_for(task, 2)
+            except StopAsyncIteration:
+                pass
+            else:
+                raise AssertionError("replacement was reported as continuous")
+        finally:
+            await stream.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_lifecycle_snapshot_limit_counts_valid_records(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    path = logs / "lifecycle.jsonl"
+    original = (
+        b'{"id":0}\n{"id":1}\n{"bad":1,"bad":2}\n'
+        b'\xff\n{"id":2}\n[]\n{"id":3}'
+    )
+    path.write_bytes(original)
+    with (
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+        patch("api.utils.files.read_session_dir", return_value=str(tmp_path)),
+        patch("api.routers.lifecycle.read_session_dir", return_value=str(tmp_path)),
+    ):
+        raw = client.get("/logs/tail?source=lifecycle&lines=2", headers=_auth())
+        events = client.get("/lifecycle/events?limit=2", headers=_auth())
+    assert raw.status_code == 200
+    assert raw.json() == {"source": "lifecycle", "lines": ['{"id":1}', '{"id":2}']}
+    assert events.status_code == 200
+    assert events.json() == {"events": [{"id": 1}, {"id": 2}]}
+    assert path.read_bytes() == original

@@ -216,6 +216,7 @@ validate_segment_artifacts() {
   python3 - <<'PY'
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -339,20 +340,30 @@ ass_text = ass_path.read_text()
 if "[Events]" not in ass_text or "Dialogue:" not in ass_text:
     fail("ASS file missing dialogue events")
 
-def ffprobe_json(path: Path) -> dict:
+def ffprobe_json(*options: str) -> dict:
     cmd = [
-        "ffprobe", "-v", "error", "-of", "json",
-        "-show_format", "-show_streams", str(path),
+        "ffprobe", "-v", "error", "-of", "json", "-protocol_whitelist", "file",
+        "-threads", "1", *options, str(video),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        fail(f"ffprobe failed for {path}: {proc.stderr.strip()}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        fail("ffprobe exceeded the 15-second limit")
+    except OSError:
+        fail("could not execute ffprobe")
+    # Matroska demux or frame decode errors can be logged even with a zero exit status.
+    if proc.returncode != 0 or proc.stderr.strip():
+        fail("ffprobe reported a container or decode error")
     try:
         return json.loads(proc.stdout)
-    except Exception as exc:
-        fail(f"invalid ffprobe JSON for {path}: {exc}")
+    except json.JSONDecodeError:
+        fail("invalid ffprobe JSON")
 
-probe = ffprobe_json(video)
+initial_video = video.lstat()
+if not stat.S_ISREG(initial_video.st_mode) or not 0 < initial_video.st_size <= 128 * 1024 * 1024:
+    fail("video must be a regular, nonempty file no larger than 128 MiB")
+
+probe = ffprobe_json("-show_entries", "stream=codec_type:format=duration:format_tags=WINEBOT_SESSION_ID")
 streams = probe.get("streams", [])
 format_info = probe.get("format", {})
 video_streams = [s for s in streams if s.get("codec_type") == "video"]
@@ -361,6 +372,27 @@ if not video_streams:
     fail("video stream missing from MKV")
 if len(subtitle_streams) < 2:
     fail("expected at least two subtitle streams (ASS+VTT)")
+
+frames = ffprobe_json(
+    "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=pts,width,height",
+).get("frames", [])
+if len(frames) < 2:
+    fail("expected at least two decoded video frames")
+
+previous_pts = None
+for frame in frames:
+    pts = frame.get("pts")
+    if not isinstance(pts, int) or (previous_pts is not None and pts <= previous_pts):
+        fail("decoded frame presentation timestamps must strictly increase")
+    if f"{frame.get('width')}x{frame.get('height')}" != segment_manifest["resolution"]:
+        fail("decoded frame dimensions differ from the segment manifest")
+    previous_pts = pts
+
+final_video = video.lstat()
+if (final_video.st_dev, final_video.st_ino, final_video.st_size, final_video.st_mtime_ns) != (
+    initial_video.st_dev, initial_video.st_ino, initial_video.st_size, initial_video.st_mtime_ns
+):
+    fail("finalized video changed during validation")
 
 duration_s = float(format_info.get("duration", 0.0) or 0.0)
 if duration_s <= 0.5:
@@ -389,7 +421,8 @@ for marker in markers:
     if abs(cue_times[0] - event_times[0]) > marker_tolerance_ms:
         fail(f"marker timing misalignment for {marker}: event={event_times[0]} cue={cue_times[0]}")
 
-print(f"recording-artifact-validate: OK segment={segment} duration_ms={duration_ms} events={len(events)} cues={len(cue_starts)}")
+print(f"recording-artifact-validate: OK segment={segment} duration_ms={duration_ms} "
+      f"decoded_frames={len(frames)} events={len(events)} cues={len(cue_starts)}")
 PY
 }
 

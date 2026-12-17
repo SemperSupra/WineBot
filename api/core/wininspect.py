@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from api.core import runtime_modes
 from api.utils.files import read_session_dir
 from api.utils.process import find_processes, manage_process
 
@@ -67,7 +68,7 @@ class WinInspectRPCError(WinInspectError):
 
 
 def enabled() -> bool:
-    return (os.getenv("WINEBOT_WININSPECT_ENABLED", "1").strip().lower()) in {
+    return runtime_modes.instrumented() and (os.getenv("WINEBOT_WININSPECT_ENABLED", "1").strip().lower()) in {
         "1",
         "true",
         "yes",
@@ -266,9 +267,12 @@ def _read_frame(sock: socket.socket) -> dict[str, Any]:
         raise WinInspectError(f"WinInspect frame too large: {length}")
     payload = _recv_exact(sock, length)
     try:
-        return json.loads(payload.decode("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise WinInspectError(f"invalid WinInspect JSON frame: {exc}") from exc
+        value = json.loads(payload.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise WinInspectError("invalid WinInspect JSON frame") from exc
+    if not isinstance(value, dict):
+        raise WinInspectError("invalid WinInspect object frame")
+    return value
 
 
 def _write_frame(sock: socket.socket, payload: dict[str, Any]) -> None:
@@ -278,14 +282,56 @@ def _write_frame(sock: socket.socket, payload: dict[str, Any]) -> None:
     sock.sendall(struct.pack("!I", len(data)) + data)
 
 
-def request(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+def provider_status() -> dict[str, Any]:
+    """Probe an existing listener without starting a provider or sending RPC.
+
+    A compatible hello is only wire compatibility, not authenticated identity,
+    functional qualification, or proof of event delivery. Raw provider names,
+    paths, identity and error strings never enter this discovery result.
+    """
+    active = enabled()
+    present = installed()
+    result = {
+        "enabled": active,
+        "installed": present,
+        "running": None,
+        "state": "disabled" if not active else "not-installed",
+        "required_protocol": WININSPECT_PROTOCOL_VERSION,
+        "wire_compatible": False,
+        "authenticated_identity": False,
+        "event_delivery": "unverified",
+    }
+    if not active or not present:
+        return result
+    state = ensure_daemon(start=False)
+    if not state.get("running"):
+        result["state"] = "stopped"
+        return result
+    result["running"] = True
+    try:
+        with socket.create_connection((host(), port()), timeout=timeout_seconds()) as sock:
+            sock.settimeout(timeout_seconds())
+            hello = _read_frame(sock)
+        compatible = (hello.get("type") == "hello"
+                      and hello.get("version") == WININSPECT_PROTOCOL_VERSION)
+        result["state"] = "wire-compatible" if compatible else "incompatible"
+        result["wire_compatible"] = compatible
+    except (OSError, WinInspectError):
+        result["state"] = "unavailable"
+    return result
+
+
+def request(method: str, params: dict[str, Any] | None = None,
+            *, start: bool = True) -> dict[str, Any]:
     if method not in READ_ONLY_METHODS and method not in MUTATION_METHODS:
         raise WinInspectError(f"WinInspect method is not allowed by WineBot: {method}")
     # Deny a caller-supplied protocol override before process or socket effects.
     if params is not None and "protocol_version" in params:
         if params["protocol_version"] != WININSPECT_PROTOCOL_VERSION:
             raise WinInspectError("WinInspect request protocol mismatch")
-    state = ensure_daemon(start=True)
+    if not enabled():
+        raise WinInspectError("WinInspect is disabled in this runtime mode")
+    state = ensure_daemon(start=start)
     if not state.get("running"):
         raise WinInspectError(str(state.get("error") or "WinInspect daemon is not running"))
 
@@ -339,8 +385,8 @@ def request(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]
     }
 
 
-def capabilities() -> dict[str, Any]:
-    return request("daemon.capabilities")["result"]
+def capabilities(*, start: bool = True) -> dict[str, Any]:
+    return request("daemon.capabilities", start=start)["result"]
 
 
 MAX_OBSERVER_SEQUENCE = (1 << 53) - 1
@@ -363,9 +409,10 @@ def _observer_sequence(value: Any) -> int:
     return int(value)
 
 
-def observer_capabilities() -> dict[str, Any]:
+def observer_capabilities(*, start: bool = True) -> dict[str, Any]:
     """Discover opt-in source availability; registration is not delivery proof."""
-    result = request("observer.capabilities")["result"]
+    result = (request("observer.capabilities") if start else
+              request("observer.capabilities", start=False))["result"]
     if not isinstance(result, dict) or result.get("contract") != OBSERVER_READ_CONTRACT:
         raise WinInspectError("WinInspect observer response contract mismatch")
     if result.get("actuation_authority") is not False:
@@ -431,7 +478,7 @@ def observer_poll(stream: str, after_sequence: int,
                 or item.get("source") != "win32.setwineventhook"
                 or item.get("status") != "observed"
                 or not isinstance(kind, str) or kind not in OBSERVER_EVENT_KINDS
-                or not last < seq <= next_sequence):
+                or seq != last + 1 or seq > next_sequence):
             raise WinInspectError("WinInspect observer response contract mismatch")
         last = seq
         canonical.append({
@@ -439,7 +486,7 @@ def observer_poll(stream: str, after_sequence: int,
             "source": "win32.setwineventhook", "sequence": seq,
             "status": "observed", "kind": kind,
         })
-    if events and last != next_sequence:
+    if last != next_sequence:
         raise WinInspectError("WinInspect observer response contract mismatch")
     return {
         "contract": OBSERVER_READ_CONTRACT,
@@ -448,25 +495,25 @@ def observer_poll(stream: str, after_sequence: int,
     }
 
 
-def health() -> dict[str, Any]:
-    return request("daemon.health")["result"]
+def health(*, start: bool = True) -> dict[str, Any]:
+    return request("daemon.health", start=start)["result"]
 
 
-def status() -> dict[str, Any]:
-    return request("daemon.status")["result"]
+def status(*, start: bool = True) -> dict[str, Any]:
+    return request("daemon.status", start=start)["result"]
 
 
 def screen_info() -> dict[str, Any]:
     return request("screen.desktopInfo")["result"]
 
 
-def list_top_windows() -> list[dict[str, Any]]:
-    result = request("window.listTop")["result"]
+def list_top_windows(*, start: bool = True) -> list[dict[str, Any]]:
+    result = request("window.listTop", start=start)["result"]
     return result if isinstance(result, list) else []
 
 
-def window_info(hwnd: str) -> dict[str, Any]:
-    result = request("window.getInfo", {"hwnd": hwnd})["result"]
+def window_info(hwnd: str, *, start: bool = True) -> dict[str, Any]:
+    result = request("window.getInfo", {"hwnd": hwnd}, start=start)["result"]
     return result if isinstance(result, dict) else {"hwnd": hwnd, "raw": result}
 
 

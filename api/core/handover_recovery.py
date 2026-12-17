@@ -65,6 +65,11 @@ def _remove_durable(session: Path) -> None:
             os.close(directory_fd)
 
 
+def active_handover_operation_id(session_dir: str) -> str | None:
+    marker = _marker(Path(session_dir).resolve(strict=True))
+    return marker["extra"]["operation_id"] if marker else None
+
+
 def reconcile_active_handover(session_dir: str, profile_link: str) -> str:
     """Converge interrupted ownership to the active pointer, fail closed.
 

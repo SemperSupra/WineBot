@@ -14,6 +14,7 @@ pytest \
   tests/test_input_keyboard_conformance.py \
   tests/test_input_lifecycle_regression.py \
   tests/test_lifecycle_hardened.py \
+  tests/test_session_transaction.py \
   tests/test_profile_matrix.py \
   tests/test_policy.py \
   tests/test_process_timeout.py \
@@ -31,11 +32,20 @@ pytest \
   tests/test_ci_public_conformance_summary.py \
   tests/test_ci_unit_isolation.py \
   tests/test_winepath_startup_retry.py \
+  tests/test_runtime_modes.py \
+  tests/test_observation_api.py \
+  tests/test_wininspect.py \
   tests/test_wininspect_error_redaction.py \
   tests/test_wininspect_observer_contract.py \
   tests/test_ci_vnext_evidence.py \
   tests/test_lifecycle_cancel_window.py \
+  tests/test_operation_eventing.py \
+  tests/test_workload_cli.py \
+  tests/test_download_tool.py \
   tests/test_health_system_memory.py \
+  tests/test_health_network_observation.py \
+  tests/test_candidate_resource_probe.py \
+  tests/test_disposable_launcher.py \
   tests/test_disposable_layer_contract.py \
   tests/test_layered_volume_preflight.py \
   tests/test_mvp_control_safety.py \

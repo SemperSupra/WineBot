@@ -2,15 +2,16 @@
 # NOTE: opencv-python-headless + pytesseract moved to winebot-cv sidecar
 # (docker/Dockerfile.cv-analyzer). The main image retains Pillow for
 # screenshot/resize operations via /automation/screenshot.
-fastapi==0.129.0
+fastapi==0.165.0
+starlette==1.10.0
 uvicorn==0.41.0
-python-multipart==0.0.22
+python-multipart==0.0.34
 httpx==0.28.1
 websockify==0.12.0
-cryptography==46.0.5
+cryptography==50.0.2
 Deprecated==1.2.18
-anyio==4.12.1
+anyio==4.16.0
 pydantic==2.12.5
-Pillow==12.0.0
+Pillow==13.0.0
 keyring==25.6.0
 zeroconf==0.148.0

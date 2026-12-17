@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       base_version:
-        description: Base image version tag (e.g. base-2026-05-04)
+        description: Base image version tag (e.g. base-2026-11-28-wine11)
         required: true
       update_base_stable:
         description: Also move base-stable tag
@@ -78,7 +78,7 @@ jobs:
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
             -v "${GITHUB_WORKSPACE}/.cache/trivy:/root/.cache/trivy" \
-            aquasec/trivy:0.65.0 image \
+            ghcr.io/aquasecurity/trivy@sha256:16f1ee8462d0ba07dd69239150d60ba7b591c55e02dfc33a3fc19710b861d180 image \
             --scanners vuln \
             --format table \
             --exit-code 1 \

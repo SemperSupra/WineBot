@@ -30,10 +30,18 @@ jobs:
         run: |
           python3 - <<'PY'
           import runpy
+          import sys
+          if sys.flags.optimize:
+              raise RuntimeError("Assertions must be enabled")
           tests=runpy.run_path("tests/test_visual_profile_cli.py")
-          for name in sorted(tests):
-              if name.startswith("test_"):
-                  tests[name]()
-          print("VISUAL_PROFILE_SYNTHETIC_CASES=9")
+          names=sorted(name for name in tests if name.startswith("test_"))
+          if not names:
+              raise RuntimeError("No visual profile tests discovered")
+          for name in names:
+              if not callable(tests[name]):
+                  raise RuntimeError(f"Non-callable test: {name}")
+              tests[name]()
+          print(f"VISUAL_PROFILE_SYNTHETIC_CASES={len(names)}")
+          print(f"VISUAL_PROFILE_TEST_FUNCTIONS={len(names)}")
           print("VISUAL_PROFILE_AUTHORITY_MODIFICATION=false")
           PY

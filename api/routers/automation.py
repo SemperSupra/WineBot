@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import os
 import re
 import shutil
@@ -18,6 +20,12 @@ from api.core.models import (
     InspectWindowModel,
     KeyModel,
     PythonScriptModel,
+)
+from api.core.operations import (
+    current_operation_id,
+    fail_operation,
+    operation_step,
+    watch_detached_operation,
 )
 from api.core.telemetry import emit_operation_timing
 from api.utils.config import config
@@ -52,6 +60,21 @@ def _require_active_session() -> str:
             detail="No active session. Resume or create a session before running automation.",
         )
     return session_dir
+
+
+async def _run_tracked_command(cmd: list[str], timeout: int):
+    await operation_step("execute_command", 30, event="dispatched")
+    task = asyncio.create_task(asyncio.to_thread(safe_command, cmd, timeout=timeout))
+    try:
+        result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await task
+        raise
+    await operation_step("process_exit", 90, event="reconciliation_started")
+    if not result.get("ok") and (op_id := current_operation_id()):
+        await fail_operation(op_id, error="Command failed", result={"exit_code": result.get("exit_code")})
+    return result
 
 
 @router.post("/apps/run")
@@ -99,11 +122,14 @@ async def run_app(data: AppRunModel):
         cmd.extend(shlex.split(data.args))
 
     if data.detach:
+        await operation_step("start_process", 30, event="dispatched")
         proc = subprocess.Popen(cmd, start_new_session=True)
         try:
             manage_process(proc)
         except ProcessCapacityError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
+        await watch_detached_operation(proc)
+        await operation_step("wait_for_process_exit", 50)
         session_dir = read_session_dir()
         emit_operation_timing(
             session_dir,
@@ -119,7 +145,7 @@ async def run_app(data: AppRunModel):
         )
         return {"status": "detached", "pid": proc.pid}
 
-    result = safe_command(cmd, timeout=config.WINEBOT_TIMEOUT_AUTOMATION_APP_RUN_SECONDS)
+    result = await _run_tracked_command(cmd, config.WINEBOT_TIMEOUT_AUTOMATION_APP_RUN_SECONDS)
     session_dir = read_session_dir()
     if not result["ok"]:
         emit_operation_timing(
@@ -358,7 +384,7 @@ async def run_ahk(data: AHKModel):
         f.write(data.script)
 
     cmd = ["ahk", to_wine_path(script_path)]
-    result = safe_command(cmd, timeout=config.WINEBOT_TIMEOUT_AUTOMATION_SCRIPT_SECONDS)
+    result = await _run_tracked_command(cmd, config.WINEBOT_TIMEOUT_AUTOMATION_SCRIPT_SECONDS)
     emit_operation_timing(
         session_dir,
         feature="automation",
@@ -397,7 +423,7 @@ async def run_autoit(data: AutoItModel):
         f.write(data.script)
 
     cmd = ["autoit", to_wine_path(script_path)]
-    result = safe_command(cmd, timeout=config.WINEBOT_TIMEOUT_AUTOMATION_SCRIPT_SECONDS)
+    result = await _run_tracked_command(cmd, config.WINEBOT_TIMEOUT_AUTOMATION_SCRIPT_SECONDS)
     emit_operation_timing(
         session_dir,
         feature="automation",
@@ -436,7 +462,7 @@ async def run_python(data: PythonScriptModel):
         f.write(data.script)
 
     cmd = ["python3", script_path]
-    result = safe_command(cmd, timeout=config.WINEBOT_TIMEOUT_AUTOMATION_SCRIPT_SECONDS)
+    result = await _run_tracked_command(cmd, config.WINEBOT_TIMEOUT_AUTOMATION_SCRIPT_SECONDS)
     emit_operation_timing(
         session_dir,
         feature="automation",

@@ -41,6 +41,9 @@ jobs:
       - name: Containerized Unit Tests (runtime-independent)
         run: docker compose -f compose/docker-compose.yml --profile test --profile interactive run --rm --no-deps test-runner scripts/ci/test.sh
 
+      - name: Build pinned Wine 11 runtime dependency
+        run: bash scripts/ci/build-wine11-base.sh
+
       - name: Start interactive dependency for browser E2E
         id: start-e2e-runtime
         run: docker compose -f compose/docker-compose.yml --profile interactive up --detach --wait --wait-timeout 150 winebot-interactive
@@ -92,6 +95,10 @@ jobs:
       - name: Install conformance test deps
         run: |
           pip install -r contracts/tests/conformance/requirements.txt
+
+      - name: Build pinned Wine 11 runtime dependency
+        working-directory: winebot
+        run: bash scripts/ci/build-wine11-base.sh
 
       - name: Build image
         run: |

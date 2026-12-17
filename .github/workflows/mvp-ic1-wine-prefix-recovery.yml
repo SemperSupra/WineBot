@@ -19,14 +19,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Provision distribution Wine under disposable public runner
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends wine wine64 xvfb xauth
-          command -v wineboot
-          command -v wineserver
+      - name: Build pinned Wine 11 fixture runtime
+        run: bash scripts/ci/build-wine11-base.sh
       - name: Preflight script syntax and refusal bounds
         run: |
           bash -n scripts/ci/qualify-mvp-wine-prefix-recovery.sh
@@ -37,7 +31,18 @@ jobs:
           echo 'MVP_PREFIX_RECOVERY stage=source_guard_pass'
       - name: Archive and restore actual quiesced synthetic Wine prefix
         timeout-minutes: 14
-        run: bash scripts/ci/qualify-mvp-wine-prefix-recovery.sh
+        run: |
+          work="$(mktemp -d)"
+          trap 'sudo rm -rf -- "$work"' EXIT
+          mkdir -p "$work/home"
+          chmod 0777 "$work" "$work/home"
+          docker run --rm -i --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 1000:1000 \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -v "$work:/work" -e HOME=/work/home -e RUNNER_TEMP=/work \
+            -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_RUN_ID \
+            --entrypoint /bin/bash "$BASE_IMAGE" -s \
+            < scripts/ci/qualify-mvp-wine-prefix-recovery.sh
       - name: Record only bounded result
         if: success()
-        run: echo 'MVP_PREFIX_RECOVERY stage=qualified_distro_wine'
+        run: echo 'MVP_PREFIX_RECOVERY stage=qualified_wine11'

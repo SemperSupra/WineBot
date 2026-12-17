@@ -3,6 +3,7 @@ import contextlib
 import datetime
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -10,6 +11,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -28,6 +30,7 @@ from api.core.session_context import set_current_session_dir
 from api.core.versioning import ARTIFACT_SCHEMA_VERSION, EVENT_SCHEMA_VERSION
 from api.utils.config import config
 from api.utils.process import pid_running
+from api.utils.session_transaction import is_startup_stage, session_transaction
 
 fcntl: Any
 try:
@@ -150,6 +153,72 @@ def performance_metrics_log_path(session_dir: str) -> str:
     return os.path.join(session_dir, "logs", "perf_metrics.jsonl")
 
 
+LIFECYCLE_RECORD_MAX_BYTES: Final[int] = 64 * 1024
+LIFECYCLE_TAIL_MAX_BYTES: Final[int] = 1024 * 1024
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def decode_lifecycle_record(line: bytes) -> dict[str, Any]:
+    if len(line) > LIFECYCLE_RECORD_MAX_BYTES:
+        raise ValueError("oversized lifecycle record")
+    event = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_json_fields)
+    if not isinstance(event, dict):
+        raise ValueError("non-object lifecycle record")
+    json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return event
+
+
+def read_lifecycle_tail(path: str, limit: int) -> list[bytes]:
+    """Return recent valid committed records, within the byte budget plus one boundary byte."""
+    if limit < 1:
+        return []
+    with open(path, "rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        start = max(0, size - LIFECYCLE_TAIL_MAX_BYTES)
+        witness = int(start > 0)
+        handle.seek(start - witness)
+        raw = handle.read(size - start + witness)
+    if len(raw) != size - start + witness:
+        logging.getLogger("winebot").warning("Lifecycle journal changed during tail read")
+        return []
+    data = raw[witness:]
+    if witness and raw[:1] != b"\n":
+        # Only discard a fragment when the preceding byte is not a delimiter.
+        _, separator, data = data.partition(b"\n")
+        if not separator:
+            logging.getLogger("winebot").warning("Lifecycle journal tail budget exhausted")
+            return []
+    parts = data.split(b"\n")
+    if parts[-1].strip():
+        logging.getLogger("winebot").warning("Lifecycle journal has incomplete trailing record")
+    lines: list[bytes] = []
+    rejected = 0
+    for line in reversed(parts[:-1]):
+        if not line.strip():
+            continue
+        try:
+            decode_lifecycle_record(line)
+        except (ValueError, RecursionError):
+            rejected += 1
+            continue
+        lines.append(line)
+        if len(lines) == limit:
+            break
+    if rejected:
+        logging.getLogger("winebot").warning("Lifecycle journal rejected records: %d", rejected)
+    if start and len(lines) < limit:
+        logging.getLogger("winebot").warning("Lifecycle journal tail budget exhausted")
+    return lines[::-1]
+
+
 def append_lifecycle_event(
     session_dir: str | None,
     kind: str,
@@ -171,11 +240,16 @@ def append_lifecycle_event(
     if extra:
         event["extra"] = extra
     try:
+        from api.core.operations import operation_correlation
+
+        event.update(operation_correlation())
+        record = json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        decode_lifecycle_record(record)
         os.makedirs(os.path.join(session_dir, "logs"), exist_ok=True)
-        with open(lifecycle_log_path(session_dir), "a") as f:
-            f.write(json.dumps(event) + "\n")
+        with open(lifecycle_log_path(session_dir), "ab") as f:
+            f.write(record + b"\n")
     except Exception:
-        pass
+        logging.getLogger("winebot").warning("Lifecycle journal append failed")
 
 
 def input_trace_log_path(session_dir: str) -> str:
@@ -361,14 +435,20 @@ def resolve_session_dir(
     session_root: str | None,
 ) -> str:
     if session_dir:
-        return validate_path(session_dir)
+        resolved = validate_path(session_dir)
+        if is_startup_stage(Path(session_dir)) or is_startup_stage(Path(resolved)):
+            raise ValueError("Startup stage is not a session")
+        return resolved
     if not session_id:
         raise Exception("Provide session_id or session_dir")
     if "/" in session_id or os.path.sep in session_id or ".." in session_id:
         raise Exception("Invalid session_id")
     root = session_root or config.WINEBOT_SESSION_ROOT
     safe_root = validate_path(root)
-    return os.path.join(safe_root, session_id)
+    selected = os.path.join(safe_root, session_id)
+    if is_startup_stage(Path(selected)) or is_startup_stage(Path(selected).resolve()):
+        raise ValueError("Startup stage is not a session")
+    return selected
 
 
 def ensure_session_subdirs(session_dir: str) -> None:
@@ -900,7 +980,29 @@ def read_session_control_mode(session_dir: str) -> str:
     return get_session_control_mode_default()
 
 
-def ensure_session_dir(session_root: str | None = None) -> str | None:
+def session_transaction_fence() -> contextlib.AbstractContextManager[bool]:
+    return session_transaction(Path(SESSION_FILE))
+
+
+@contextlib.contextmanager
+def _session_root_fence(root: str) -> Iterator[bool]:
+    """Cooperative creation/retention fence on the stable Linux root inode."""
+    if os.name != "posix":  # Windows host tests only; no native fence claim.
+        yield True
+        return
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _reuse_session_dir() -> str | None:
     session_dir = read_session_dir()
     if not isinstance(session_dir, str) or not session_dir:
         session_dir = None
@@ -916,19 +1018,37 @@ def ensure_session_dir(session_root: str | None = None) -> str | None:
             session_dir = None
         else:
             return session_dir
-    if session_dir is None:
-        pass
+    return None
+
+
+def ensure_session_dir(session_root: str | None = None) -> str | None:
     root = session_root or config.WINEBOT_SESSION_ROOT
     safe_root = validate_path(root)
-    os.makedirs(safe_root, exist_ok=True)
-    import uuid
+    with session_transaction_fence() as transaction:
+        if not transaction:
+            raise BlockingIOError("Session transaction busy; creation refused")
+        os.makedirs(safe_root, exist_ok=True)
+        with _session_root_fence(safe_root) as acquired:
+            if not acquired:
+                raise BlockingIOError("Session root busy; creation refused")
+            current = read_session_dir()
+            if current and _session_handover_pending(current):
+                raise RuntimeError("Pending handover requires reconciliation")
+            if (session_dir := _reuse_session_dir()) is not None:
+                return session_dir
+            return _create_session_dir_locked(safe_root)
 
+
+def _create_session_dir_locked(safe_root: str) -> str:
     session_id = f"session-{int(time.time())}-{uuid.uuid4().hex[:6]}"
     session_dir = os.path.join(safe_root, session_id)
     temp_dir = f"{session_dir}.tmp"
 
+    # Never adopt or remove an existing explicit session or abandoned stage.
+    if os.path.lexists(session_dir):
+        raise FileExistsError("Generated session destination already exists")
+    os.mkdir(temp_dir)
     try:
-        os.makedirs(temp_dir, exist_ok=True)
         # Initialize structure in temp dir
         ensure_session_subdirs(temp_dir)
         write_session_manifest(temp_dir, session_id)
@@ -1156,27 +1276,138 @@ async def follow_file(path: str, sleep_sec: float = 0.5):
             yield line.rstrip("\n")
 
 
+def read_committed_lifecycle_lines(path: str, limit: int) -> list[str]:
+    """Return bounded, validated lifecycle text without inventing delimiters."""
+    lines = []
+    rejected = 0
+    for raw in read_lifecycle_tail(path, limit):
+        try:
+            decode_lifecycle_record(raw)
+            lines.append(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            rejected += 1
+    if rejected:
+        logging.getLogger("winebot").warning("Rejected %d lifecycle journal records", rejected)
+    return lines
+
+
+async def follow_lifecycle_file(path: str, sleep_sec: float = 0.5):
+    """Follow only complete, bounded lifecycle records in the opened generation."""
+    logger = logging.getLogger("winebot")
+    try:
+        with open(path, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            offset = handle.seek(0, os.SEEK_END)
+            discard = False
+            if offset:
+                handle.seek(offset - 1)
+                discard = handle.read(1) != b"\n"
+            pending = bytearray()
+            warned = False
+            while True:
+                current = os.stat(path)
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino) or current.st_size < handle.tell():
+                    logger.warning("Lifecycle journal generation changed; follow ended")
+                    return
+                chunk = handle.readline(LIFECYCLE_RECORD_MAX_BYTES + 1)
+                if not chunk:
+                    await asyncio.sleep(sleep_sec)
+                    continue
+                committed = chunk.endswith(b"\n")
+                payload = chunk[:-1] if committed else chunk
+                if not discard:
+                    if len(pending) + len(payload) > LIFECYCLE_RECORD_MAX_BYTES:
+                        discard = True
+                        pending.clear()
+                        if not warned:
+                            logger.warning("Rejected lifecycle journal record during follow")
+                            warned = True
+                    else:
+                        pending.extend(payload)
+                if committed:
+                    if not discard:
+                        try:
+                            decode_lifecycle_record(bytes(pending))
+                            line = pending.decode("utf-8")
+                        except (ValueError, RecursionError):
+                            if not warned:
+                                logger.warning("Rejected lifecycle journal record during follow")
+                                warned = True
+                        else:
+                            current = os.stat(path)
+                            if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino) or current.st_size < handle.tell():
+                                logger.warning("Lifecycle journal generation changed; follow ended")
+                                return
+                            yield line
+                    discard = False
+                    pending.clear()
+                await asyncio.sleep(0)
+    except OSError:
+        logger.warning("Lifecycle journal unavailable; follow ended")
+
+
 def cleanup_old_sessions(
     max_sessions: int | None = None, ttl_days: int | None = None
 ) -> int:
-    """Delete old sessions based on count and/or age."""
-    import shutil
-
-    root = config.WINEBOT_SESSION_ROOT
+    """Delete old sessions by count/age, deferring on creation contention."""
+    root = os.path.realpath(config.WINEBOT_SESSION_ROOT)
     if not os.path.isdir(root):
         return 0
+    with session_transaction_fence() as transaction:
+        if not transaction:
+            return 0
+        with _session_root_fence(root) as acquired:
+            if not acquired:
+                return 0
+            return _cleanup_old_sessions_locked(root, max_sessions, ttl_days)
 
+
+def _session_handover_pending(path: str) -> bool:
+    """An intent or unfinished intent write requires recovery before retention."""
+    for name in ("session.transition.json", "session.transition.json.tmp"):
+        try:
+            os.lstat(os.path.join(path, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        else:
+            return True
+    return False
+
+
+def _cleanup_old_sessions_locked(
+    root: str, max_sessions: int | None, ttl_days: int | None
+) -> int:
+    import shutil
+
+    # The pointer reader deliberately collapses missing/unreadable/empty into
+    # None. That is not proof that there is no active session. Do not delete
+    # anything until the active owner and pending recovery are unambiguous.
     current_session = read_session_dir()
+    if not current_session or not os.path.isabs(current_session):
+        return 0
+    try:
+        current_path = os.path.realpath(current_session, strict=True)
+        if not os.path.isdir(current_path) or _session_handover_pending(current_path):
+            return 0
+        names = os.listdir(root)
+        # Include explicit IDs, and check the active path even outside root.
+        # A marker may be the only remaining durable reference to its peer.
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.isdir(path) and _session_handover_pending(path):
+                return 0
+    except OSError:
+        return 0
     sessions: list[dict[str, Any]] = []
-    for name in os.listdir(root):
+    for name in names:
         if not name.startswith("session-"):
             continue
         path = os.path.join(root, name)
         if not os.path.isdir(path):
             continue
-        if current_session and os.path.abspath(path) == os.path.abspath(
-            current_session
-        ):
+        if current_path and os.path.realpath(path) == current_path:
             continue
         sessions.append({"path": path, "mtime": os.path.getmtime(path)})
 

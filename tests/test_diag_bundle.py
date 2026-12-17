@@ -7,7 +7,7 @@ from pathlib import Path
 
 def _extract_bundle(bundle_path: Path, out_dir: Path) -> Path:
     with tarfile.open(bundle_path, "r:gz") as tf:
-        tf.extractall(out_dir)
+        tf.extractall(out_dir, filter="data")
     return out_dir / "support-bundle"
 
 

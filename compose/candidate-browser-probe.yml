@@ -1,0 +1,17 @@
+# Qualification only: observe the disposable candidate's published loopback ports
+# with the prebuilt test-runner. The candidate's network remains internal.
+# Use together with compose/docker-compose.yml and run --no-deps; do not pass the
+# disposable runtime's project name (the test-runner was built in the base project).
+services:
+  test-runner:
+    network_mode: host
+    environment:
+      API_URL: http://127.0.0.1:${WINEBOT_API_PORT:-8000}
+      WINEBOT_API_PORT: ${WINEBOT_API_PORT:-8000}
+      WINEBOT_VIEWER_PORT: ${WINEBOT_VIEWER_PORT:-6080}
+      WINEBOT_API_READONLY_TOKEN: ${WINEBOT_API_READONLY_TOKEN:?Set the synthetic candidate observer token}
+      WINEBOT_VNC_PASSWORD: ${WINEBOT_VNC_PASSWORD:?Set the synthetic candidate VNC password}
+      WINEBOT_RUNTIME_MODE: ${WINEBOT_RUNTIME_MODE:?Set the candidate mode}
+      CANDIDATE_SOURCE_SHA: ${CANDIDATE_SOURCE_SHA:?Set the exact candidate source revision}
+    volumes:
+      - ../artifacts:/output

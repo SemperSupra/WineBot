@@ -1,8 +1,73 @@
 import json
+import os
+import signal
+import subprocess
+import sys
 import unittest
+from types import SimpleNamespace
+
+import pytest
 
 from automation.recorder.models import Event, SessionManifest
 from automation.recorder.subtitles import SubtitleGenerator
+
+
+def test_capture_diagnostics_share_work_id_and_respect_verbosity(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    from automation.recorder.__main__ import capture_event_writer, config
+
+    monkeypatch.setenv("WINEBOT_WORK_ID", "dispatch-recording-42")
+    monkeypatch.setenv("WINEBOT_CAPTURE_OPERATION_ID", "op-000000000001")
+    monkeypatch.setattr(config, "WINEBOT_OPERATION_EVENT_LEVEL", "standard")
+    manifest = SessionManifest(
+        session_id="session-1", recording_timeline_id="timeline-1", start_time_epoch=1,
+        start_time_iso="2026-01-01T00:00:00Z", hostname="fixture", display=":99",
+        resolution="640x480", fps=5, git_sha=None,
+    )
+    emit = capture_event_writer(str(tmp_path), manifest, 1)
+    emit("heartbeat", "capture")
+    monkeypatch.setattr(config, "WINEBOT_OPERATION_EVENT_LEVEL", "summary")
+    emit("heartbeat", "paused")
+    emit("reconciled", "finalize_capture")
+    events = [json.loads(line) for line in (tmp_path / "logs/recorder-events.jsonl").read_text().splitlines()]
+    assert [entry["event"] for entry in events] == ["heartbeat", "reconciled"]
+    assert {entry["work_id"] for entry in events} == {"dispatch-recording-42"}
+    assert {entry["operation_id"] for entry in events} == {"op-000000000001"}
+    assert len({entry["capture_id"] for entry in events}) == 1
+
+
+def test_targeted_stop_dispatches_without_forcing_or_recovering(tmp_path, monkeypatch):
+    pytest.importorskip("fcntl")
+    from automation.recorder import __main__ as recorder
+
+    def signal_capture(session_dir, target, signum):
+        assert (session_dir, target, signum) == (str(tmp_path), "admitted-capture", signal.SIGTERM)
+        signals.append(signum)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A targeted dispatch must not wait, force a stop, or recover shared files")
+
+    signals = []
+    monkeypatch.setattr(recorder, "signal_capture", signal_capture)
+    monkeypatch.setattr(recorder, "attempt_recover_finalize", forbidden)
+    monkeypatch.setattr(recorder.time, "sleep", forbidden)
+    recorder.cmd_stop(SimpleNamespace(session_dir=str(tmp_path), expected_recorder="admitted-capture"))
+    assert signals == [signal.SIGTERM]
+
+
+def test_nonregular_capture_receipt_does_not_block_operation_observation(tmp_path):
+    pytest.importorskip("fcntl")
+    os.mkfifo(tmp_path / "recorder.capture.json")
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; from api.core.recorder_capture import published_capture; "
+            "assert published_capture(sys.argv[1]) is None",
+            str(tmp_path),
+        ],
+        check=True,
+        timeout=4,
+    )
 
 
 class TestRecorderModels(unittest.TestCase):

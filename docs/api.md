@@ -37,7 +37,7 @@ Examples:
 - `scripts/winebotctl lifecycle shutdown --yes`
 - `scripts/winebotctl input trace start --layer windows`
 
-Idempotent mode is supported (see `--idempotent` / `--no-idempotent`) so repeat invocations can safely reuse the same response when desired.
+For uncorrelated commands, `--idempotent` allows the CLI to reuse a cached response. An explicit `WINEBOT_WORK_ID` makes the CLI submit the request to the API even if a similar command was previously cached. See [operation diagnostics](log-correlation.md#operation-diagnostics) for resolving ambiguous submissions.
 
 ## Versioning and Compatibility
 
@@ -70,6 +70,8 @@ WineBot publishes explicit API and artifact/event schema versions.
 | GET | `/health/invariants` | Runtime invariant validation report |
 | GET | `/lifecycle/status` | Lifecycle status for core components |
 | GET | `/lifecycle/events` | Recent lifecycle events |
+| GET | `/operations` | Operation status, optionally filtered by work ID |
+| GET | `/operations/{operation_id}/events` | Correlated phase and heartbeat history |
 | POST | `/lifecycle/shutdown` | Gracefully stop the container |
 | POST | `/openbox/reconfigure` | Reload Openbox config |
 | POST | `/openbox/restart` | Restart Openbox |
@@ -150,6 +152,10 @@ Return recent lifecycle events.
 - **Parameters:**
   - `limit` (optional): Max events to return (default: 100).
 - **Response:** `{"events":[ ... ]}`
+
+#### Operation monitoring
+
+`GET /operations/{operation_id}` returns the current status, phase, progress and `heartbeat_epoch_ms`. `GET /operations/{operation_id}/events` accepts `after` for incremental polling and a `limit` between 1 and 200. The work ID ties the API receipt to launcher and runtime diagnostics. [Operation diagnostics](log-correlation.md#operation-diagnostics)
 
 #### `POST /lifecycle/shutdown`
 Gracefully stop the recorder and UI components, shut down Wine, and terminate the container process.

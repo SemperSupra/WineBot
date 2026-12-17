@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # REAL Wine-generated synthetic prefix, archive, tamper rejection and replay.
-# Public runner only. This is distro Wine infrastructure proof, not yet
+# Public runner only. This is pinned Wine 11 infrastructure proof, not yet
 # full state-volume / pinned layered Wine11 recovery acceptance.
 set -euo pipefail
 fail() { printf 'MVP_PREFIX_RECOVERY stage=%s\n' "$1" >&2; exit 1; }

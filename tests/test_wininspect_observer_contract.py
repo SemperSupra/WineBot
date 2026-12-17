@@ -10,6 +10,11 @@ import pytest
 from api.core import wininspect as wi
 
 
+@pytest.fixture(autouse=True)
+def instrumented_mode(monkeypatch):
+    monkeypatch.setenv("WINEBOT_RUNTIME_MODE", "instrumented")
+
+
 def _result(value):
     return {"result": value, "metrics": None, "hello": {"name": "NEVER_RETURN_IDENTITY"}}
 
@@ -159,3 +164,47 @@ def test_observer_rpc_error_preserves_code_but_redacts_identity():
     assert err.value.code == "E_OBSERVER_OVERFLOW"
     assert str(err.value) == "WinInspect observer RPC rejected"
     assert "NEVER_RETURN_IDENTITY" not in str(err.value)
+
+
+@pytest.mark.parametrize("after,sequences,next_sequence", [
+    (4, [], 9),
+    (4, [6], 6),
+    (4, [5, 8], 8),
+    (4, [5], 8),
+])
+def test_observer_poll_refuses_unaccounted_sequence_gap(
+    monkeypatch, after, sequences, next_sequence,
+):
+    payload = _poll(
+        events=[_event(sequence=sequence) for sequence in sequences],
+        next_sequence=next_sequence,
+    )
+    if not sequences:
+        payload["status"] = "idle"
+    monkeypatch.setattr(wi, "request", lambda *a, **kw: _result(payload))
+    with pytest.raises(wi.WinInspectError, match="contract mismatch"):
+        wi.observer_poll("stream-one", after, 32)
+
+
+@pytest.mark.parametrize("after,sequences,next_sequence", [
+    (4, [], 4),
+    (4, [5], 5),
+    (4, [5, 6, 7], 7),
+    (2**53 - 2, [2**53 - 1], 2**53 - 1),
+    (2**53 - 1, [], 2**53 - 1),
+])
+def test_observer_poll_accepts_contiguous_batch_or_stable_idle(
+    monkeypatch, after, sequences, next_sequence,
+):
+    payload = _poll(
+        events=[_event(sequence=sequence) for sequence in sequences],
+        next_sequence=next_sequence,
+    )
+    if not sequences:
+        payload["status"] = "idle"
+    monkeypatch.setattr(wi, "request", lambda *a, **kw: _result(payload))
+    observed = wi.observer_poll("stream-one", after, 32)
+    assert observed["next_sequence"] == next_sequence
+    assert observed["reinspect_required"] is False
+    assert [event["sequence"] for event in observed["events"]] == sequences
+    assert observed["status"] == ("observed" if sequences else "idle")

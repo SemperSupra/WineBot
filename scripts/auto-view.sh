@@ -1,1 +1,1 @@
-internal/auto-view.sh
+bin/auto-view.sh

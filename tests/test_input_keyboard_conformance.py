@@ -337,3 +337,116 @@ def test_xdotool_delivery_mode_not_silently_changed(window_id, expected):
         )
     assert result["ok"] is True
     command.assert_awaited_once_with(expected, timeout=2)
+
+
+@pytest.mark.parametrize("title,window_id,error", [
+    ("", None, "ahk_target_invalid"),
+    ("  ", None, "ahk_target_invalid"),
+    ("bad\nselector", None, "ahk_target_invalid"),
+    ("bad\rselector", None, "ahk_target_invalid"),
+    ("bad\0selector", None, "ahk_target_invalid"),
+    ("bad\x7fselector", None, "ahk_target_invalid"),
+    ("a" * 1025, None, "ahk_target_invalid"),
+    (None, "12345", "ahk_native_title_required"),
+])
+def test_ahk_invalid_target_does_not_dispatch(tmp_path, title, window_id, error):
+    import asyncio
+
+    from api.routers.input import _send_keys
+
+    with patch("api.routers.input.safe_command") as command:
+        result = asyncio.run(_send_keys("z", window_id, title, "ahk", str(tmp_path), 2))
+    assert result["ok"] is False
+    assert result["error"] == error
+    command.assert_not_called()
+    assert not (tmp_path / "scripts").exists()
+
+
+@pytest.mark.parametrize("title", ["Notepad, ahk_id 123", r"bad\nselector"])
+def test_ahk_target_refusal_and_literal_binding(tmp_path, title):
+    import asyncio
+
+    from api.routers.input import _send_keys
+    with patch("api.routers.input.safe_command", return_value={"ok": False, "exit_code": 42}) as command, patch(
+        "api.routers.input.to_wine_path", side_effect=lambda path: path
+    ):
+        result = asyncio.run(_send_keys("z", "12345", title, "ahk", str(tmp_path), 2))
+    assert result == {"ok": False, "backend": "ahk", "error": "ahk_target_unresolved_or_inactive", "stderr": ""}
+    command.assert_called_once()
+    script = next((tmp_path / "scripts").glob("*.ahk")).read_text(encoding="utf-8")
+    assert title not in script
+    assert "requested := " + " . ".join(f"Chr({ord(char)})" for char in title) in script
+    assert "WinWaitActive, ahk_id %target%,, 2" in script
+    assert script.index("if (ErrorLevel)") < script.index("Send, z")
+    assert script.index('if (!WinActive("ahk_id " . target))') < script.index("Send, z")
+
+
+@pytest.mark.parametrize("helper_error,expected", [
+    ("timeout", "ahk_command_timeout"),
+    ("command not found", "ahk_command_not_found"),
+])
+def test_ahk_command_failure_class(tmp_path, helper_error, expected):
+    import asyncio
+
+    from api.routers.input import _send_keys
+
+    with patch(
+        "api.routers.input.safe_command",
+        return_value={"ok": False, "error": helper_error, "stderr": "synthetic-private"},
+    ) as command, patch("api.routers.input.to_wine_path", side_effect=lambda path: path):
+        result = asyncio.run(_send_keys("z", None, "Notepad", "ahk", str(tmp_path), 2))
+    assert result == {"ok": False, "backend": "ahk", "error": expected, "stderr": ""}
+    command.assert_called_once()
+    assert command.call_args.kwargs["timeout"] == 2
+
+
+@pytest.mark.parametrize("helper_result,expected", [
+    ({"ok": False, "error": "timeout", "stderr": "synthetic-private"}, "ahk_command_timeout"),
+    ({"ok": False, "error": "command not found"}, "ahk_command_not_found"),
+    ({"ok": False, "exit_code": 42, "error": "timeout"}, "ahk_target_unresolved_or_inactive"),
+    ({"ok": False, "error": "synthetic-private", "stderr": "backend failure"}, "backend failure"),
+])
+def test_ahk_failure_http_no_success_receipt(
+    auth_headers, valid_payload, tmp_path, helper_result, expected
+):
+    session_dir = _setup_session_dir(tmp_path)
+    with (
+        patch("api.routers.input.broker.check_access", return_value=True),
+        patch("api.routers.input.broker.report_agent_activity"),
+        patch("api.routers.input._require_active_session", return_value=session_dir),
+        patch("api.routers.input.append_input_event") as events,
+        patch("api.routers.input.append_trace_event") as trace,
+        patch("api.routers.input.emit_operation_timing") as timing,
+        patch("api.routers.input.safe_command", return_value=helper_result) as command,
+        patch("api.routers.input.to_wine_path", side_effect=lambda path: path),
+        patch("api.routers.input.run_async_command", return_value={"ok": True, "stdout": "12345"}),
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+    ):
+        response = client.post(
+            "/input/key", json={**valid_payload, "backend": "ahk"}, headers=auth_headers
+        )
+    assert response.status_code == 500
+    assert response.json() == {"detail": f"Key injection failed: {expected}"}
+    assert "synthetic-private" not in response.text
+    command.assert_called_once()
+    events.assert_called_once()
+    assert events.call_args.args[1]["phase"] == "request"
+    trace.assert_not_called()
+    timing.assert_called_once()
+    assert timing.call_args.kwargs["result"] == "error"
+    assert timing.call_args.kwargs["tags"] == {"reason": expected, "backend": "ahk"}
+
+
+def test_ahk_broker_denial_precedes_command(auth_headers, valid_payload):
+    with (
+        patch("api.routers.input.broker.check_access", return_value=False),
+        patch("api.routers.input.safe_command") as command,
+        patch("api.routers.input.run_async_command") as search,
+        patch.dict(os.environ, {"API_TOKEN": "test-token"}),
+    ):
+        response = client.post(
+            "/input/key", json={**valid_payload, "backend": "ahk"}, headers=auth_headers
+        )
+    assert response.status_code == 423
+    command.assert_not_called()
+    search.assert_not_called()
