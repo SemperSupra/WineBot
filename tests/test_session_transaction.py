@@ -1,5 +1,10 @@
+import errno
+import json
 import os
 import runpy
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,19 +49,28 @@ def test_prepare(tmp_path, mode):
     original = pointer.read_bytes() if pointer.exists() else None
     error = mode in {"conflict", "partial", "orphan", "orphan-no-pointer", "invalid-pointer", "recover-prepare-error", "sync-unknown", "sync-before-replace", "sync-new-unknown"}
     original_fsync = os.fsync
+    original_replace = os.replace
+    pointer_replaced = False
+
+    def replace(src, dst):
+        nonlocal pointer_replaced
+        original_replace(src, dst)
+        if Path(dst) == pointer:
+            pointer_replaced = True
 
     def fsync(fd):
         import stat
         opened = os.fstat(fd)
         if mode == "sync-before-replace" or (
             mode in {"sync-unknown", "sync-new-unknown"}
+            and pointer_replaced
             and stat.S_ISDIR(opened.st_mode)
             and os.path.samestat(opened, pointer.parent.stat())
         ):
             raise OSError("synthetic fsync failure")
         original_fsync(fd)
 
-    with patch.object(os, "fsync", side_effect=fsync):
+    with patch.object(os, "fsync", side_effect=fsync), patch.object(os, "replace", side_effect=replace):
         if error:
             with pytest.raises((OSError, RuntimeError)):
                 prepare(pointer, requested, root, fallback, sid, explicit)
@@ -153,8 +167,8 @@ def test_fresh_state_sync_failure_preserves_pointer(tmp_path, failure):
         opened = os.fstat(fd)
         if failure == "state-file" and stat.S_ISREG(opened.st_mode):
             raise OSError("synthetic state file sync failure")
-        directory = selected if failure == "state-directory" else root
-        if failure != "state-file" and os.path.samestat(opened, directory.stat()):
+        directories = list(root.glob(".winebot-startup-*")) if failure == "state-directory" else [root]
+        if failure != "state-file" and any(os.path.samestat(opened, directory.stat()) for directory in directories):
             raise OSError("synthetic state directory sync failure")
         real_fsync(fd)
 
@@ -162,7 +176,13 @@ def test_fresh_state_sync_failure_preserves_pointer(tmp_path, failure):
         prepare(pointer, selected, root, fallback, "fresh", False)
     if pointer.read_bytes() != original or fallback.exists():
         pytest.fail("uncertain initial state caused pointer publication or fallback")
-    state = selected / "session.state"
+    if failure == "state-parent":
+        state = selected / "session.state"
+    else:
+        stages = list(root.glob(".winebot-startup-*"))
+        if selected.exists() or len(stages) != 1:
+            pytest.fail("incomplete target visible or uncertain stage lost")
+        state = stages[0] / "session.state"
     if failure == "state-file":
         if state.exists():
             pytest.fail("state published after failed file sync")
@@ -285,3 +305,118 @@ def test_transaction_worker_retains_fence_until_terminal(tmp_path, cancellations
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+SOURCE = Path(__file__).resolve().parents[1] / "api/utils/session_transaction.py"
+ns = prepare.__globals__
+
+
+def require(condition, message):
+    if not condition:
+        pytest.fail(message)
+
+
+@pytest.mark.parametrize('point', ['state', 'stage', 'rename', 'parent', 'ancestor', 'pointer'])
+def test_restart_after_failed_preparation(tmp_path, point):
+    root = tmp_path / 'nested' / 'root'
+    old = tmp_path / 'old'
+    old.mkdir()
+    pointer = tmp_path / 'pointer'
+    pointer.write_text(str(old))
+    target = root / 'fresh'
+    fallback = tmp_path / 'fallback'
+    sync = ns['_sync_directory']
+    publish_text = ns['_publish_text']
+    rename = ns['_rename_new_directory']
+
+    def inject_sync(path):
+        if ((point == 'stage' and path.name.startswith(ns['STARTUP_STAGE_PREFIX']))
+                or (point == 'parent' and path == root)
+                or (point == 'ancestor' and path == root.parent)):
+            raise OSError(errno.EIO, 'synthetic sync failure')
+        sync(path)
+
+    def inject_publish(path, text, prefix):
+        if (point == 'state' and path.name == 'session.state') or (point == 'pointer' and path == pointer):
+            raise OSError(errno.EIO, 'synthetic publication failure')
+        publish_text(path, text, prefix)
+
+    def inject_rename(src, dst):
+        if point == 'rename':
+            raise OSError(errno.EIO, 'synthetic rename failure')
+        rename(src, dst)
+
+    with patch.dict(ns, {'_sync_directory': inject_sync, '_publish_text': inject_publish,
+                         '_rename_new_directory': inject_rename}), pytest.raises(OSError):
+        prepare(pointer, target, root, fallback, 'fresh', True)
+    require(pointer.read_text() == str(old) and not fallback.exists(), 'failed operation published or fell back')
+    if point in {'state', 'stage', 'rename'}:
+        require(not target.exists(), 'partial target visible')
+        stages = list(root.glob(ns['STARTUP_STAGE_PREFIX'] + '*'))
+        require(len(stages) == 1, 'uncertain stage not retained')
+    else:
+        require((target / 'session.state').read_text() == 'active', 'incomplete committed target')
+    # Retry via an independent process and observe actual synchronized paths.
+    script = '''import runpy,sys,json
+from pathlib import Path
+p=runpy.run_path(sys.argv[1])['prepare']; g=p.__globals__; sync=g['_sync_directory']; seen=[]
+def trace(path):
+    sync(path);seen.append(str(path))
+g['_sync_directory']=trace
+p(*(Path(a) for a in sys.argv[2:6]),'fresh',True)
+print(json.dumps(seen))'''
+    args = [sys.executable] + (['-O'] if sys.flags.optimize else [])
+    result = subprocess.run(args + ['-c', script, str(SOURCE), str(pointer), str(target), str(root), str(fallback)], capture_output=True, text=True, timeout=10, check=True)
+    seen = json.loads(result.stdout)
+    require(pointer.read_text().strip() == str(target), 'retry pointer incorrect')
+    require((target / 'session.state').read_text() == 'active', 'retry state incorrect')
+    require(all((target / x).is_dir() for x in ('logs', 'screenshots', 'scripts')), 'missing subdirectories')
+    require(str(root) in seen and str(root.parent) in seen, 'retry omitted ancestor sync')
+
+
+def test_collision_does_not_replace_empty_target(tmp_path):
+    root = tmp_path / 'root'
+    target = root / 'fresh'
+    pointer = tmp_path / 'pointer'
+    rename = ns['_rename_new_directory']
+    captured = []
+    def collide(src, dst):
+        dst.mkdir()
+        captured.append(dst.stat().st_ino)
+        rename(src, dst)
+    with patch.dict(ns, {'_rename_new_directory': collide}), pytest.raises(FileExistsError):
+        prepare(pointer, target, root, tmp_path / 'fallback', 'fresh', True)
+    require(not pointer.exists() and target.stat().st_ino == captured[0] and not list(target.iterdir()), 'empty competing directory overwritten')
+
+
+def test_reserved_namespace_and_alias(tmp_path):
+    root = tmp_path / 'root'
+    stage = root / (ns['STARTUP_STAGE_PREFIX'] + 'fixture')
+    stage.mkdir(parents=True)
+    alias = root / 'alias'
+    alias.symlink_to(stage, target_is_directory=True)
+    pointer = tmp_path / 'pointer'
+    for target in (stage, alias):
+        with pytest.raises(RuntimeError):
+            prepare(pointer, target, root, tmp_path / 'fallback', target.name, True)
+    require(not pointer.exists() and not list(stage.iterdir()), 'reserved stage modified')
+    pointer.write_text(str(alias))
+    with pytest.raises(RuntimeError):
+        prepare(pointer, root / 'fresh', root, tmp_path / 'fallback', 'fresh', True)
+    require(pointer.read_text() == str(alias), 'invalid stage pointer changed')
+
+
+def test_fallback_and_umask(tmp_path):
+    root = tmp_path / 'root'
+    root.mkdir()
+    target = root / 'fresh'
+    target.write_text('collision')
+    fallback = tmp_path / 'fallback'
+    pointer = tmp_path / 'pointer'
+    previous = os.umask(0o027)
+    try:
+        selected, _, _, _ = prepare(pointer, target, root, fallback, 'fresh', True)
+    finally:
+        os.umask(previous)
+    require(selected == fallback / 'fresh' and stat.S_IMODE(selected.stat().st_mode) == 0o750, 'fallback mode differs from mkdir')
+    require(target.read_text() == 'collision', 'primary collision changed')

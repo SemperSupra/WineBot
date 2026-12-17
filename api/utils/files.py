@@ -30,7 +30,7 @@ from api.core.session_context import set_current_session_dir
 from api.core.versioning import ARTIFACT_SCHEMA_VERSION, EVENT_SCHEMA_VERSION
 from api.utils.config import config
 from api.utils.process import pid_running
-from api.utils.session_transaction import session_transaction
+from api.utils.session_transaction import is_startup_stage, session_transaction
 
 fcntl: Any
 try:
@@ -435,14 +435,20 @@ def resolve_session_dir(
     session_root: str | None,
 ) -> str:
     if session_dir:
-        return validate_path(session_dir)
+        resolved = validate_path(session_dir)
+        if is_startup_stage(Path(session_dir)) or is_startup_stage(Path(resolved)):
+            raise ValueError("Startup stage is not a session")
+        return resolved
     if not session_id:
         raise Exception("Provide session_id or session_dir")
     if "/" in session_id or os.path.sep in session_id or ".." in session_id:
         raise Exception("Invalid session_id")
     root = session_root or config.WINEBOT_SESSION_ROOT
     safe_root = validate_path(root)
-    return os.path.join(safe_root, session_id)
+    selected = os.path.join(safe_root, session_id)
+    if is_startup_stage(Path(selected)) or is_startup_stage(Path(selected).resolve()):
+        raise ValueError("Startup stage is not a session")
+    return selected
 
 
 def ensure_session_subdirs(session_dir: str) -> None:

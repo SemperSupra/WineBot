@@ -63,6 +63,7 @@ from api.utils.files import (
     write_session_state,
 )
 from api.utils.process import find_processes, safe_command
+from api.utils.session_transaction import is_startup_stage
 from api.utils.session_transaction import pending as session_handover_pending
 
 router = APIRouter(tags=["lifecycle"])
@@ -885,6 +886,8 @@ def list_sessions(root: str | None = None, limit: int = 100):
     root_dir = root or os.getenv("WINEBOT_SESSION_ROOT") or "/artifacts/sessions"
     try:
         root_dir = validate_path(root_dir)
+        if is_startup_stage(Path(root_dir)):
+            raise ValueError("Startup stage is not a session root")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not os.path.exists(root_dir):
@@ -895,6 +898,8 @@ def list_sessions(root: str | None = None, limit: int = 100):
     for name in os.listdir(root_dir):
         session_dir = os.path.join(root_dir, name)
         if not os.path.isdir(session_dir):
+            continue
+        if is_startup_stage(Path(session_dir)) or is_startup_stage(Path(session_dir).resolve()):
             continue
         session_json = os.path.join(session_dir, "session.json")
         data = {

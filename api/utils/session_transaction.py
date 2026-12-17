@@ -2,16 +2,19 @@
 
 import asyncio
 import contextlib
+import ctypes
 import os
 import stat
 import sys
 import tempfile
+import uuid
 from collections.abc import Callable, Iterator
 from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 
 MARKER = "session.transition.json"
+STARTUP_STAGE_PREFIX = ".winebot-startup-"
 
 
 async def await_transaction_worker[**P, T](
@@ -105,23 +108,61 @@ def publish(pointer: Path, selected: Path) -> None:
     _publish_text(pointer, str(selected) + "\n", "session-pointer-")
 
 
-def _prepare_directory(selected: Path) -> list[Path]:
-    # Record new directory entries for parent-directory synchronization before
-    # publication. Existing sessions retain their lifecycle state verbatim.
-    missing = []
-    candidate = selected
-    while not marker_exists(candidate):
-        missing.append(candidate)
-        candidate = candidate.parent
-    try:
-        selected.mkdir(parents=True)
-    except FileExistsError:
+def is_startup_stage(path: Path) -> bool:
+    """Reserved preparation namespace, never a selectable session."""
+    return any(part.startswith(STARTUP_STAGE_PREFIX) for part in path.parts)
+
+
+def _prepare_directory(selected: Path) -> tuple[Path, bool]:
+    if is_startup_stage(selected) or is_startup_stage(selected.resolve()):
+        raise RuntimeError("Startup stage is not a session")
+    fresh = not marker_exists(selected)
+    if fresh:
+        selected.parent.mkdir(parents=True, exist_ok=True)
+        # Same filesystem as the target; mkdir retains normal umask/SGID
+        # semantics. Never reuse or remove a previous uncertain stage.
+        prepared = selected.parent / (STARTUP_STAGE_PREFIX + uuid.uuid4().hex)
+        prepared.mkdir()
+    else:
         if not selected.is_dir():
-            raise
-        missing.clear()
+            raise FileExistsError("Session destination is not a directory")
+        prepared = selected
     for name in ("logs", "screenshots", "scripts"):
-        (selected / name).mkdir(parents=True, exist_ok=True)
-    return missing
+        (prepared / name).mkdir(parents=True, exist_ok=True)
+    return prepared, fresh
+
+
+def _rename_new_directory(prepared: Path, selected: Path) -> None:
+    """Linux atomic no-clobber commit; unsupported filesystems fail closed."""
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as exc:
+        raise RuntimeError("Atomic no-clobber rename unavailable") from exc
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    # AT_FDCWD=-100 and RENAME_NOREPLACE=1 (Linux ABI).
+    if rename(-100, os.fsencode(prepared), -100, os.fsencode(selected), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _commit_prepared_directory(prepared: Path, selected: Path, fresh: bool) -> None:
+    if fresh:
+        state = prepared / "session.state"
+        if marker_exists(state) or pending(prepared):
+            raise RuntimeError("Unexpected lifecycle state in startup stage")
+        # Selection state, not Wine/provider readiness. The final path stays
+        # absent until state and child directory entries have been synced.
+        _publish_text(state, "active", "session-state-")
+    for name in ("logs", "screenshots", "scripts"):
+        _sync_directory(prepared / name)
+    _sync_directory(prepared)
+    if fresh:
+        _rename_new_directory(prepared, selected)
+    # Retry must sync ancestors even if the directory already exists: a
+    # previous process may have failed after the rename or parent creation.
+    for parent in selected.resolve(strict=True).parents:
+        _sync_directory(parent)
 
 
 def check_field(value: str) -> None:
@@ -142,7 +183,7 @@ def _prepare_locked(
         if not Path(raw).is_absolute():
             raise RuntimeError("Invalid existing session pointer")
         current = Path(raw).resolve(strict=True)
-        if not current.is_dir():
+        if not current.is_dir() or is_startup_stage(current) or is_startup_stage(Path(raw)):
             raise RuntimeError("Invalid existing session directory")
     roots = {root, fallback}
     if current is not None:
@@ -174,24 +215,16 @@ def _prepare_locked(
     if not selected.is_absolute() or not root.is_absolute():
         raise RuntimeError("Session paths must be absolute")
     try:
-        created = _prepare_directory(selected)
+        prepared, fresh = _prepare_directory(selected)
     except OSError:
         if recovering:
             raise
         root = fallback
         selected = root / session_id
-        created = _prepare_directory(selected)
-    if created:
-        state = selected / "session.state"
-        if marker_exists(state) or pending(selected):
-            raise RuntimeError("Unexpected lifecycle state in new session")
-        # Match the API-created session's initial state. This is selection
-        # state, not Wine/provider readiness. Do not initialize old sessions.
-        _publish_text(state, "active", "session-state-")
-        for directory in created:
-            _sync_directory(directory.parent)
-    # A state or parent sync failure above must not trigger fallback or
-    # publish a pointer to a session whose initialization is uncertain.
+        prepared, fresh = _prepare_directory(selected)
+    # No fallback after preparation: an uncertain rename or sync must not
+    # select another session or publish a pointer. Retain stages for custody.
+    _commit_prepared_directory(prepared, selected, fresh)
     publish(pointer, selected)
     return selected, root, session_id, explicit or recovering
 

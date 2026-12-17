@@ -426,3 +426,24 @@ def test_retention_defers_uncertain_owner_or_pending_handover(tmp_path, retentio
         assert not retired.exists()
     else:
         assert (retired / "data").read_bytes() == b"session-retired"
+
+
+def test_startup_stages_excluded_from_session_selection_and_listing(tmp_path):
+    from api.utils.files import resolve_session_dir
+
+    normal = tmp_path / "session-normal"
+    stage = tmp_path / ".winebot-startup-fixture"
+    normal.mkdir()
+    stage.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(stage, target_is_directory=True)
+    with patch.object(lifecycle, "read_session_dir", return_value=str(normal)):
+        result = lifecycle.list_sessions(str(tmp_path))
+    assert [item["session_id"] for item in result["sessions"]] == [normal.name]
+    for path in (stage, alias):
+        with pytest.raises(ValueError, match="Startup stage"):
+            resolve_session_dir(None, str(path), None)
+        with pytest.raises(ValueError, match="Startup stage"):
+            resolve_session_dir(path.name, None, str(tmp_path))
+    assert resolve_session_dir(normal.name, None, str(tmp_path)) == str(normal)
+    assert stage.is_dir()
