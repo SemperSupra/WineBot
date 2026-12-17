@@ -1,0 +1,258 @@
+name: Windows Installer Fixture Parity RDTE
+
+# Original Windows API fixture only. Zero private assets, no uploads or releases.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-installer-fixture-rdte.yml'
+      - 'cmd/windows-installer-fixture/**'
+      - 'cmd/installer-capture/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fixture-parity-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native-reference:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact public source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pinned Go compiler
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: cmd/windows-installer-fixture/go.mod
+          cache: false
+      - name: Native WinAPI file and HKCU install/uninstall
+        shell: pwsh
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: 'local'
+          WINEBOT_FIXTURE_PERMIT: synthetic-ci
+        run: |
+          Push-Location cmd/windows-installer-fixture
+          go build -trimpath -o "$env:RUNNER_TEMP\fixture.exe" .
+          if ($LASTEXITCODE -ne 0) { throw "WIN_INSTALL_FIXTURE stage=build_failed" }
+          Pop-Location
+          & "$env:RUNNER_TEMP\fixture.exe" install
+          if ($LASTEXITCODE -ne 0) { throw "WIN_INSTALL_FIXTURE stage=native_install_failed" }
+          $key = 'HKCU:\Software\WineBotInstallerFixture'
+          $state = (Get-ItemProperty -Path $key -Name InstallState -ErrorAction Stop).InstallState
+          if ($state -ne 'synthetic-v1') { throw "WIN_INSTALL_FIXTURE stage=native_registry_failed" }
+          $proof = Join-Path $env:APPDATA 'WineBotInstallerFixture\installed.txt'
+          if ((Get-Content -Raw -Path $proof).Trim() -ne 'synthetic-v1') {
+            throw "WIN_INSTALL_FIXTURE stage=native_file_failed"
+          }
+          & "$env:RUNNER_TEMP\fixture.exe" uninstall
+          if ($LASTEXITCODE -ne 0) { throw "WIN_INSTALL_FIXTURE stage=native_uninstall_failed" }
+          if ((Test-Path $key) -or (Test-Path $proof)) {
+            throw "WIN_INSTALL_FIXTURE stage=native_cleanup_failed"
+          }
+          "WIN_INSTALL_FIXTURE stage=native_pass"
+
+  wine-prefix-registry-observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact public source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Pinned Go compiler
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: cmd/installer-capture/go.mod
+          cache: false
+      - name: Build pinned Wine 11 fixture runtime
+        run: bash scripts/ci/build-wine11-base.sh
+      - name: Compare actual Wine HKCU before and after PE execution
+        timeout-minutes: 18
+        shell: bash
+        env:
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: 'local'
+          WINEBOT_FIXTURE_PERMIT: synthetic-ci
+          WINEDEBUG: '-all'
+          WINEARCH: win64
+          WINEDLLOVERRIDES: 'mscoree,mshtml='
+        run: |
+          set -euo pipefail
+          control="$(mktemp -d)"
+          work="$control/work"
+          mkdir -p "$work"
+          cleanup() {
+            local rc=$? cid=""
+            trap - EXIT
+            # The cidfile is outside the workload mount and written by Docker.
+            if [ -f "$control/container.cid" ]; then
+              cid="$(cat "$control/container.cid")"
+              if [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+                timeout -k 5s 20s docker rm -f "$cid" >/dev/null 2>&1 || true
+              fi
+            fi
+            rm -rf -- "$control"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          export WINEPREFIX="$work/prefix" WORK="$work"
+          mkdir -p "$WINEPREFIX"
+          echo 'WIN_INSTALL_FIXTURE stage=fixture_build_start'
+          (cd cmd/windows-installer-fixture && GOOS=windows GOARCH=amd64 go build -trimpath -o "$work/fixture.exe" .)
+          (cd cmd/installer-capture && go build -trimpath -o "$work/capture" .)
+          echo 'WIN_INSTALL_FIXTURE stage=fixture_build_complete'
+          export WIN_FIXTURE="$work/fixture.exe"
+          mkdir -p "$work/home"
+          timeout -k 10s 900s docker run --rm --init --cidfile "$control/container.cid" \
+            --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=256m \
+            -v "$work:$work" -e "HOME=$work/home" -e USER=winebot -e LOGNAME=winebot \
+            -e WORK -e WINEPREFIX -e WINEARCH -e WINEDEBUG -e WINEDLLOVERRIDES \
+            -e WINEBOT_FIXTURE_PERMIT -e WIN_FIXTURE \
+            --entrypoint /bin/bash "$BASE_IMAGE" -euo pipefail -c '
+            printf "WIN_INSTALL_FIXTURE stage=container_entered\n"
+            xvfb_pid=""
+            cleanup_display() {
+              local rc=$?
+              trap - EXIT
+              if [ -n "$xvfb_pid" ]; then
+                kill "$xvfb_pid" >/dev/null 2>&1 || true
+                for attempt in {1..20}; do
+                  kill -0 "$xvfb_pid" >/dev/null 2>&1 || break
+                  sleep 0.1
+                done
+                if kill -0 "$xvfb_pid" >/dev/null 2>&1; then
+                  kill -KILL "$xvfb_pid" >/dev/null 2>&1 || true
+                fi
+                wait "$xvfb_pid" 2>/dev/null || true
+              fi
+              exit "$rc"
+            }
+            trap cleanup_display EXIT
+            trap "exit 130" INT
+            trap "exit 143" TERM
+            run_stage() {
+              local stage="$1" limit="$2" rc
+              shift 2
+              printf "WIN_INSTALL_FIXTURE stage=%s_start\n" "$stage"
+              if timeout -k 5s "${limit}s" "$@" >"$WORK/$stage.log" 2>&1; then
+                printf "WIN_INSTALL_FIXTURE stage=%s_complete\n" "$stage"
+              else
+                rc=$?
+                printf "WIN_INSTALL_FIXTURE stage=%s_failed rc=%s\n" "$stage" "$rc"
+                exit 1
+              fi
+            }
+            quiesce() {
+              run_stage "$1_stop" 30 wineserver -k
+              run_stage "$1_wait" 30 wineserver -w
+            }
+            # Fresh Wine 11 prefixes use the same initialization path as the
+            # qualified disposable runtime; no prewarmed prefix is updated.
+            # Explicit readiness avoids the opaque xvfb-run SIGUSR1 wait.
+            # --init owns PID1 while this shell owns and reaps only its Xvfb child.
+            export DISPLAY=:99
+            printf "WIN_INSTALL_FIXTURE stage=xvfb_start\n"
+            Xvfb "$DISPLAY" -screen 0 1280x720x24 -nolisten tcp -noreset >"$WORK/xvfb.log" 2>&1 &
+            xvfb_pid=$!
+            display_ready=0
+            display_deadline=$((SECONDS + 30))
+            while (( SECONDS < display_deadline )); do
+              if ! kill -0 "$xvfb_pid" >/dev/null 2>&1; then
+                printf "WIN_INSTALL_FIXTURE stage=xvfb_failed\n"
+                exit 1
+              fi
+              if timeout -k 1s 2s xdpyinfo -display "$DISPLAY" >"$WORK/x11-ready.log" 2>&1; then
+                display_ready=1
+                break
+              fi
+              sleep 0.25
+            done
+            if [ "$display_ready" -ne 1 ]; then
+              printf "WIN_INSTALL_FIXTURE stage=xvfb_unready\n"
+              exit 1
+            fi
+            printf "WIN_INSTALL_FIXTURE stage=xvfb_ready\n"
+            run_stage prefix_init 180 wineboot -i
+            quiesce prefix_init
+            test -s "$WINEPREFIX/user.reg" || exit 31
+            cp "$WINEPREFIX/user.reg" "$WORK/before.reg"
+            run_stage snapshot_before 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-before.json"
+            run_stage install 120 wine "$WIN_FIXTURE" install
+            quiesce install
+            test -s "$WINEPREFIX/user.reg" || exit 32
+            cp "$WINEPREFIX/user.reg" "$WORK/after.reg"
+            run_stage snapshot_after 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-after.json"
+            run_stage uninstall 120 wine "$WIN_FIXTURE" uninstall
+            quiesce uninstall
+            test -s "$WINEPREFIX/user.reg" || exit 35
+            cp "$WINEPREFIX/user.reg" "$WORK/uninstalled.reg"
+            run_stage snapshot_uninstalled 60 "$WORK/capture" snapshot -root "$WINEPREFIX" -out "$WORK/fs-uninstalled.json"
+          ' 2>"$control/docker.log" || { echo 'WIN_INSTALL_FIXTURE stage=wine_execution_failed'; exit 1; }
+          "$work/capture" diff -before "$work/fs-before.json" -after "$work/fs-after.json" -out "$work/fs-delta.json" ||
+            { echo 'WIN_INSTALL_FIXTURE stage=filesystem_diff_failed'; exit 1; }
+          python3 - "$work/fs-delta.json" <<'PY'
+          import hashlib
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              changes = json.load(f)["changes"]
+          proof_hash = hashlib.sha256(b"synthetic-v1\n").hexdigest()
+          assert any(
+              c.get("path", "").endswith("WineBotInstallerFixture/installed.txt")
+              and c.get("operation") == "added"
+              and c.get("after", {}).get("sha256") == proof_hash
+              for c in changes
+          ), "WIN_INSTALL_FIXTURE stage=installed_file_not_observed"
+          PY
+          "$work/capture" regdiff -before "$work/before.reg" -after "$work/after.reg" -out "$work/delta.json" ||
+            { echo 'WIN_INSTALL_FIXTURE stage=wine_registry_parse_failed'; exit 1; }
+          if "$work/capture" regverify -actual "$work/before.reg" -expected "$work/after.reg" >/dev/null 2>&1; then
+            echo 'WIN_INSTALL_FIXTURE stage=false_registry_equivalence'
+            exit 1
+          fi
+          python3 - "$work/delta.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              data = json.load(f)
+          assert data["schema"] == 1
+          assert any(
+              "WineBotInstallerFixture" in c["key"]
+              and c.get("name", "") == "InstallState"
+              and c["operation"] in ("added", "changed")
+              for c in data["changes"]
+          ), "WIN_INSTALL_FIXTURE stage=registry_change_not_observed"
+          PY
+          "$work/capture" diff -before "$work/fs-after.json" -after "$work/fs-uninstalled.json" -out "$work/fs-uninstall-delta.json" ||
+            { echo 'WIN_INSTALL_FIXTURE stage=filesystem_uninstall_diff_failed'; exit 1; }
+          "$work/capture" regdiff -before "$work/after.reg" -after "$work/uninstalled.reg" -out "$work/registry-uninstall-delta.json" ||
+            { echo 'WIN_INSTALL_FIXTURE stage=registry_uninstall_diff_failed'; exit 1; }
+          python3 - "$work/fs-uninstall-delta.json" "$work/registry-uninstall-delta.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              files = json.load(f)["changes"]
+          with open(sys.argv[2], encoding="utf-8") as f:
+              registry = json.load(f)["changes"]
+          assert any(
+              c.get("path", "").endswith("WineBotInstallerFixture/installed.txt")
+              and c.get("operation") == "removed"
+              for c in files
+          ), "WIN_INSTALL_FIXTURE stage=uninstalled_file_not_observed"
+          assert any(
+              "WineBotInstallerFixture" in c["key"]
+              and c.get("name", "") == "InstallState"
+              and c.get("operation") == "removed"
+              for c in registry
+          ), "WIN_INSTALL_FIXTURE stage=uninstalled_registry_not_observed"
+          PY
+          echo 'WIN_INSTALL_FIXTURE stage=wine_install_uninstall_roundtrip_pass'
