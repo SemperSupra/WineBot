@@ -79,22 +79,49 @@ def pending(path: Path) -> bool:
     return marker_exists(path / MARKER) or marker_exists(path / (MARKER + ".tmp"))
 
 
-def publish(pointer: Path, selected: Path) -> None:
-    fd, temporary = tempfile.mkstemp(prefix="session-pointer-", dir=pointer.parent)
+def _sync_directory(path: Path) -> None:
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _publish_text(path: Path, text: str, prefix: str) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=prefix, dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(str(selected) + "\n")
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, pointer)
-        directory = os.open(pointer.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        os.replace(temporary, path)
+        _sync_directory(path.parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def publish(pointer: Path, selected: Path) -> None:
+    _publish_text(pointer, str(selected) + "\n", "session-pointer-")
+
+
+def _prepare_directory(selected: Path) -> list[Path]:
+    # Record new directory entries for parent-directory synchronization before
+    # publication. Existing sessions retain their lifecycle state verbatim.
+    missing = []
+    candidate = selected
+    while not marker_exists(candidate):
+        missing.append(candidate)
+        candidate = candidate.parent
+    try:
+        selected.mkdir(parents=True)
+    except FileExistsError:
+        if not selected.is_dir():
+            raise
+        missing.clear()
+    for name in ("logs", "screenshots", "scripts"):
+        (selected / name).mkdir(parents=True, exist_ok=True)
+    return missing
 
 
 def check_field(value: str) -> None:
@@ -147,15 +174,24 @@ def _prepare_locked(
     if not selected.is_absolute() or not root.is_absolute():
         raise RuntimeError("Session paths must be absolute")
     try:
-        for name in ("logs", "screenshots", "scripts"):
-            (selected / name).mkdir(parents=True, exist_ok=True)
+        created = _prepare_directory(selected)
     except OSError:
         if recovering:
             raise
         root = fallback
         selected = root / session_id
-        for name in ("logs", "screenshots", "scripts"):
-            (selected / name).mkdir(parents=True, exist_ok=True)
+        created = _prepare_directory(selected)
+    if created:
+        state = selected / "session.state"
+        if marker_exists(state) or pending(selected):
+            raise RuntimeError("Unexpected lifecycle state in new session")
+        # Match the API-created session's initial state. This is selection
+        # state, not Wine/provider readiness. Do not initialize old sessions.
+        _publish_text(state, "active", "session-state-")
+        for directory in created:
+            _sync_directory(directory.parent)
+    # A state or parent sync failure above must not trigger fallback or
+    # publish a pointer to a session whose initialization is uncertain.
     publish(pointer, selected)
     return selected, root, session_id, explicit or recovering
 

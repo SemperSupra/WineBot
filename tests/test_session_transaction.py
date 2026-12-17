@@ -47,7 +47,12 @@ def test_prepare(tmp_path, mode):
 
     def fsync(fd):
         import stat
-        if mode == "sync-before-replace" or (mode in {"sync-unknown", "sync-new-unknown"} and stat.S_ISDIR(os.fstat(fd).st_mode)):
+        opened = os.fstat(fd)
+        if mode == "sync-before-replace" or (
+            mode in {"sync-unknown", "sync-new-unknown"}
+            and stat.S_ISDIR(opened.st_mode)
+            and os.path.samestat(opened, pointer.parent.stat())
+        ):
             raise OSError("synthetic fsync failure")
         original_fsync(fd)
 
@@ -68,11 +73,101 @@ def test_prepare(tmp_path, mode):
         pytest.fail("failed operation changed original pointer")
     if mode == "sync-new-unknown" and (pointer.read_text().strip() != str(requested) or not (requested / "logs").is_dir() or fallback.exists()):
         pytest.fail("unknown publication outcome not preserved")
+    if mode in {"fresh", "ordinary", "fallback", "sync-new-unknown"}:
+        initialized = fallback / sid if mode == "fallback" else requested
+        if (initialized / "session.state").read_bytes() != b"active":
+            pytest.fail("fresh selection lacks initial lifecycle state")
+    if (old / "session.state").exists():
+        pytest.fail("existing session state was initialized implicitly")
     if (old / "data").read_bytes() != b"old":
         pytest.fail("original data changed")
     if mode.startswith("recover") or mode in {"conflict", "sync-unknown", "sync-before-replace"}:
         if (old / MARKER).read_text() != "{}":
             pytest.fail("handover intent changed")
+
+
+@pytest.mark.parametrize("state", [None, "active", "suspended", "completed", "unknown"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_prepare_preserves_existing_lifecycle_state(tmp_path, state, explicit):
+    root = tmp_path / "root"
+    selected = root / "existing"
+    selected.mkdir(parents=True)
+    state_file = selected / "session.state"
+    if state is not None:
+        state_file.write_text(state, encoding="utf-8")
+    pointer = tmp_path / "pointer"
+    prepare(pointer, selected, root, tmp_path / "fallback", "existing", explicit)
+    if pointer.read_text().strip() != str(selected):
+        pytest.fail("existing session selection changed")
+    if state is None:
+        if state_file.exists():
+            pytest.fail("legacy state was initialized implicitly")
+    elif state_file.read_text(encoding="utf-8") != state:
+        pytest.fail("existing lifecycle state was overwritten")
+
+
+def test_fresh_state_and_parent_sync_precede_pointer(tmp_path):
+    root = tmp_path / "nested" / "root"
+    selected = root / "fresh"
+    pointer = tmp_path / "pointer"
+    real_replace = os.replace
+    real_fsync = os.fsync
+    synced = []
+
+    def fsync(fd):
+        opened = os.fstat(fd)
+        real_fsync(fd)
+        synced.append((opened.st_dev, opened.st_ino))
+
+    def replace(src, dst):
+        if Path(dst) == pointer:
+            if (selected / "session.state").read_bytes() != b"active" or pointer.exists():
+                pytest.fail("pointer published before initial state")
+            for directory in (selected, root, root.parent, tmp_path):
+                opened = directory.stat()
+                if (opened.st_dev, opened.st_ino) not in synced:
+                    pytest.fail("new directory entry was not synchronized")
+        real_replace(src, dst)
+
+    with patch.object(os, "fsync", side_effect=fsync), patch.object(os, "replace", side_effect=replace):
+        prepare(pointer, selected, root, tmp_path / "fallback", "fresh", True)
+    if pointer.read_text().strip() != str(selected):
+        pytest.fail("fresh pointer not published")
+
+
+@pytest.mark.parametrize("failure", ["state-file", "state-directory", "state-parent"])
+def test_fresh_state_sync_failure_preserves_pointer(tmp_path, failure):
+    import stat
+
+    root = tmp_path / "root"
+    old = root / "old"
+    old.mkdir(parents=True)
+    selected = root / "fresh"
+    pointer = tmp_path / "pointer"
+    pointer.write_text(str(old), encoding="utf-8")
+    original = pointer.read_bytes()
+    fallback = tmp_path / "fallback"
+    real_fsync = os.fsync
+
+    def fsync(fd):
+        opened = os.fstat(fd)
+        if failure == "state-file" and stat.S_ISREG(opened.st_mode):
+            raise OSError("synthetic state file sync failure")
+        directory = selected if failure == "state-directory" else root
+        if failure != "state-file" and os.path.samestat(opened, directory.stat()):
+            raise OSError("synthetic state directory sync failure")
+        real_fsync(fd)
+
+    with patch.object(os, "fsync", side_effect=fsync), pytest.raises(OSError):
+        prepare(pointer, selected, root, fallback, "fresh", False)
+    if pointer.read_bytes() != original or fallback.exists():
+        pytest.fail("uncertain initial state caused pointer publication or fallback")
+    state = selected / "session.state"
+    if failure == "state-file":
+        if state.exists():
+            pytest.fail("state published after failed file sync")
+    elif state.read_bytes() != b"active":
+        pytest.fail("uncertain state publication was destructively removed")
 
 
 def test_cross_root_contention_and_release(tmp_path):
