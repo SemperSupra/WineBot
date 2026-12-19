@@ -1,0 +1,55 @@
+name: Documentation work card checks
+on:
+  push:
+    branches: [docs/roadmap-actor-cards-20261219]
+    paths:
+      - '.github/workflows/roadmap-card-check.yml'
+      - 'docs/roadmaps/2026-11-autonomous-rdte-hardware-gates.md'
+permissions:
+  contents: read
+jobs:
+  cards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Check documentation cards and negative fixtures
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import unittest
+
+          fields = ("ID", "Input", "Output", "Stop", "Acceptance")
+
+          def valid(card, expected):
+              parts = re.split(r"(?m)^## (.+)\n", card)
+              values = {}
+              for i in range(1, len(parts), 2):
+                  if parts[i] in values:
+                      return False
+                  values[parts[i]] = parts[i + 1].strip()
+              return all(values.get(field) for field in fields) and values["ID"] == expected
+
+          class CardTests(unittest.TestCase):
+              def test_real_cards(self):
+                  doc = pathlib.Path("docs/roadmaps/2026-11-autonomous-rdte-hardware-gates.md").read_text()
+                  for name in ("P0-DOC-NAV-01", "P0-DOC-REG-01"):
+                      with self.subTest(name=name):
+                          section = doc.split("### " + name + "\n", 1)[1]
+                          section = re.split(r"(?m)^(?:### |---$)", section, maxsplit=1)[0]
+                          self.assertTrue(valid(section, name))
+
+              def test_missing_and_empty(self):
+                  def fixture(omitted=None, empty=None):
+                      return "".join("## " + f + "\n" + ("" if f == empty else "TEST") + "\n" for f in fields if f != omitted)
+                  self.assertTrue(valid(fixture(), "TEST"))
+                  for f in fields:
+                      with self.subTest(field=f):
+                          self.assertFalse(valid(fixture(omitted=f), "TEST"))
+                          self.assertFalse(valid(fixture(empty=f), "TEST"))
+
+          unittest.main()
+          PY
