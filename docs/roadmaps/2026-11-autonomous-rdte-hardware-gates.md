@@ -1,5 +1,44 @@
 # WineBot R020: Autonomous RDTE, deployment and hardware-qualification roadmap
 
+## Current navigation and ordinary work packages — 2026-12-19
+
+This index guides documentation and routine regression work. The current owning delivery branch and its verified evidence govern implementation. Earlier dated maps and checkpoints below retain historical evidence. Recheck current references and ownership before acting.
+
+- Accepted main at review: `f5ba0256f330958dcf35710a822508cdb31fc40b`. Target: pinned Wine 11.0, with stock and instrumented modes at the same upstream revision. Wine 9/10 qualification is deferred.
+- Delivery PR #250 at review: `8da8ae2f8d2fa9527914daa9dc16564658686066`. Child #273 at review: `a20380dd149597fef93d38a0c5a8025c8ce2316d`. PR-event workflow metadata reported 23 and 3 successes respectively. These counts establish workflow status only.
+- Hardware readiness remains NOT_READY_FOR_HARDWARE_TEST. All eight mandatory checklist items remain open. Preserve release and publication holds.
+- The next product acceptance step depends on the owning delivery lane and its current evidence. Recheck it before selecting implementation work. The cards below cover documentation only.
+
+### P0-DOC-NAV-01
+## ID
+P0-DOC-NAV-01
+## Input
+Read the opening, phased plan and dated acceptance map in this file. Check the current owner version decision before changing version guidance.
+## Output
+A short navigation note distinguishing accepted main, the target version and historical evidence.
+## Stop
+Stop if source ownership or the version decision cannot be confirmed. Send the discrepancy to the roadmap owner. Edit only the assigned documentation scope.
+## Acceptance
+The note identifies the baseline and target separately, links readers to the current plan and preserves all gates. Reject any claim that a historical workflow proves release readiness.
+
+### P0-DOC-REG-01
+## ID
+P0-DOC-REG-01
+## Input
+Read the P0-DOC-NAV-01 card and its proposed note. Use a disposable text fixture for the regression check.
+## Output
+Report whether each required field exists and contains nonempty text. Return the command, result and source revision to the documentation reviewer.
+## Stop
+Stop on a missing or empty field, changed source or conflicting assignment. Do not change product code or trigger product builds.
+## Acceptance
+A complete fixture passes. Removing each required field or replacing its content with whitespace fails. A structural pass still requires review of meaning.
+
+### Handoff
+The documentation owner reviews the note for accuracy. The regression reviewer checks positive and negative results. Any unresolved ownership or source mismatch stays blocked. Keep historical receipts and existing acceptance requirements unchanged.
+
+---
+
+
 Status: proposed execution plan, public source-only; not a release decision.
 Authority at cold start (2026-11-15): `SemperSupra/WineBot@f5ba0256f330958dcf35710a822508cdb31fc40b`.
 This roadmap is an independent coordination artifact, not an attempt to merge or supersede draft work. Current authority is the latest Git/DLE and exact-head CI, not this historical snapshot.
