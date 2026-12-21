@@ -33,6 +33,18 @@ Stop on a missing or empty field, changed source or conflicting assignment. Do n
 ## Acceptance
 A complete fixture passes. Removing each required field or replacing its content with whitespace fails. A structural pass still requires review of meaning.
 
+### P7-DOC-RELEASE-01
+## ID
+P7-DOC-RELEASE-01
+## Input
+Read https://github.com/SemperSupra/WineBot/blob/8da8ae2f8d2fa9527914daa9dc16564658686066/docs/disposable-runtime.md at the pinned delivery revision. Check the publication hold and the documented start, stop and retained-state behavior.
+## Output
+Return a short documentation review identifying the deployment prerequisites, where to find the operator instructions and which claims remain unqualified. Link the reviewed revision.
+## Stop
+Stop if the source cannot be retrieved or the publication hold has changed. Refer discrepancies to the roadmap owner. Do not start an instance or publish images.
+## Acceptance
+The review distinguishes development images from approved candidates and identifies retained state. It preserves the hardware hold and does not claim release readiness from CI alone.
+
 ### Handoff
 The documentation owner reviews the note for accuracy. The regression reviewer checks positive and negative results. Any unresolved ownership or source mismatch stays blocked. Keep historical receipts and existing acceptance requirements unchanged.
 
