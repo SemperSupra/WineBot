@@ -13,7 +13,7 @@ This index guides documentation and routine regression work. The current owning 
 ## ID
 P0-DOC-NAV-01
 ## Input
-Read the opening, phased plan and dated acceptance map in this file. Check the current owner version decision before changing version guidance.
+Repository: SemperSupra/WineBot. Starting revision for this review: fbb42fff69e608e1589ccc42a78a3add97067d04. Read the opening, phased plan and dated acceptance map in docs/roadmaps/2026-11-autonomous-rdte-hardware-gates.md. Check the owner version decision in the owning DLE before changing version guidance.
 ## Output
 A short navigation note distinguishing accepted main, the target version and historical evidence.
 ## Stop
@@ -25,7 +25,7 @@ The note identifies the baseline and target separately, links readers to the cur
 ## ID
 P0-DOC-REG-01
 ## Input
-Read the P0-DOC-NAV-01 card and its proposed note. Use a disposable text fixture for the regression check.
+Read P0-DOC-NAV-01 in this file. On the documentation branch, run the Documentation work card checks workflow. Its Python unittest checks the two cards and missing or empty field fixtures. Review the note separately for accuracy.
 ## Output
 Report whether each required field exists and contains nonempty text. Return the command, result and source revision to the documentation reviewer.
 ## Stop
