@@ -36,7 +36,7 @@ jobs:
           class CardTests(unittest.TestCase):
               def test_real_cards(self):
                   doc = pathlib.Path("docs/roadmaps/2026-11-autonomous-rdte-hardware-gates.md").read_text()
-                  for name in ("P0-DOC-NAV-01", "P0-DOC-REG-01"):
+                  for name in ("P0-DOC-NAV-01", "P0-DOC-REG-01", "P7-DOC-RELEASE-01"):
                       with self.subTest(name=name):
                           section = doc.split("### " + name + "\n", 1)[1]
                           section = re.split(r"(?m)^(?:### |---$)", section, maxsplit=1)[0]
