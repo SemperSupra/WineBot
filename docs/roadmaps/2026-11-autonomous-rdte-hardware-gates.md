@@ -1,5 +1,14 @@
 # WineBot R020: Autonomous RDTE, deployment and hardware-qualification roadmap
 
+## Delivery sequencing — 2026-12-22
+
+- P0: WinInspect identifies its pinned v0.5.0 qualification candidate and records the owner's decision on candidate use, supported scope and limitations.
+- P1A and P1B: WinBot and WineBot continue standalone ordinary application acceptance independently. Once authorized, each qualifies against the same pinned WinInspect candidate.
+- P2: Reconcile compatibility evidence against the exact candidate set. Record failures and affected checks with their owners.
+- P3: Each owner approves release under existing gates. Synchronize consumer pins and validate Foundry against approved assets.
+
+At each checkpoint classify the first unmet dependency as build, qualification, release or authority. If a cycle recurs, record the affected milestones, owner and corrective action, then verify whether work resumes. Candidate use and publication remain subject to existing approvals.
+
 ## Current navigation and ordinary work packages — 2026-12-19
 
 This index guides documentation and routine regression work. The current owning delivery branch and its verified evidence govern implementation. Earlier dated maps and checkpoints below retain historical evidence. Recheck current references and ownership before acting.
