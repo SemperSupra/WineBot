@@ -25,7 +25,7 @@ The note identifies the baseline and target separately, links readers to the cur
 ## ID
 P0-DOC-REG-01
 ## Input
-Read P0-DOC-NAV-01 in this file. On the documentation branch, run the Documentation work card checks workflow. Its Python unittest checks the two cards and missing or empty field fixtures. Review the note separately for accuracy.
+Read P0-DOC-NAV-01 in this file. On rdte/installer-capture-roadmap-20261115, inspect the Documentation work card checks run for the current revision. Its Python unittest checks all three cards and missing or empty field fixtures. Review the note separately for accuracy.
 ## Output
 Report whether each required field exists and contains nonempty text. Return the command, result and source revision to the documentation reviewer.
 ## Stop
