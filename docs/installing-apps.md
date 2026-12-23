@@ -1,5 +1,7 @@
 # Installing Apps
 
+> **Legacy mutable-prefix workflow only.** For the Wine 11 disposable-runtime candidate, consult the [pinned runtime guide](https://github.com/SemperSupra/WineBot/blob/8da8ae2f8d2fa9527914daa9dc16564658686066/docs/disposable-runtime.md). Candidate publication and hardware admission remain separate. Do not mix the legacy and disposable deployment recipes.
+
 This workflow separates installation (into the persistent Wine prefix) from running the app for automation.
 
 ## 1) Place the installer
@@ -51,7 +53,7 @@ Run headless and trigger an automation command after launch:
 ## Notes
 
 - The Wine prefix is stored in the `wineprefix` named volume and persists across runs.
-- To reset the environment, remove the volume: `docker compose -f compose/docker-compose.yml down -v`
+- Restarting or replacing a container is not the same as resetting its persistent Wine prefix. Do not delete the prefix volume to troubleshoot a failed installation. Preserve user files and settings; use a separate disposable instance for a clean test. Any intentional retirement of retained data requires a separately reviewed backup and deletion procedure.
 - If you only have `docker-compose` v1 installed, replace `docker compose` with `docker-compose`.
 
 ## Programmatic / API Usage
