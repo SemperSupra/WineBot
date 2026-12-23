@@ -1,5 +1,7 @@
 # Troubleshooting
 
+> **Legacy development troubleshooting.** The Wine 11 disposable-runtime candidate has a separate [pinned operator guide](https://github.com/SemperSupra/WineBot/blob/8da8ae2f8d2fa9527914daa9dc16564658686066/docs/disposable-runtime.md). Follow its documented deployment and retained-state boundaries. Historical diagnostics below do not authorize changes to control roles, policy, or running state.
+
 ## Missing DLLs or runtimes
 
 Use winetricks to install Visual C++ or .NET dependencies:
@@ -41,38 +43,11 @@ VNC Client → x11vnc(:5900) → Xvfb(:99) → explorer.exe /desktop → app.exe
                                            KEYBOARD EVENTS STOP HERE
 ```
 
-**Solutions (in order of preference):**
+**Troubleshooting:**
 
-1. **Use the `/input/key` API endpoint** (recommended for API users and agents):
-   ```
-   POST /input/key {"keys": "Hello World", "window_title": "Notepad"}
-   ```
-   This endpoint defaults to AHK Send injection, which operates inside the Wine
-   process space and bypasses the X11 interception layer entirely. It supports
-   modifier chords (`"ctrl+c"`, `"alt+F4"`), named keys (`"Return"`, `"Escape"`),
-   and plain text.
-
-2. **Enable hybrid control mode** (to access `/apps/run`, `/run/ahk`, `/run/python`):
-   ```bash
-   WINEBOT_ALLOW_HEADLESS_HYBRID=1
-   WINEBOT_INSTANCE_CONTROL_MODE=hybrid
-   ```
-   Then call `POST /control/mode {"mode": "hybrid"}` or restart the container.
-
-3. **Disable the desktop supervisor** (for xdotool/VNC keyboard users):
-   ```bash
-   WINEBOT_SUPERVISE_EXPLORER=0
-   ```
-   Then kill the desktop: `pkill -f "explorer.exe"`
-   Apps will create standalone X11 windows targetable by xdotool/VNC keyboard.
-   You can also set `WINEBOT_INPUT_KEY_BACKEND=xdotool` to use xdotool for
-   `/input/key` calls instead of AHK.
-
-4. **Use mouse-only VNC interaction** (workaround):
-   Mouse click events do reach the desktop and are forwarded to the app.
-   Use VNC framebuffer reads (or the `/screenshot` API) to visually locate
-   UI elements, then click. Keyboard shortcuts can be simulated via on-screen
-   keyboard or menu navigation with mouse clicks.
+- Confirm that the intended application is open and focused, the viewer is connected, and the current session permits keyboard input.
+- If authorized input still does not reach the application, record the application, runtime version, observed status and input method. Reproduce the issue in a separate disposable instance and report it to the runtime maintainer.
+- Do not change control policy or disable the desktop supervisor merely to make a keyboard event succeed.
 
 ## Keyboard injection backend selection
 
@@ -92,13 +67,7 @@ The per-request `backend` field in the JSON payload overrides the global setting
 **Symptom:** API endpoints `/apps/run`, `/run/ahk`, `/run/python`, `/input/*`
 return `HTTP 423: Agent control denied by policy`.
 
-**Root cause:** The container is in `agent-only` control mode (default for headless).
-This mode blocks all agent-initiated app launches, script execution, and input
-injection for safety.
-
-**Fix:** Set `WINEBOT_ALLOW_HEADLESS_HYBRID=1` and
-`WINEBOT_INSTANCE_CONTROL_MODE=hybrid` in the docker-compose environment.
-Then call `POST /control/mode {"mode": "hybrid"}` or restart the container.
+**Interpretation:** A policy refusal is not evidence that the application is broken. Verify the current session role, input ownership and supported capability against the owning runtime documentation. If access is required, ask the instance owner to authorize the intended operation through the normal control workflow. Do not retry by weakening policy or changing deployment settings.
 
 ## CV matching fails
 
