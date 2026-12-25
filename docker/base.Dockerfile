@@ -24,6 +24,7 @@ RUN if [ -f /etc/apt/sources.list ]; then \
         python3 python3-pip gdb \
     && apt-get -y --with-new-pkgs upgrade \
     && curl -sL -o /usr/local/bin/winetricks https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks \
+    && echo "431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b  /usr/local/bin/winetricks" | sha256sum -c - \
     && chmod +x /usr/local/bin/winetricks \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
