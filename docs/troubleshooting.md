@@ -91,11 +91,17 @@ Set `WINEDEBUG` to enable trace channels. Example:
 
 `WINEDEBUG=+seh,+tid,+timestamp`
 
-## docker-compose v1 ContainerConfig error
+## Docker Compose v1 ContainerConfig error
 
-On some hosts with `docker-compose` v1, you may see `ContainerConfig` errors when recreating containers.
-Remove the old container and re-run:
+This is a legacy Compose v1 symptom. Docker has retired Compose v1 in favor
+of the `docker compose` CLI plugin. Check the installed version with
+`docker compose version` and inspect the intended project's service status
+with `docker compose -f compose/docker-compose.yml --profile headless ps`
+from the repository root. These checks do not establish that the Wine 11
+candidate is ready for an update.
 
-`docker-compose -f compose/docker-compose.yml --profile headless rm -f -s winebot`
-
-`docker-compose -f compose/docker-compose.yml --profile headless up -d --build`
+Before any recreation, identify the project and its retained volumes, verify
+a restorable backup, and follow the [pinned candidate operator guide](https://github.com/SemperSupra/WineBot/blob/8da8ae2f8d2fa9527914daa9dc16564658686066/docs/disposable-runtime.md)
+for candidate deployment. Do not remove containers or volumes as a generic
+diagnostic step. Escalate unresolved legacy errors to the instance owner.
+See [Docker's retirement notice](https://docs.docker.com/retired/).
