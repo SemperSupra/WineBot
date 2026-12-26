@@ -175,17 +175,48 @@ docker run --rm --network none --read-only --user 1000:1000 \
   ' >/dev/null 2>&1 || fail corrupt_archive_negative_failed
 echo 'MVP_LAYERED_RESTORE stage=archive_tamper_rejected'
 
-for role in "${roles[@]}"; do
-  dst="$prefix-recovered-$role"
+# Use the same importer for negative and positive restoration. The explicit
+# checksum refusal code distinguishes a corrupt archive from a runner failure.
+restore_role() {
+  local role="$1" dst="$2"
   docker run --rm --network none --read-only --user 1000:1000 \
     --cap-drop ALL --security-opt no-new-privileges --memory 128m \
     --pids-limit 32 --entrypoint /bin/sh \
     -v "$archive:/archive:ro" -v "$dst:/restore" "$image" -ec '
       cd /archive
-      sha256sum -c "$1.sha256" >/dev/null
+      if ! sha256sum -c "$1.sha256" >/dev/null; then exit 41; fi
       test -z "$(find /restore -mindepth 1 -maxdepth 1 -print -quit)"
       tar --no-same-owner --no-same-permissions -C /restore -xf "$1.tar"
-    ' sh "$role" >/dev/null 2>&1 || fail restore_archive
+    ' sh "$role" >/dev/null 2>&1
+}
+
+# Corrupt only a bounded copy of the synthetic userdata archive, never the
+# original prefix or backup. The normal destination must remain empty.
+docker run --rm --network none --read-only --user 1000:1000 \
+  --cap-drop ALL --security-opt no-new-privileges --memory 128m \
+  --pids-limit 32 --entrypoint /bin/sh -v "$archive:/archive" "$image" -ec '
+    cd /archive
+    sha256sum -c userdata.sha256 >/dev/null
+    test "$(stat -c %s userdata.tar)" -le 16777216
+    test ! -e userdata-negative.tar && test ! -e userdata-negative.sha256
+    cp userdata.tar userdata-negative.tar
+    printf tamper >> userdata-negative.tar
+    expected="$(cut -d " " -f1 userdata.sha256)"
+    printf "%s  userdata-negative.tar\n" "$expected" > userdata-negative.sha256
+  ' >/dev/null 2>&1 || fail corrupt_fixture_prepare
+restore_rc=0
+restore_role userdata-negative "$prefix-recovered-userdata" || restore_rc=$?
+test "$restore_rc" -eq 41 || fail corrupt_importer_not_refused
+docker run --rm --network none --read-only --user 1000:1000 \
+  --cap-drop ALL --security-opt no-new-privileges --memory 128m \
+  --pids-limit 32 --entrypoint /bin/sh \
+  -v "$prefix-recovered-userdata:/restore:ro" "$image" -ec '
+    test -z "$(find /restore -mindepth 1 -maxdepth 1 -print -quit)"
+  ' >/dev/null 2>&1 || fail corrupt_importer_changed_destination
+echo 'MVP_LAYERED_RESTORE stage=corrupt_importer_refused_empty_destination'
+
+for role in "${roles[@]}"; do
+  restore_role "$role" "$prefix-recovered-$role" || fail restore_archive
 done
 echo 'MVP_LAYERED_RESTORE stage=six_volumes_restored'
 
