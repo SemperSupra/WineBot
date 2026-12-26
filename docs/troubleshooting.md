@@ -10,9 +10,9 @@ Use winetricks to install Visual C++ or .NET dependencies:
 
 ## 32-bit vs 64-bit prefix
 
-Some applications require 32-bit Wine:
+A 32-bit Windows application does not necessarily require a 32-bit Wine prefix. Wine 11.0 fully supports the new WoW64 mode; pure 32-bit prefixes are deprecated and unsupported in that mode. See the [upstream Wine 11.0 release notes](https://list.winehq.org/hyperkitty/list/wine-releases%40list.winehq.org/message/UL6L2GJ55VYUJ5KUMBZ3TZSXRFJ52QG6/).
 
-`WINEARCH=win32`
+For the Wine 11 candidate, record the application bitness and actual prefix/runtime configuration before diagnosing compatibility. Keep the existing persistent prefix intact; test different configurations only in a separate disposable instance. Do not silently convert or recreate a user's prefix.
 
 ## Fonts look wrong
 
