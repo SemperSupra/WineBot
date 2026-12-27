@@ -1,5 +1,23 @@
 # WineBot R020: Autonomous RDTE, deployment and hardware-qualification roadmap
 
+
+## First operational pilot — execution gate, 2026-12-27
+
+Authority and evidence: [private DLE](https://github.com/mark-e-deyoung/winebot-research/issues/3#issuecomment-8111101439). Scope is ordinary Linux/amd64 Wine 11 runtime on a nominated qualified host, with rights-cleared supported applications. No release, publication, provider, security or hardware approval is implied.
+
+| Order | Owner lane | Acceptance and stop criteria |
+|---|---|---|
+| 1 | #250 integration | Verify exact source and supplier pins, integrate only reviewed changes, run existing public CI at the new head. Stop on concurrent head change or failed checks. |
+| 2 | P1/P7 | On the same candidate, verify independent lifecycle authority, stop/crash/restart, quiesced six-volume backup and corrupt-import refusal, separately pinned update/rollback and app reopen. Stop on ambiguous effects or state loss. |
+| 3 | P2/P5 | Replay a rights-cleared installer independently, verify app save/reopen and uninstall without user-data loss. Test keyboard-only viewer entry/exit, visible focus, status and emergency takeover. Record guest accessibility limitations. |
+| 4 | P3/P4 | Verify source-bound observations and explicit loss reporting. Obtain compatible WinInspect candidate-use authority and native reference for provider-dependent claims. Hold connected CRE claims until independently qualified. |
+| 5 | P6 and independent reviewers | Assemble exact source/image/license inventory, scan and provenance receipts, supported host/device test manifest and rollback runbook. Preserve all eight pre-hardware gates. Run admitted target hardware checks only after admission. |
+| 6 | Release owner | Obtain independent security, custody and publication approval for exact deployable digests. Verify installation, start/stop, recovery and rollback on nominated host before pilot acceptance. |
+| 7 | Pilot operator | Collect opt-in minimized feedback with version, task, expected/actual result and reproducible synthetic case. Triage in DLE, redact before sharing, regression-test fixes and retain rollback. Pause on data loss, control failure or unexpected exposure. |
+
+Parallelize documentation, provider admission and bounded evidence review while the exact candidate qualifies. Serialize source writes and rerun affected checks after changes. Record actual evidence and unresolved gates in the DLE. Historical receipts remain historical. Advanced research, broad compatibility expansion and Wine 9/10 stay deferred.
+
+
 ## Delivery sequencing — 2026-12-22
 
 - P0: WinInspect identifies its pinned v0.5.0 qualification candidate and records the owner's decision on candidate use, supported scope and limitations.
