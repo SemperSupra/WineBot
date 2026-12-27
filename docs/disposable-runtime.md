@@ -160,6 +160,36 @@ desktop canvas remains a pixel surface. It does not itself expose Windows
 application semantics to a screen reader; native assistive-technology and
 application/provider interoperability need their own acceptance evidence.
 
+## Ordinary operator pilot acceptance
+
+Run this checklist only on an admitted exact image and an authorized test
+instance. The current PR qualification receipt is not a deployable image.
+Use synthetic documents and a rights-cleared application for acceptance.
+
+1. Record the approved source revision, image digest, mode, host and supported
+   application. Confirm the instance status and retain the private control
+   directory. Keep tokens out of screenshots, URLs and reports.
+2. Open the dashboard and use the keyboard to reach the viewer and its
+   controls. Verify visible focus, a way to leave the viewer, focus return to
+   the invoking control, and understandable connection and error status.
+   Check the guest application's keyboard behavior separately. Dashboard
+   browser checks alone do not establish guest screen-reader support.
+3. Save a synthetic document, close and reopen it, and verify its contents.
+   Confirm that read-only observers cannot modify the session. Exercise the
+   authorized human takeover and confirm conflicting input is refused.
+4. Stop the named instance and check its status. Restart it and reopen the
+   document. If stop or restart reports uncertain state, preserve the
+   volumes and follow the ownership reconciliation procedure above. Do not
+   delete control reservations or volumes to force a restart.
+5. For an update, verify a quiesced backup and use a separately admitted
+   instance for the new image. Verify restored data and application reopening
+   before accepting the update. Retain the prior instance and backup for
+   rollback. This launcher does not automatically migrate state.
+6. Record pass, fail or not run for each step with the exact source and image
+   identity. Submit only consented, redacted feedback and synthetic
+   reproductions to the owning DLE. Pause the pilot on data loss, failed
+   control arbitration or unexpected exposure.
+
 ## WinInspect and reverse engineering consumers
 
 `GET /health/runtime` is a passive `winebot.runtime/1` capability document.
