@@ -211,7 +211,10 @@ docker compose -f compose/layered.yml exec -T winebot-interactive /bin/bash -euo
   xdotool type --clearmodifiers --delay 20 "IC1-APP-INPUT-PROOF"
   xdotool key --clearmodifiers ctrl+s
   for i in $(seq 1 25); do
-    grep -q IC1-APP-INPUT-PROOF /userdata/ic1-editor.txt && exit 0
+    if cmp -s /userdata/ic1-editor.txt <(printf "ic1-before\nIC1-APP-INPUT-PROOF") ||
+       cmp -s /userdata/ic1-editor.txt <(printf "ic1-before\r\nIC1-APP-INPUT-PROOF"); then
+      exit 0
+    fi
     sleep 1
   done
   echo "MVP_WORKLOAD_EDITOR_CAUSE=save_timeout"
