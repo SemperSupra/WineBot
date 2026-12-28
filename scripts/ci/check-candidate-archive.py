@@ -1,5 +1,6 @@
 """Verify the single-image OCI graph locally. No extraction or publication."""
 
+import gzip
 import hashlib
 import json
 import os
@@ -59,8 +60,35 @@ def inspect_archive(path, image_id, revision):
         require(config["config"]["Labels"]["org.opencontainers.image.revision"] == revision)
         layers = manifest["layers"]
         require(0 < len(layers) == len(config["rootfs"]["diff_ids"]) <= 256)
+        raw_types = {
+            "application/vnd.oci.image.layer.v1.tar",
+            "application/vnd.docker.image.rootfs.diff.tar",
+        }
+        compressed_types = {
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+            "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        }
+        remaining = 16 * 1024**3
+        verified = []
+        for layer, expected in zip(layers, config["rootfs"]["diff_ids"], strict=True):
+            media = layer["mediaType"]
+            require(media in raw_types or media in compressed_types)
+            stored = blob(layer, False)
+            if media in raw_types:
+                remaining -= layer["size"]
+                require(remaining >= 0 and stored == expected)
+            else:
+                member = members["blobs/sha256/" + stored[7:]]
+                digest = hashlib.sha256()
+                with archive.extractfile(member) as stream, gzip.GzipFile(fileobj=stream, mode="rb") as decoded:
+                    while chunk := decoded.read(min(1024**2, remaining + 1)):
+                        remaining -= len(chunk)
+                        require(remaining >= 0)
+                        digest.update(chunk)
+                require("sha256:" + digest.hexdigest() == expected)
+            verified.append(stored)
         return {"local_manifest": subject["digest"], "config": image_id,
-                "layers": [blob(layer, False) for layer in layers]}
+                "layers": verified, "diff_ids": config["rootfs"]["diff_ids"]}
 
 
 def main():
