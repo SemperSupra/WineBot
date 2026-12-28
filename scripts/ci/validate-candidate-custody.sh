@@ -20,4 +20,5 @@ docker run --rm -i --network none --read-only --cap-drop ALL \
     -v "$PWD/artifacts/candidate-images:/evidence:ro" \
     --entrypoint python3 "$runtime_id" - \
     "$source_sha" "$runtime_id" "$instrumented_id" "$runtime_bytes" "$instrumented_bytes" \
+    "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" \
     < scripts/ci/validate-candidate-receipt.py

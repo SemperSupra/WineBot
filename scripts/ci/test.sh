@@ -45,6 +45,9 @@ pytest \
   tests/test_health_system_memory.py \
   tests/test_health_network_observation.py \
   tests/test_candidate_resource_probe.py \
+  tests/test_candidate_receipt.py \
+  tests/test_published_deployment_receipt.py \
+  tests/test_mvp_editor_baseline.py \
   tests/test_disposable_launcher.py \
   tests/test_disposable_layer_contract.py \
   tests/test_layered_volume_preflight.py \

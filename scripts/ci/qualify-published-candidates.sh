@@ -15,6 +15,9 @@ cd "$repo_root"
 source_sha=$(git rev-parse HEAD)
 [[ $source_sha =~ ^[0-9a-f]{40}$ && $source_sha == "${GITHUB_SHA:-}" ]] || fail source_identity
 git diff --quiet --exit-code || fail modified_source
+# Existing receipts must not silently survive a new qualification attempt.
+deployment_receipt=artifacts/candidate-images/deployment.json
+[[ ! -e $deployment_receipt && ! -L $deployment_receipt ]] || fail deployment_receipt_exists
 launcher="$repo_root/scripts/bin/winebot-runtime"
 [[ -f $launcher && ! -L $launcher ]] || fail launcher_missing
 work=$(mktemp -d)
@@ -127,20 +130,31 @@ cleanup() {
         rc=1
     fi
     if [[ $rc == 0 && $all_passed == 1 ]]; then
-        if python3 - "$source_sha" <<'PY'
+        if python3 -E - "$source_sha" "$publication_sha256" "$runtime_image" "$instrumented_image" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" <<'PY'
 import json
+import re
 import sys
 from pathlib import Path
 
+source, receipt_sha256, runtime, instrumented, run_id, run_attempt = sys.argv[1:]
+if not (re.fullmatch(r"[0-9a-f]{40}", source)
+        and re.fullmatch(r"[0-9a-f]{64}", receipt_sha256)
+        and re.fullmatch(r"[0-9]{1,20}", run_id)
+        and re.fullmatch(r"[0-9]{1,6}", run_attempt)
+        and runtime != instrumented
+        and all(re.fullmatch(r"ghcr\.io/sempersupra/winebot@sha256:[0-9a-f]{64}", image)
+                for image in (runtime, instrumented))):
+    raise ValueError("invalid frozen publication identity")
 directory = Path("artifacts/candidate-images")
-publication = json.loads((directory / "publication.json").read_text())
-assert publication["source_revision"] == sys.argv[1]
 report = {
     "schema": "winebot.published-deployment/1",
-    "source_revision": sys.argv[1],
+    "source_revision": source,
+    "publication_receipt_sha256": receipt_sha256,
+    "run_id": run_id,
+    "run_attempt": run_attempt,
     "qualification": "pass",
-    "runtime": publication["runtime"],
-    "instrumented": publication["instrumented"],
+    "runtime": runtime,
+    "instrumented": instrumented,
     "checks": ["actual-host-launcher", "custom-loopback-ports", "observer-role-denial",
                "stop-preserves-all-six-volumes", "saved-name-restart", "new-container-identity",
                "unchanged-credentials", "exact-userdata-replay", "cross-controller-refusal",
@@ -149,7 +163,8 @@ report = {
     "envelope": "public-ubuntu-24.04-single-operator-linux-oci",
     "physical_hardware_qualified": False,
 }
-(directory / "deployment.json").write_text(json.dumps(report, sort_keys=True) + "\n")
+with (directory / "deployment.json").open("x", encoding="utf-8") as stream:
+    stream.write(json.dumps(report, sort_keys=True) + "\n")
 PY
         then
             printf 'WINE11_PUBLISHED_LAUNCHER stage=complete result=pass\n'
@@ -163,30 +178,71 @@ PY
 trap cleanup EXIT
 
 # Only the source-bound, already verified publication receipt admits subjects.
-if ! python3 - "$source_sha" >"$work/subjects" 2>"$work/receipt.log" <<'PY'
+if ! python3 -E - "$source_sha" >"$work/subjects" 2>"$work/receipt.log" <<'PY'
+import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 
+
+def require(condition):
+    if not condition:
+        raise ValueError("publication receipt not admitted")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result)
+        result[key] = value
+    return result
+
+
 path = Path("artifacts/candidate-images/publication.json")
-assert path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536
-report = json.loads(path.read_text())
-assert report["schema"] == "winebot.candidate-publication/1"
-assert report["source_revision"] == sys.argv[1]
-assert report["repository"] == "ghcr.io/sempersupra/winebot"
+# Open once and validate the same bounded bytes used for the custody digest.
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+    raw = stream.read(65537)
+require(0 < len(raw) <= 65536)
+report = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+require(type(report) is dict)
+require(set(report) == {
+    "schema", "source_revision", "repository", "runtime", "instrumented",
+    "public_pull_verified", "pulled_identity_verified", "signatures_verified",
+    "sbom_attestations_verified", "stable_promoted",
+})
+require(report["schema"] == "winebot.candidate-publication/1")
+require(re.fullmatch(r"[0-9a-f]{40}", sys.argv[1]) is not None)
+require(report["source_revision"] == sys.argv[1])
+require(report["repository"] == "ghcr.io/sempersupra/winebot")
 for field in ("pulled_identity_verified", "signatures_verified", "sbom_attestations_verified"):
-    assert report[field] is True
-assert report["stable_promoted"] is False
-assert report["runtime"] != report["instrumented"]
+    require(report[field] is True)
+require(report["stable_promoted"] is False)
+require(report["runtime"] != report["instrumented"])
+pull = report["public_pull_verified"]
+require(type(pull) is dict and set(pull) == {"runtime", "instrumented"})
 for mode in ("runtime", "instrumented"):
+    require(pull[mode] is True or pull[mode] == "not-verified")
     image = report[mode]
-    assert re.fullmatch(r"ghcr\.io/sempersupra/winebot@sha256:[0-9a-f]{64}", image)
-    print(mode + "\t" + image)
+    require(type(image) is str and re.fullmatch(r"ghcr\.io/sempersupra/winebot@sha256:[0-9a-f]{64}", image) is not None)
+# Emit nothing until every field passes; the caller freezes these exact values.
+print(hashlib.sha256(raw).hexdigest())
+print(report["runtime"])
+print(report["instrumented"])
 PY
 then
     fail publication_receipt
 fi
+mapfile -t admitted_subjects <"$work/subjects"
+[[ ${#admitted_subjects[@]} == 3 ]] || fail publication_receipt
+publication_sha256=${admitted_subjects[0]}
+runtime_image=${admitted_subjects[1]}
+instrumented_image=${admitted_subjects[2]}
+unset admitted_subjects
+readonly publication_sha256 runtime_image instrumented_image
 
 probe_ports() {
     # This separate read-only probe selects only the observer credential for
@@ -255,7 +311,11 @@ running_container() {
     printf '%s\n' "$current"
 }
 
-while IFS=$'\t' read -r mode image; do
+for mode in runtime instrumented; do
+    case "$mode" in
+        runtime) image=$runtime_image ;;
+        instrumented) image=$instrumented_image ;;
+    esac
     name="qual-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${mode:0:1}"
     project="winebot-$name"
     if [[ $mode == runtime ]]; then
@@ -403,5 +463,5 @@ PY
         'import pathlib,sys; assert pathlib.Path("/userdata/published-launcher-proof.txt").read_bytes() == (sys.argv[1]+"\n").encode()' \
         "$fixture" || fail "${mode}_unclean_stop_changed_state"
     printf 'WINE11_PUBLISHED_LAUNCHER mode=%s stage=unclean_stop_terminated_and_blocked result=pass\n' "$mode"
-done <"$work/subjects"
+done
 all_passed=1
