@@ -6,6 +6,9 @@ export WINEPREFIX="${WINEPREFIX:-/wineprefix}"
 export DISPLAY="${DISPLAY:-:99}"
 export SCREEN="${SCREEN:-1280x720x24}"
 export MODE="${MODE:-headless}"
+# Deployment selects instrumentation; guest-writable configuration cannot change it.
+export WINEBOT_RUNTIME_MODE="${WINEBOT_RUNTIME_MODE:-runtime}"
+readonly WINEBOT_RUNTIME_MODE
 export WINEBOT_INSTANCE_MODE="${WINEBOT_INSTANCE_MODE:-persistent}"
 export WINEBOT_SESSION_MODE="${WINEBOT_SESSION_MODE:-persistent}"
 if [ -z "${WINEBOT_INSTANCE_CONTROL_MODE:-}" ]; then
@@ -130,6 +133,8 @@ if [ -f "$WINEBOT_INSTANCE_CONFIG" ]; then
     set -a; source "$WINEBOT_INSTANCE_CONFIG"; set +a
 fi
 
+source /scripts/init/runtime-mode.sh
+
 if ! python3 /scripts/internal/validate-winebot-config.py >/tmp/winebot-config-validation.log 2>&1; then
     echo "ERROR: Configuration admission rejected." >&2
     cat /tmp/winebot-config-validation.log >&2 || true
@@ -184,41 +189,46 @@ if [ "${WINEBOT_INPUT_SELF_TEST:-0}" = "1" ]; then
 fi
 
 # Keep container alive or run app
+api_shutdown_committed() {
+    python3 - >/dev/null 2>&1 <<'PY'
+from api.utils.files import read_instance_state
+
+state = read_instance_state()["state"]
+raise SystemExit(0 if state in {"shutting_down", "powering_off"} else 1)
+PY
+}
+
 if [ $# -eq 0 ]; then
     if [ -n "${APP_EXE:-}" ]; then
         echo "--> Launching application: ${APP_EXE} ${APP_ARGS:-}"
-        # We use 'wine' explicitly if it looks like a Windows path or exe
+        EXIT_CODE=0
         if [[ "$APP_EXE" == *.exe ]] || [[ "$APP_EXE" == *.bat ]] || [[ "$APP_EXE" == *.msi ]] || [[ "$APP_EXE" == *\\* ]]; then
-            # Run wine and capture exit code
-            # We don't use 'exec' here because we might want to keep the container alive
-            # or handle cleanup. But for CLI apps, we usually want the container to exit when the app exits.
-            wine "$APP_EXE" ${APP_ARGS:-}
-            EXIT_CODE=$?
-            if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
-                write_instance_state "running" "persistent_mode_app_completed"
-                tail -f /dev/null
-            fi
-            write_instance_state "completed" "oneshot_mode_app_completed"
-            exit $EXIT_CODE
+            wine "$APP_EXE" ${APP_ARGS:-} || EXIT_CODE=$?
         else
-            # Native command
-            "$APP_EXE" ${APP_ARGS:-}
-            EXIT_CODE=$?
-            if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
-                write_instance_state "running" "persistent_mode_app_completed"
-                tail -f /dev/null
-            fi
-            write_instance_state "completed" "oneshot_mode_app_completed"
-            exit $EXIT_CODE
+            "$APP_EXE" ${APP_ARGS:-} || EXIT_CODE=$?
         fi
-    fi
-    if [ "$WINEBOT_INSTANCE_MODE" = "oneshot" ]; then
+        if [ "$WINEBOT_INSTANCE_MODE" = "persistent" ]; then
+            if [ "$EXIT_CODE" -ne 0 ]; then
+                # The API can stop Wine while the foreground workload is still running.
+                if [ "${ENABLE_API:-0}" != "1" ] || ! api_shutdown_committed; then
+                    exit "$EXIT_CODE"
+                fi
+            elif [ "${ENABLE_API:-0}" != "1" ]; then
+                write_instance_state "running" "persistent_mode_app_completed"
+            fi
+            tail -f /dev/null
+        else
+            write_instance_state "completed" "oneshot_mode_app_completed"
+            exit "$EXIT_CODE"
+        fi
+    elif [ "$WINEBOT_INSTANCE_MODE" = "oneshot" ]; then
         echo "ERROR: oneshot mode requires APP_EXE (or explicit command arguments)." >&2
         write_instance_state "failed" "oneshot_missing_workload"
         exit 2
+    else
+        write_instance_state "running" "persistent_mode_keepalive"
+        tail -f /dev/null
     fi
-    write_instance_state "running" "persistent_mode_keepalive"
-    tail -f /dev/null
 else
     "$@"
     EXIT_CODE=$?

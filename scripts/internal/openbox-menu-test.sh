@@ -45,7 +45,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.."; pwd)"
+script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+repo_root="$(cd "$(dirname "$script_path")/../.." && pwd)"
 if [ -z "$menu_path" ]; then
   if [ -f /etc/xdg/openbox/menu.xml ]; then
     menu_path="/etc/xdg/openbox/menu.xml"

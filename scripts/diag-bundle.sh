@@ -1,1 +1,1 @@
-diagnostics/diag-bundle.sh
+bin/diag-bundle.sh

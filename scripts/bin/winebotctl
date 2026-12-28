@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve compatibility entrypoint symlinks before locating repository assets.
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+for _ in {1..40}; do
+  [ -L "$SCRIPT_PATH" ] || break
+  SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+  case "$SCRIPT_PATH" in /*) ;; *) SCRIPT_PATH="$SCRIPT_DIR/$SCRIPT_PATH" ;; esac
+done
+[ ! -L "$SCRIPT_PATH" ] || { echo "ERROR: cyclic CLI entrypoint" >&2; exit 2; }
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PROFILE_CATALOG="${REPO_ROOT}/scripts/internal/profile-catalog.sh"
 if [ -f "$PROFILE_CATALOG" ]; then
@@ -230,6 +239,13 @@ api_request() {
   local idempotent="${4:-$IDEMPOTENT_DEFAULT}"
   local url="${BASE_URL}${path}"
   local cache_key=""
+  local work_id="${WINEBOT_WORK_ID:-}"
+
+  if [ -n "$work_id" ]; then
+    [[ "$work_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$ ]] || die "Invalid WINEBOT_WORK_ID"
+    # A cached response cannot serve as this invocation's admission receipt.
+    idempotent=0
+  fi
 
   if [ "$idempotent" = "1" ] && [ "$method" != "GET" ]; then
     cache_key="$(make_cache_key "$method" "$path" "$body")"
@@ -244,11 +260,14 @@ api_request() {
   if [ -n "$API_TOKEN" ]; then
     headers+=(-H "X-API-Key: $API_TOKEN")
   fi
+  if [ -n "$work_id" ]; then
+    headers+=(-H "X-WineBot-Work-ID: $work_id")
+  fi
   if [ -n "$body" ]; then
     headers+=(-H "Content-Type: application/json")
-    response="$(curl -sS "${headers[@]}" -X "$method" "$url" -d "$body" -w '\n__HTTP_STATUS__:%{http_code}__')"
+    response="$(curl -sS "${headers[@]}" -X "$method" "$url" -d "$body" -w '\n__HTTP_STATUS__:%{http_code}__')" || return $?
   else
-    response="$(curl -sS "${headers[@]}" -X "$method" "$url" -w '\n__HTTP_STATUS__:%{http_code}__')"
+    response="$(curl -sS "${headers[@]}" -X "$method" "$url" -w '\n__HTTP_STATUS__:%{http_code}__')" || return $?
   fi
 
   local status="${response##*__HTTP_STATUS__:}"

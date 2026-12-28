@@ -9,6 +9,7 @@ This is not a test of live-server process isolation or in-flight cancellation.
 
 import asyncio
 import os
+import re
 import subprocess
 import time
 from contextlib import ExitStack
@@ -30,6 +31,77 @@ def fail(stage: str) -> None:
     raise RuntimeError(f"IC1_BROKER_CAUSE={stage}")
 
 
+def unique_window_id(returncode: int, output: str) -> str | None:
+    if returncode or not re.fullmatch(r"[1-9][0-9]{0,9}(?:\r?\n)?", output):
+        return None
+    value = output.rstrip("\r\n")
+    return value if int(value) <= 0xFFFFFFFF else None
+
+
+def exact_append(before: bytes, after: bytes, suffix: bytes) -> bool:
+    return before in (b"ic1-before\nIC1-APP-INPUT-PROOF", b"ic1-before\r\nIC1-APP-INPUT-PROOF") and after == before + suffix
+
+
+def is_editor_title(title: str) -> bool:
+    document, sep, _ = title.rstrip("\r\n").removeprefix("*").partition(" - Notepad++")
+    return bool(sep) and document.replace("\\", "/").rsplit("/", 1)[-1] == "ic1-editor.txt"
+
+
+def read_proof() -> bytes:
+    # The disposable fixture is tiny. Never accept a truncated prefix.
+    with PROOF.open("rb") as stream:
+        return stream.read(1025)
+
+
+def window_identity(window: str) -> tuple[str, str] | None:
+    title = subprocess.run(
+        ["xdotool", "getwindowname", window],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    pid = subprocess.run(
+        ["xdotool", "getwindowpid", window],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    process = unique_window_id(pid.returncode, pid.stdout)
+    if title.returncode or not is_editor_title(title.stdout) or process is None:
+        return None
+    # X11-reported PID is correlation evidence, not a native process oracle.
+    return window, process
+
+
+def verify_oracle_controls() -> None:
+    base = b"ic1-before\nIC1-APP-INPUT-PROOF"
+    crlf = base.replace(b"\n", b"\r\n")
+    windows = [
+        (0, "17\n", "17"), (0, "4294967295\r\n", "4294967295"),
+        (1, "17\n", None), (0, "17\n18\n", None), (0, "17\n17\n", None),
+        (0, "0\n", None), (0, "4294967296\n", None), (0, "１７\n", None),
+        (0, "017\n", None), (0, "garbage\n17\n", None), (0, "", None),
+        (0, "17\n\n", None),
+    ]
+    files = [
+        (base, base + b"z", True), (crlf, crlf + b"z", True),
+        (base, base, False), (base + b"z", base + b"z", False),
+        (base, b"wrong" + base + b"z", False), (base, base + b"zz", False),
+        (base, base + b"z\n", False), (base, crlf + b"z", False),
+        (base, base + b"y", False),
+    ]
+    titles = [
+        ("ic1-editor.txt - Notepad++\n", True),
+        ("*C:\\userdata\\ic1-editor.txt - Notepad++\n", True),
+        ("other.txt - Notepad++", False),
+        ("other-ic1-editor.txt - Notepad++", False),
+        ("ic1-editor.txt - Other", False),
+    ]
+    if any(unique_window_id(rc, value) != expected for rc, value, expected in windows):
+        fail("unexpected_harness_exception")
+    if any(exact_append(before, after, b"z") != expected for before, after, expected in files):
+        fail("unexpected_harness_exception")
+    if any(is_editor_title(title) != expected for title, expected in titles):
+        fail("unexpected_harness_exception")
+    print("IC1_BROKER_ORACLES=26_controls_pass", flush=True)
+
+
 def main() -> None:
     if (
         os.environ.get("GITHUB_ACTIONS") != "true"
@@ -37,17 +109,21 @@ def main() -> None:
         or os.environ.get("WINEBOT_STATE_MODEL") != "layered"
     ):
         fail("unqualified_venue")
-    if not PROOF.is_file() or "IC1-APP-INPUT-PROOF" not in PROOF.read_text():
+    verify_oracle_controls()
+    if not PROOF.is_file():
+        fail("missing_real_editor_baseline")
+    original_bytes = read_proof()
+    if not exact_append(original_bytes, original_bytes, b""):
         fail("missing_real_editor_baseline")
     found = subprocess.run(
-        ["xdotool", "search", "--onlyvisible", "--name", "Notepad++"],
+        ["xdotool", "search", "--onlyvisible", "--name", "Notepad[+][+]"],
         capture_output=True, text=True, timeout=10, check=False,
     )
-    window = next(
-        (x for x in found.stdout.splitlines() if x.isdecimal() and len(x) <= 16),
-        None,
-    )
-    if not window:
+    window = unique_window_id(found.returncode, found.stdout)
+    if window is None:
+        fail("real_window_missing")
+    identity = window_identity(window)
+    if identity is None:
         fail("real_window_missing")
     active = subprocess.run(
         ["xdotool", "windowactivate", "--sync", window],
@@ -56,7 +132,8 @@ def main() -> None:
     if active.returncode:
         fail("real_window_focus")
 
-    original_text = PROOF.read_text()
+    if window_identity(window) != identity or read_proof() != original_bytes:
+        fail("real_window_focus")
 
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, {
@@ -90,8 +167,8 @@ def main() -> None:
             return client.post("/input/key", json=payload, headers=HEADER)
 
         def focused_differential() -> str:
-            # Diagnostic only: same real broker and editor, different X11
-            # delivery primitive. Never waive the original targeted failure.
+            # Diagnostic only: same buffer, NOT an independent cold-state
+            # control. Never waive or reclassify the original targeted failure.
             # This is an isolated disposable desktop; focus checks are not an
             # atomic target-binding guarantee for a shared production desktop.
             for chord in ("ctrl+End", "y", "ctrl+s"):
@@ -99,14 +176,18 @@ def main() -> None:
                     ["xdotool", "getactivewindow"], capture_output=True,
                     text=True, timeout=5, check=False,
                 )
-                if observed.returncode or observed.stdout.strip() != window:
+                if (
+                    unique_window_id(observed.returncode, observed.stdout) != window
+                    or window_identity(window) != identity
+                ):
                     return "focused_xtest_focus_mismatch"
                 if key(chord, targeted=False).status_code != 200:
                     return "focused_xtest_dispatch_failed"
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 # z may have been inserted but not saved by directed delivery.
-                if PROOF.read_text() in (original_text + "y", original_text + "zy"):
+                persisted = read_proof()
+                if any(exact_append(original_bytes, persisted, suffix) for suffix in (b"y", b"zy")):
                     return "focused_xtest_pass"
                 time.sleep(0.25)
             return "focused_xtest_save_failed"
@@ -130,11 +211,13 @@ def main() -> None:
         if grant.status_code != 200:
             fail("grant_denied")
         for chord in ("ctrl+End", "z", "ctrl+s"):
+            if window_identity(window) != identity:
+                fail("real_window_missing")
             if key(chord).status_code != 200:
                 fail("real_key_dispatch")
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if "IC1-APP-INPUT-PROOFz" in PROOF.read_text():
+            if exact_append(original_bytes, read_proof(), b"z"):
                 break
             time.sleep(0.25)
         else:

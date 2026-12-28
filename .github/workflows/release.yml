@@ -15,6 +15,7 @@ permissions:
 # Fail closed on unreviewed automatic Docker BuildKit history artifacts.
 env:
   DOCKER_BUILD_RECORD_UPLOAD: 'false'
+  BASE_IMAGE: ${{ vars.WINEBOT_BASE_IMAGE }}
 
 defaults:
   run:
@@ -65,6 +66,17 @@ jobs:
             }
             core.info(`Release guards passed for tag ${tag} on protected branch main.`);
 
+      - name: Require an immutable admitted Wine 11 release base
+        run: |
+          if [[ ! "$BASE_IMAGE" =~ ^ghcr\.io/sempersupra/winebot-base@sha256:[0-9a-f]{64}$ ]]; then
+            echo 'RELEASE_BASE stage=qualified_wine11_digest_required' >&2
+            echo 'Use Wine 11 Disposable Candidate Images for source-built candidate publication.' >&2
+            exit 1
+          fi
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --user 1000:1000 --entrypoint wine "$BASE_IMAGE" --version \
+            | grep -Eq '^wine-(1[1-9]|[2-9][0-9]|[1-9][0-9]{2})[.]'
+
   smoke-test:
     needs: release-guards
     uses: ./.github/workflows/reusable-build-smoke-gate.yml
@@ -113,7 +125,7 @@ jobs:
           file: winebot/docker/Dockerfile
           target: intent-rel
           build-args: |
-            BASE_IMAGE=${{ vars.WINEBOT_BASE_IMAGE || 'ghcr.io/sempersupra/winebot-base:base-2026-05-04' }}
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
             BUILD_INTENT=rel
           load: true
           push: false
@@ -304,7 +316,7 @@ jobs:
           file: docker/Dockerfile
           target: intent-rel
           build-args: |
-            BASE_IMAGE=${{ vars.WINEBOT_BASE_IMAGE || 'ghcr.io/sempersupra/winebot-base:base-2026-05-04' }}
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
             BUILD_INTENT=rel
             VCS_REF=${{ github.sha }}
             BUILD_DATE=${{ github.run_id }}
@@ -323,7 +335,7 @@ jobs:
           file: docker/Dockerfile
           target: intent-rel-runner
           build-args: |
-            BASE_IMAGE=${{ vars.WINEBOT_BASE_IMAGE || 'ghcr.io/sempersupra/winebot-base:base-2026-05-04' }}
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
             BUILD_INTENT=rel-runner
             VCS_REF=${{ github.sha }}
             BUILD_DATE=${{ github.run_id }}

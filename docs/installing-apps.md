@@ -3,6 +3,7 @@
 > [Disposable Layer Architecture](disposable-layer-architecture.md).
 > Never use the legacy `down -v` reset on persistent user data; layered
 > deployments use external volumes and immutable application packages.
+> See the [disposable runtime operator guide](disposable-runtime.md) for the current Wine 11 candidate; publication and hardware admission remain separate.
 >
 # Installing Apps
 
@@ -57,7 +58,7 @@ Run headless and trigger an automation command after launch:
 ## Notes
 
 - The Wine prefix is stored in the `wineprefix` named volume and persists across runs.
-- To reset the environment, remove the volume: `docker compose -f compose/docker-compose.yml down -v`
+- Restarting or replacing a container is not the same as resetting its persistent Wine prefix. Do not delete the prefix volume to troubleshoot a failed installation. Preserve user files and settings; use a separate disposable instance for a clean test. Any intentional retirement of retained data requires a separately reviewed backup and deletion procedure.
 - If you only have `docker-compose` v1 installed, replace `docker compose` with `docker-compose`.
 
 ## Programmatic / API Usage

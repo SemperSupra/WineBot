@@ -1,11 +1,13 @@
 import contextlib
+import ipaddress
 import os
 import platform
+import socket
 import time
 
 from fastapi import APIRouter
 
-from api.core import wininspect
+from api.core import runtime_modes, wininspect
 from api.core.broker import broker
 from api.core.config_guard import validate_runtime_configuration
 from api.core.recorder import recording_status
@@ -48,6 +50,35 @@ def _process_running(name: str, pid: int | None) -> bool:
         if pid_running(pid):
             return True
     return len(find_processes(name)) > 0
+
+
+def _network_observation() -> dict:
+    """Report a route-selected local address without claiming host exposure.
+
+    An isolated container can have no route to the probe address. That is
+    unavailable address evidence, not an observation of a public address.
+    Even an observed address cannot establish host port/firewall exposure.
+    """
+    result: dict[str, str | bool | None] = {
+        "address_observation": "unavailable",
+        "local_ip": None,
+        "globally_routable": None,
+        "external_exposure": "unverified",
+    }
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0)
+            # UDP connect selects a route; it sends no application payload.
+            sock.connect(("10.254.254.254", 1))
+            address = ipaddress.ip_address(sock.getsockname()[0])
+    except (OSError, ValueError):
+        return result
+    result.update(
+        address_observation="observed",
+        local_ip=str(address),
+        globally_routable=address.is_global,
+    )
+    return result
 
 
 def _evaluate_invariants() -> dict:
@@ -124,7 +155,7 @@ def health_check():
         os.path.join(wineprefix, "system.reg")
     )
 
-    required_tools = ["winedbg", "gdb", "ffmpeg", "xdotool", "xdpyinfo", "Xvfb"]
+    required_tools = runtime_modes.required_tools()
     tools_started = time.perf_counter()
     missing = [t for t in required_tools if not check_binary(t)["present"]]
     emit_operation_timing(
@@ -156,38 +187,15 @@ def health_check():
         metric_name="health.storage_check.latency",
     )
 
-    # Security check: Detect public IP exposure with VNC
-    import socket
-
-    def is_public_ip(ip):
-        if not ip or ip == "127.0.0.1":
-            return False
-        parts = ip.split(".")
-        if len(parts) != 4:
-            return True  # IPv6 or invalid
-        # Private ranges: 10.x, 172.16-31.x, 192.168.x
-        if parts[0] == "10":
-            return False
-        if parts[0] == "192" and parts[1] == "168":
-            return False
-        return not (parts[0] == "172" and 16 <= int(parts[1]) <= 31)
-
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0)
-        s.connect(("10.254.254.254", 1))
-        local_ip = s.getsockname()[0]
-        s.close()
-    except Exception:
-        local_ip = "unknown"
-
+    network_observation = _network_observation()
     vnc_enabled = os.getenv("ENABLE_VNC", "0") == "1"
     vnc_password = os.getenv("VNC_PASSWORD")
     security_warning = None
     if vnc_enabled:
-        if is_public_ip(local_ip):
+        if network_observation["globally_routable"] is True:
             security_warning = (
-                f"VNC EXPOSED: Container has public IP {local_ip}. Use SSH tunneling."
+                "VNC uses globally routable local IP "
+                f"{network_observation['local_ip']}; verify host firewall and binding."
             )
         elif not vnc_password:
             security_warning = "VNC INSECURE: VNC is enabled without a password."
@@ -205,6 +213,7 @@ def health_check():
     invariant_report = _evaluate_invariants()
     payload = {
         "status": status,
+        "runtime_mode": runtime_modes.mode(),
         "hostname": platform.node(),
         "x11": "connected" if x11.get("ok") else "unavailable",
         "wineprefix": "ready" if prefix_ok else "missing",
@@ -217,6 +226,7 @@ def health_check():
             "paths": storage,
         },
         "security_warning": security_warning,
+        "network_observation": network_observation,
         "uptime_seconds": int(time.time() - START_TIME),
         "invariants_ok": invariant_report["ok"],
     }
@@ -385,14 +395,14 @@ async def health_windows():
             else (listing.get("error") or listing.get("stderr"))
         ),
     }
-    if wininspect.enabled() and wininspect.installed():
+    if wininspect.provider_status()["wire_compatible"]:
         try:
             wi_windows = []
-            for item in wininspect.list_top_windows():
+            for item in wininspect.list_top_windows(start=False):
                 hwnd = str(item.get("hwnd") or "").strip()
                 if not hwnd:
                     continue
-                info = wininspect.window_info(hwnd)
+                info = wininspect.window_info(hwnd, start=False)
                 wi_windows.append(info)
             payload["wininspect"] = {
                 "ok": True,
@@ -416,36 +426,27 @@ async def health_windows():
     return payload
 
 
+@router.get("/runtime")
+def health_runtime():
+    """Discover this variant without starting instrumentation or a workload."""
+    return runtime_modes.describe(wininspect.provider_status())
+
+
 @router.get("/wininspect")
 def health_wininspect():
-    """WinInspect daemon status and runtime capabilities."""
-    daemon = wininspect.ensure_daemon(start=True)
-    payload: dict[str, object] = {
-        "enabled": daemon.get("enabled", False),
-        "installed": daemon.get("installed", False),
-        "running": daemon.get("running", False),
-        "host": daemon.get("host"),
-        "port": daemon.get("port"),
-        "daemon": daemon,
-        "tools": {
-            "dir": str(wininspect.tool_dir()),
-            "daemon": str(wininspect.daemon_exe()),
-            "cli": str(wininspect.cli_exe()),
-            "gui": str(wininspect.gui_exe()),
-        },
-    }
-    if not daemon.get("running"):
-        payload["ok"] = False
-        payload["error"] = daemon.get("error")
+    """Observe an existing provider; health polling must never start it."""
+    provider = wininspect.provider_status()
+    payload = {**provider, "ok": False}
+    if not provider["wire_compatible"]:
         return payload
     try:
-        payload["health"] = wininspect.health()
-        payload["capabilities"] = wininspect.capabilities()
-        payload["status"] = wininspect.status()
+        payload["health"] = wininspect.health(start=False)
+        payload["capabilities"] = wininspect.capabilities(start=False)
+        payload["status"] = wininspect.status(start=False)
         payload["ok"] = True
-    except Exception as exc:
-        payload["ok"] = False
-        payload["error"] = str(exc)
+    except Exception:
+        payload["state"] = "unavailable"
+        payload["error"] = "WinInspect health RPC failed"
     return payload
 
 
@@ -501,7 +502,10 @@ def health_tools():
         ),
         "gui_path": str(wininspect.gui_exe()) if wininspect.gui_exe().is_file() else None,
     }
-    missing = [name for name, info in details.items() if not info["present"]]
+    required = runtime_modes.required_tools()
+    for name in required:
+        details.setdefault(name, check_binary(name))
+    missing = [name for name in required if not details[name]["present"]]
     all_ok = len(missing) == 0
     return {"ok": all_ok, "all_ok": all_ok, "missing": missing, "tools": details}
 

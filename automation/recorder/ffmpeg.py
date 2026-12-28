@@ -79,11 +79,11 @@ class FFMpegRecorder:
     def mux_subtitles(
         self, ass_file: str, vtt_file: str, metadata: dict[Any, Any] | None = None,
         chapters_file: str | None = None,
-    ):
+    ) -> bool:
         """Embeds external subtitle and chapter files into the MKV container."""
         if not os.path.exists(self.output_file):
             logger.error(f"Cannot mux: {self.output_file} not found.")
-            return
+            return False
 
         temp_output = self.output_file + ".muxed.mkv"
 
@@ -128,8 +128,10 @@ class FFMpegRecorder:
             )
             os.replace(temp_output, self.output_file)
             logger.info("Subtitles successfully embedded in MKV.")
+            return True
         except subprocess.CalledProcessError as e:
             err = e.stderr.decode()
             logger.error(f"Failed to mux subtitles: {err}")
             if os.path.exists(temp_output):
                 os.remove(temp_output)
+            return False

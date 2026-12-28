@@ -193,8 +193,10 @@ def _emit_command_telemetry(
         payload["tags"]["exit_code"] = exit_code
     try:
         # Reuse bounded writer path to enforce global log size caps.
+        from api.core.operations import operation_correlation
         from api.utils.files import append_trace_event
 
+        payload.update(operation_correlation())
         append_trace_event(path, payload)
     except Exception:
         pass
@@ -259,7 +261,7 @@ def run_command(cmd: list[str]):
         raise Exception(f"Command failed: {e.stderr}")
 
 
-def safe_command(cmd: list[str], timeout: int | None = None) -> dict[str, Any]:
+def safe_command(cmd: list[str], timeout: float | None = None) -> dict[str, Any]:
     to = timeout if timeout is not None else DEFAULT_TIMEOUT
     started = time.perf_counter()
     command_name = (cmd[0] if cmd else "unknown").strip()

@@ -6,7 +6,7 @@ PATTERNS_FILE="${ROOT_DIR}/policy/rel_forbidden_patterns.txt"
 TARGET_INTENT="${TARGET_INTENT:-rel}"
 IMAGE_TAG="${IMAGE_TAG:-winebot:${TARGET_INTENT}-check}"
 DOCKERFILE="${DOCKERFILE:-docker/Dockerfile}"
-BASE_IMAGE="${BASE_IMAGE:-ghcr.io/sempersupra/winebot-base:base-2026-05-04}"
+BASE_IMAGE="${BASE_IMAGE:-winebot-base:wine11-ci}"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "docker command not found" >&2

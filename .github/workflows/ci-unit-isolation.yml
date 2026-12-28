@@ -63,6 +63,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
+      - name: Build pinned Wine 11 runtime dependency
+        run: bash scripts/ci/build-wine11-base.sh
       - name: Build exact WineBot interactive image on public runner
         run: docker compose -f compose/docker-compose.yml --profile interactive build winebot-interactive
       - name: Exercise real interactive health gate

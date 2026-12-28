@@ -12,6 +12,8 @@ from contextlib import nullcontext
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 
 from api.core.broker import broker
 from api.core.models import (
@@ -257,37 +259,76 @@ async def _send_keys(
 
     script_id = uuid.uuid4().hex[:8]
     script_path = os.path.join(session_dir, "scripts", f"key_{script_id}.ahk")
-    os.makedirs(os.path.dirname(script_path), exist_ok=True)
-
     script_lines = [
         "#NoTrayIcon",
         "#NoEnv",
         "#SingleInstance Force",
         "SetKeyDelay, 20, 20",
     ]
-    # Prefer AHK native title matching (window_title) over X11 IDs.
-    # X11 window IDs from xdotool do not correspond to AHK HWNDs.
-    if window_title:
+    # Resolve a literal title to exactly one visible native HWND. Never let a
+    # failed target request degrade to Send on the current foreground window.
+    # An untyped window_id may belong to X11, so it is not a native selector.
+    if window_title is not None:
+        if (
+            not window_title.strip()
+            or len(window_title) > 1024
+            or any(ord(char) < 32 or ord(char) == 127 for char in window_title)
+        ):
+            return {"ok": False, "backend": "ahk", "error": "ahk_target_invalid", "stderr": ""}
+        # Encode title as data, not an AHK command parameter or selector.
+        # Chr expressions avoid AHK escape and selector interpretation.
+        title_expression = " . ".join(f"Chr({ord(char)})" for char in window_title)
         script_lines.extend([
-            'WinActivate, %s' % window_title,
-            'WinWaitActive, %s,, 2' % window_title,
+            f"requested := {title_expression}",
+            "target := 0",
+            "WinGet, matches, List",
+            "Loop, %matches%",
+            "{",
+            "    candidate := matches%A_Index%",
+            "    WinGetTitle, actualTitle, ahk_id %candidate%",
+            "    if (InStr(actualTitle, requested, true) = 1)",
+            "    {",
+            "        if (target)",
+            "            ExitApp, 42",
+            "        target := candidate",
+            "    }",
+            "}",
+            "if (!target)",
+            "    ExitApp, 42",
+            "WinGet, targetPID, PID, ahk_id %target%",
+            "if (!targetPID)",
+            "    ExitApp, 42",
+            "WinActivate, ahk_id %target%",
+            "WinWaitActive, ahk_id %target%,, 2",
+            "if (ErrorLevel)",
+            "    ExitApp, 42",
+            "WinGet, currentPID, PID, ahk_id %target%",
+            "WinGetTitle, currentTitle, ahk_id %target%",
+            "if (currentPID != targetPID || InStr(currentTitle, requested, true) != 1)",
+            "    ExitApp, 42",
+            'if (!WinActive("ahk_id " . target))',
+            "    ExitApp, 42",
         ])
-    elif window_id:
-        hex_id = window_id
-        if window_id.startswith("0x"):
-            hex_id = window_id  # already hex
-        script_lines.extend([
-            "WinActivate, ahk_id %s" % hex_id,
-            "WinWaitActive, ahk_id %s,, 2" % hex_id,
-        ])
+    elif window_id is not None:
+        return {"ok": False, "backend": "ahk", "error": "ahk_native_title_required", "stderr": ""}
     script_lines.append("Send, %s" % ahk_keys)
     script_lines.append("ExitApp")
 
-    with open(script_path, "w") as f:
+    os.makedirs(os.path.dirname(script_path), exist_ok=True)
+    with open(script_path, "w", encoding="utf-8") as f:
         f.write("\n".join(script_lines) + "\n")
 
     cmd = ["ahk", to_wine_path(script_path)]
     result = safe_command(cmd, timeout=timeout)
+    if not result.get("ok") and result.get("exit_code") == 42:
+        return {"ok": False, "backend": "ahk", "error": "ahk_target_unresolved_or_inactive", "stderr": ""}
+    if not result.get("ok"):
+        # Preserve only the fixed command-substrate error classes; never
+        # forward arbitrary error strings from the command helper.
+        if result.get("error") == "timeout":
+            return {"ok": False, "backend": "ahk", "error": "ahk_command_timeout", "stderr": ""}
+        if result.get("error") == "command not found":
+            return {"ok": False, "backend": "ahk", "error": "ahk_command_not_found", "stderr": ""}
     return {
         "ok": result.get("ok", False),
         "backend": "ahk",
@@ -344,7 +385,9 @@ def input_events(
     for line in raw_lines:
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
             continue
         if since_epoch_ms is not None:
             try:
@@ -355,9 +398,18 @@ def input_events(
         if origin is not None:
             if event.get("origin") != origin:
                 continue
-        events.append(event)
+        # Validate both the raw record and the framework's actual response encoding.
+        # The envelope matches the response nesting, including extension fields.
+        try:
+            json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            encoded = jsonable_encoder({"events": [event], "log_path": path})["events"][0]
+            JSONResponse({"events": [encoded], "log_path": path})
+        except (ValueError, RecursionError):
+            continue
+        events.append(encoded)
 
-    return {"events": events, "log_path": path}
+    # Avoid a second recursive framework encoding pass over validated records.
+    return JSONResponse({"events": events, "log_path": path})
 
 
 @router.post("/mouse/click")

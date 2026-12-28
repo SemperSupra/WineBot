@@ -88,6 +88,30 @@ did not improve static text in Xvfb over grayscale in the tested environment.
 Do not claim this preset supplies NVDA/UIA access, a usable human control lease,
 CV-model consistency across different display sizes, or software-renderer gains.
 
+### Browser viewer presentation
+
+The dashboard's **VNC Settings → Viewer presentation** control is a separate,
+browser-local setting. It does not restart Wine or change a runtime profile.
+
+| Viewer setting | Behavior | Intended use |
+| :--- | :--- | :--- |
+| `Human readable` | Fits the remote desktop to the available viewer; scaling can be toggled | Human desktop interaction and supervision |
+| `Computer vision inspection` | Uses unscaled remote pixels, disables scaling controls, removes the agent crosshair and suppresses dashboard animation | Inspecting pixel geometry without viewer decorations covering the application |
+
+The selected viewer setting persists in that browser. Status, connection and
+control-ownership indicators remain visible outside the remote pixel area in
+both modes. Use the runtime `deterministic-cv` visual preset to select Wine's
+96-DPI baseline; the browser setting alone does not select it. For repeatable
+CV comparisons, use source screenshots from the runtime and retain screen
+dimensions, Wine version, application version and visual profile with the
+evidence. Browser screenshots also depend on browser zoom and device pixel ratio.
+
+The dashboard provides keyboard-accessible connection controls, named collapse
+buttons, a mobile drawer with focus return and Escape dismissal, reduced-motion
+support and a persistent remote-display area. These controls do not give a
+screen reader semantic access to pixels inside a Windows application. Qualify
+the application and its accessibility provider separately.
+
 ## Admission Guard Rules
 
 WineBot rejects invalid or contradictory combinations at startup and API admission points.
@@ -111,3 +135,4 @@ The effective control mode is resolved as:
 - `human-only` if either instance/session is `human-only`
 - else `agent-only` if either instance/session is `agent-only`
 - else `hybrid`
+

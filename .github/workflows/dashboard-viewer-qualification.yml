@@ -1,0 +1,28 @@
+name: Dashboard viewer synthetic browser qualification
+on:
+  pull_request:
+    paths:
+      - api/ui/index.html
+      - scripts/ci/qualify-dashboard-viewer.py
+      - .github/workflows/dashboard-viewer-qualification.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dashboard-viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout public-only source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install browser harness
+        run: |
+          python3 -m venv /tmp/winebot-ui-venv
+          /tmp/winebot-ui-venv/bin/pip -q install playwright==1.59.0
+          /tmp/winebot-ui-venv/bin/playwright install --with-deps chromium
+      - name: Qualify keyboard, mobile drawer and CV viewer without a live runtime
+        run: /tmp/winebot-ui-venv/bin/python scripts/ci/qualify-dashboard-viewer.py

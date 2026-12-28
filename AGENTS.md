@@ -15,7 +15,7 @@ release qualified. Existing main legacy behavior is maintained.
 
 ## 1. System Architecture
 
-WineBot is a containerized Windows application runtime (Wine 10.0) with an X11 display stack, controlled via a Python FastAPI.
+WineBot targets Wine 11+ with an X11 display stack and a Python FastAPI. The disposable candidate has separate `runtime` and `instrumented` modes; see `docs/disposable-runtime.md`. Earlier Wine 9/10 evidence is historical, not current qualification.
 
 ### Core Layers
 | Layer | Components | Description |

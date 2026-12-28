@@ -8,29 +8,32 @@ fail() {
   exit 1
 }
 [ "$(id -u)" = 0 ] || fail invalid_identity
-for dir in /state/prefix /state/home /state/config /state/userdata /state/artifacts /state/shared; do
-  [ -d "$dir" ] && [ ! -L "$dir" ] || fail mount_unavailable
-  owner="$(stat -c '%u:%g' "$dir" 2>/dev/null)" || fail mount_unavailable
+inspect_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ] || fail mount_unavailable
+  owner="$(stat -c '%u:%g' "$1" 2>/dev/null)" || fail mount_unavailable
   case "$owner" in
     1000:1000)
-      # Idempotent restart: CAP_CHOWN-only root is NOT permitted to chmod a
-      # user-owned directory. Verify the owner has rwx; never modify it.
-      mode="$(stat -c '%A' "$dir" 2>/dev/null)" || fail mount_unavailable
+      mode="$(stat -c '%A' "$1" 2>/dev/null)" || fail mount_unavailable
       case "$mode" in
         drwx*) ;;
         *) fail permissions_failed ;;
       esac
       ;;
-    0:0)
-      # First deployment only. chmod while root still owns the directory;
-      # afterward CAP_CHOWN alone cannot chmod the now-user-owned path.
-      chmod u+rwx "$dir" >/dev/null 2>&1 || fail permissions_failed
-      chown 1000:1000 "$dir" >/dev/null 2>&1 || fail ownership_failed
-      ;;
-    *)
-      # Existing foreign-owner state is neither ours to migrate nor erase.
-      fail unexpected_ownership
-      ;;
+    0:0) ;;
+    *) fail unexpected_ownership ;;
   esac
+}
+# Complete read-only preflight before changing any volume metadata.
+for dir in /state/prefix /state/home /state/config /state/userdata /state/artifacts /state/shared; do
+  inspect_dir "$dir"
+done
+# Recheck each target before applying its bounded change. This is not a
+# transaction or a substitute for protected generation-bound authority.
+for dir in /state/prefix /state/home /state/config /state/userdata /state/artifacts /state/shared; do
+  inspect_dir "$dir"
+  if [ "$owner" = 0:0 ]; then
+    chmod u+rwx "$dir" >/dev/null 2>&1 || fail permissions_failed
+    chown 1000:1000 "$dir" >/dev/null 2>&1 || fail ownership_failed
+  fi
 done
 echo 'STATE_LAYER_DIAGNOSTIC stage=ready'

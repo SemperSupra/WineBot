@@ -74,11 +74,17 @@ def manual_pause_locked(session_dir: str) -> bool:
     return os.path.exists(lock_path)
 
 
+def auto_pause_idle_seconds(now: float, last_activity: float, session_observed_at: float) -> float:
+    """Give a newly observed session an idle budget without inventing input activity."""
+    return max(0.0, now - max(last_activity, session_observed_at))
+
+
 async def inactivity_monitor_task():
     """Monitor session inactivity and manage recording state."""
     print("--> Inactivity monitor task started.")
 
     last_session_dir = ""
+    session_observed_at = 0.0
     last_auto_pause_at = 0.0
     paused_since = 0.0
     last_sample_at = 0.0
@@ -95,8 +101,10 @@ async def inactivity_monitor_task():
                 await asyncio.sleep(5)
                 continue
 
+            now = time.time()
             if session_dir != last_session_dir:
                 last_session_dir = session_dir
+                session_observed_at = now
                 last_auto_pause_at = 0.0
                 paused_since = 0.0
                 last_sample_at = 0.0
@@ -106,7 +114,10 @@ async def inactivity_monitor_task():
             current_state = status["state"]
 
             now = time.time()
-            idle_time = now - broker.last_activity
+            last_activity = broker.last_activity
+            idle_time = auto_pause_idle_seconds(now, last_activity, session_observed_at)
+            # The observation baseline is not input; only real broker activity can resume.
+            activity_age = now - last_activity
             control_mode = broker.get_state().control_mode.value
             resume_activity_window_sec = _env_int(
                 "WINEBOT_INACTIVITY_RESUME_ACTIVITY_SECONDS", 10, minimum=1
@@ -135,6 +146,7 @@ async def inactivity_monitor_task():
                     tags={
                         "state": current_state,
                         "idle_time_sec": round(idle_time, 3),
+                        "activity_age_sec": round(activity_age, 3),
                         "idle_pause_threshold_sec": idle_pause_sec,
                         "resume_activity_window_sec": resume_activity_window_sec,
                         "min_pause_dwell_sec": min_pause_dwell_sec,
@@ -205,7 +217,7 @@ async def inactivity_monitor_task():
                 can_resume = (
                     not manual_pause_locked(session_dir)
                     and
-                    idle_time <= resume_activity_window_sec
+                    0.0 <= activity_age <= resume_activity_window_sec
                     and pause_dwell_sec >= min_pause_dwell_sec
                     and (now - last_auto_pause_at) >= resume_cooldown_sec
                 )

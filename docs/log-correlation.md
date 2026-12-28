@@ -96,6 +96,30 @@ session-2026-06-21-abc123/
     └── frames/                       # Extracted frames from video
 ```
 
+## Operation diagnostics
+
+Assign an opaque work ID at the dispatcher. Pass it as `WINEBOT_WORK_ID` to the host launcher and `winebotctl`, or send it as the `X-WineBot-Work-ID` API header. Use 1–96 ASCII letters, digits, dots, underscores or hyphens, beginning with a letter or digit. Keep credentials and user content out of correlation IDs. The API generates an ID when one is absent or invalid. `winebotctl` rejects an invalid explicit ID before contacting the API.
+
+Tracked API calls return `X-Request-ID`, `X-WineBot-Work-ID`, and `X-WineBot-Operation-ID`. Use `GET /operations?work_id=<work-id>` to find the operations, `GET /operations/<operation-id>` for the current phase and heartbeat, and `GET /operations/<operation-id>/events?after=0` for the event history. Advance `after` to the last sequence received. `dropped_events` counts events evicted from the bounded history. A heartbeat reports that the operation is still being observed at its current phase. Progress and terminal outcomes come from the execution or reconciliation steps.
+
+Record the work ID, intended operation kind and runtime before submitting a mutation. For a correlated API request, `winebotctl` makes one HTTP attempt and uses no cached response. If the reply is lost, query the same runtime with `scripts/winebotctl api GET '/operations?work_id=<work-id>'` before deciding how to proceed. Use a uniquely matching operation and its event history to reconcile the outcome. Missing, ambiguous or incomplete evidence leaves the outcome unknown. A work ID alone does not deduplicate requests. Keep subsequent calls read-only while the original outcome is unresolved.
+
+Launcher JSON events go to stderr. On verified Docker start or stop, `runtime_id` identifies the same container as the API operation records. Several launcher calls and API startups can share this container ID. Use the API request and operation IDs for individual attempts. The API also adds correlation IDs to session lifecycle and command telemetry records. The API event journal lives under `/artifacts/operations` by default, with one atomic snapshot per operation. Snapshots contain phase, timing, outcome and correlation fields. A restart marks unfinished work as interrupted, and session handover recovery can append its result to the original operation. Request bodies, raw command output, and exception detail stay out of these snapshots.
+
+An active or paused recorder emits its own capture heartbeats, including for automatic startup recording. `GET /logs/tail?source=recorder_events` reads the session’s recorder event log. The recorder includes the segment and timeline IDs, and carries the work and operation IDs when an API request starts capture.
+
+For a managed recorder, stop and resume operation events include the bound `capture_id` from dispatch onward. Join it to the same field in the recorder event log. Stop reconciles against that capture’s finalization receipt even after another recorder starts in the session. Resume requires the original capture to reach recording. An older PID-only recorder can receive a stop, but its operation cannot confirm finalization without a matching receipt.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `WINEBOT_LOG_LEVEL` | `WARNING` in the disposable profile | Threshold for runtime API, Uvicorn and recorder logs. |
+| `WINEBOT_OPERATION_EVENT_LEVEL` | `standard` | `summary` keeps admission, dispatch, reconciliation and outcomes. `standard` includes phase and heartbeat events. `debug` also mirrors API events to the daemon log at `INFO` and includes launcher reservation detail. |
+| `WINEBOT_OPERATION_HEARTBEAT_SECONDS` | `5` | Periodic heartbeat interval from 1 to 3600 seconds. `0` disables periodic ticks while phase changes, completion and reconciliation continue. |
+| `WINEBOT_MAX_OPERATION_RECORDS` | `500` | Retention target for operation records. Active operations stay available while running. |
+| `WINEBOT_OPERATION_RECORD_TTL_SECONDS` | `86400` | Age limit for terminal records when journal retention is checked at startup or admission of new work. |
+
+Set these options before starting the service. The standard headless and interactive, layered, and disposable Compose profiles accept the log level, operation event level, and heartbeat interval from the shell or the Compose environment file. With no log level specified, standard and layered profiles use the runtime build intent's default. In `summary` mode, the API keeps refreshing live heartbeat timestamps while periodic heartbeat events are omitted from the history.
+
 ## Correlation IDs
 
 | ID | Scope | Present In |

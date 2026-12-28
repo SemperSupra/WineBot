@@ -12,7 +12,9 @@ fail() {
   [[ "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] || fail invalid_identity
 prefix="winebot-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 volumes=()
+build_log=""
 cleanup() {
+  if [ -n "$build_log" ]; then rm -f -- "$build_log" || true; fi
   for v in "${volumes[@]}"; do
     docker volume rm "$v" >/dev/null 2>&1 || true
   done
@@ -61,8 +63,15 @@ docker compose -f compose/layered.yml config --quiet >/dev/null 2>&1 || fail com
 
 mkdir -p apps/ci-fixture
 printf 'app-fixture-v1\n' > apps/ci-fixture/version.txt
-docker build -f docker/app-bundle.Dockerfile -t winebot-apps:fixture-v1 . >/dev/null 2>&1 ||
-  fail app_build_v1
+build_log="$(mktemp)" || fail build_log_create
+build_app() {
+  if ! docker build -f docker/app-bundle.Dockerfile -t "$2" . >"$build_log" 2>&1; then
+    python3 scripts/ci/project-candidate-build-log.py "$build_log" --categories-only 2>/dev/null ||
+      printf 'WINE11_CANDIDATE_BUILD category=unknown\n'
+    fail "$1"
+  fi
+}
+build_app app_build_v1 winebot-apps:fixture-v1
 app_image=winebot-apps:fixture-v1
 # Seed only the dedicated applications volume; never mount personal state here.
 docker run --rm --network none --read-only --cap-drop ALL \
@@ -152,8 +161,7 @@ docker run --rm --network none --read-only --user 1000:1000 --cap-drop ALL \
 
 # A different app pack must refuse the old versioned volume without mutation.
 printf 'app-fixture-v2\n' > apps/ci-fixture/version.txt
-docker build -f docker/app-bundle.Dockerfile -t winebot-apps:fixture-v2 . >/dev/null 2>&1 ||
-  fail app_build_v2
+build_app app_build_v2 winebot-apps:fixture-v2
 if docker run --rm --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges -v "$WINEBOT_APP_VOLUME:/winebot-apps" \
   winebot-apps:fixture-v2 >/dev/null 2>&1; then

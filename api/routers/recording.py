@@ -16,10 +16,16 @@ from api.core.models import (
     RecordingStartResponse,
 )
 from api.core.operations import (
+    ObservationFailure,
+    bind_operation_session,
     complete_operation,
     create_operation,
+    current_operation_id,
     fail_operation,
     heartbeat_operation,
+    operation_correlation,
+    operation_step,
+    watch_operation,
 )
 from api.core.recorder import (
     recorder_lock,
@@ -27,6 +33,7 @@ from api.core.recorder import (
     recorder_state,
     write_recorder_state,
 )
+from api.core.recorder_capture import RecorderCapture, capture_phase, current_capture
 from api.core.telemetry import emit_operation_timing
 from api.utils.config import config
 from api.utils.files import (
@@ -50,6 +57,23 @@ from api.utils.files import (
 from api.utils.process import ProcessCapacityError, manage_process, run_async_command
 
 router = APIRouter(prefix="/recording", tags=["recording"])
+
+
+def _recording_stop_outcome(session_dir: str, capture: RecorderCapture) -> bool | ObservationFailure:
+    if capture.capture_id:
+        phase = capture_phase(session_dir, capture)
+        if phase == "failed":
+            return ObservationFailure("Recorder capture finalization failed")
+        return phase == "finalized"
+    if capture.alive():
+        return False
+    return ObservationFailure("Legacy recorder stopped without a matching finalization receipt")
+
+
+def _recording_resume_outcome(session_dir: str, capture: RecorderCapture) -> bool | ObservationFailure:
+    if current_capture(session_dir) != capture:
+        return ObservationFailure("Recorder capture ended or was replaced before resume was observed")
+    return capture_phase(session_dir, capture) == "recording" and current_capture(session_dir) == capture
 
 DEFAULT_SESSION_ROOT = "/artifacts/sessions"
 
@@ -139,6 +163,8 @@ async def start_recording(data: RecordingStartModel | None = Body(default=None))
     )
     recording_timeline_id: str | None = None
     async with recorder_lock:
+        await heartbeat_operation(operation_id, "prepare_recording", "recorder lock acquired", 15,
+                                  event="dispatched")
         if data is None:
             data = RecordingStartModel()
         current_session = read_session_dir()
@@ -218,6 +244,7 @@ async def start_recording(data: RecordingStartModel | None = Body(default=None))
         write_session_state(session_dir, "active")
 
         assert isinstance(session_dir, str)
+        await bind_operation_session(operation_id, session_dir)
         display = data.display or os.getenv("DISPLAY", ":99")
         screen = data.resolution or os.getenv("SCREEN", "1920x1080")
         resolution = parse_resolution(str(screen))
@@ -249,7 +276,13 @@ async def start_recording(data: RecordingStartModel | None = Body(default=None))
             message="starting recorder process",
             progress=40,
         )
-        proc = subprocess.Popen(cmd)
+        correlation = operation_correlation()
+        proc = subprocess.Popen(cmd, env={
+            **os.environ,
+            "WINEBOT_CAPTURE_OPERATION_ID": operation_id,
+            "WINEBOT_CAPTURE_REQUEST_ID": correlation.get("request_id", ""),
+            "WINEBOT_WORK_ID": correlation.get("work_id", operation_id),
+        })
         try:
             manage_process(proc)
         except ProcessCapacityError as exc:
@@ -315,6 +348,8 @@ async def stop_recording_endpoint():
         "recording_stop", session_dir=read_session_dir(), metadata={}
     )
     async with recorder_lock:
+        await heartbeat_operation(operation_id, "prepare_stop", "recorder lock acquired", 15,
+                                  event="phase")
         session_dir = read_session_dir()
         recording_timeline_id = (
             ensure_recording_timeline_id(session_dir) if session_dir else None
@@ -358,154 +393,50 @@ async def stop_recording_endpoint():
             await complete_operation(operation_id, result=result)
             return result
 
-        write_recorder_state(session_dir, RecorderState.STOPPING.value)
+        capture = current_capture(session_dir)
+        if capture is None:
+            raise HTTPException(status_code=409, detail="Current recorder identity is unavailable.")
+        if capture.capture_id is None:
+            write_recorder_state(session_dir, RecorderState.STOPPING.value)
+        await heartbeat_operation(operation_id, "stop_recorder", "dispatching capture stop", 25,
+                                  event="dispatched", capture_id=capture.capture_id)
+
         cmd = [
-            "python3",
-            "-m",
-            "automation.recorder",
-            "stop",
-            "--session-dir",
-            session_dir,
+            "python3", "-m", "automation.recorder", "stop",
+            "--session-dir", session_dir, "--expected-recorder", capture.token,
         ]
-        stop_cmd_timeout_sec = _int_env(
+        stop_timeout = int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS)
+        command = await run_async_command(cmd, timeout=_int_env(
             "WINEBOT_TIMEOUT_RECORDING_STOP_COMMAND_SECONDS",
-            default=min(8, int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS)),
-            minimum=1,
-            maximum=max(1, int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS)),
-        )
-        result = await run_async_command(cmd, timeout=stop_cmd_timeout_sec)
-        if not result["ok"]:
-            error_text = str(result.get("stderr") or result.get("error") or "").strip()
-            lower_error = error_text.lower()
-            if "timed out" in lower_error or "timeout" in lower_error:
-                # Keep API stop responsive when ffmpeg finalization is still draining.
-                if not recorder_running(session_dir):
-                    write_recorder_state(session_dir, RecorderState.IDLE.value)
-                    retention_report = enforce_recording_retention(session_dir)
-                    payload = _action_response(
-                        action="stop",
-                        status="stopped",
-                        recording_timeline_id=recording_timeline_id,
-                        session_dir=session_dir,
-                        operation_id=operation_id,
-                        converged=True,
-                        warning=(
-                            error_text
-                            or "Stop command timed out, but recorder was already down; state reconciled."
-                        ),
-                    )
-                    if retention_report.get("deleted"):
-                        payload["retention"] = retention_report
-                    set_manual_pause_lock(session_dir, False)
-                    write_recording_artifact_manifest(
-                        session_dir, generated_by_action="stop_reconciled"
-                    )
-                    await complete_operation(operation_id, result=payload)
-                    return payload
-                payload = _action_response(
-                    action="stop",
-                    status="stop_requested",
-                    recording_timeline_id=recording_timeline_id,
-                    session_dir=session_dir,
-                    operation_id=operation_id,
-                    converged=False,
-                    warning=(
-                        error_text
-                        or "Stop command timed out; recorder shutdown still in progress."
-                    ),
-                )
-                write_recording_artifact_manifest(
-                    session_dir, generated_by_action="stop_requested"
-                )
-                await complete_operation(operation_id, result=payload)
-                return payload
+            default=min(8, stop_timeout), minimum=1, maximum=max(1, stop_timeout),
+        ))
+        await heartbeat_operation(operation_id, "verify_recorder_stop", "verifying capture finalization", 75,
+                                  event="reconciliation_started")
 
-            failure_grace_sec = _int_env(
-                "WINEBOT_RECORDING_STOP_FAILURE_GRACE_SECONDS",
-                default=max(2, int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS)),
-                minimum=1,
-                maximum=max(2, int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS) * 4),
-            )
-            grace_iters = max(1, int(failure_grace_sec * 5))
-            for _ in range(grace_iters):
-                if not recorder_running(session_dir):
-                    break
-                await asyncio.sleep(0.2)
+        def observe():
+            return _recording_stop_outcome(session_dir, capture)
 
-            # Reconcile against process truth to avoid wedging state at "stopping"
-            # when stop command times out after signaling recorder shutdown.
-            if not recorder_running(session_dir):
-                recover_result = await run_async_command(
-                    [
-                        "python3",
-                        "-m",
-                        "automation.recorder",
-                        "recover",
-                        "--session-dir",
-                        session_dir,
-                    ],
-                    timeout=config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS,
-                )
-                write_recorder_state(session_dir, RecorderState.IDLE.value)
-                retention_report = enforce_recording_retention(session_dir)
-                payload = _action_response(
-                    action="stop",
-                    status="stopped",
-                    recording_timeline_id=recording_timeline_id,
-                    session_dir=session_dir,
-                    operation_id=operation_id,
-                    converged=True,
-                    warning=(
-                        error_text
-                        or recover_result.get("stderr")
-                        or recover_result.get("error")
-                        or "Stop command failed but recorder was already down; state reconciled."
-                    ),
-                )
-                if retention_report.get("deleted"):
-                    payload["retention"] = retention_report
-                set_manual_pause_lock(session_dir, False)
-                write_recording_artifact_manifest(
-                    session_dir, generated_by_action="stop_reconciled"
-                )
-                emit_operation_timing(
-                    session_dir,
-                    feature="recording",
-                    capability="start_stop",
-                    feature_set="recording_and_artifacts",
-                    operation="api_stop",
-                    duration_ms=(time.perf_counter() - op_started) * 1000.0,
-                    result="ok",
-                    source="api",
-                    metric_name="recording.api_stop.latency",
-                    tags={"status": "stopped_reconciled"},
-                )
-                await complete_operation(operation_id, result=payload)
-                return payload
+        error = str(command.get("stderr") or command.get("error") or "").strip()
+        timed_out = "timeout" in error.lower() or "timed out" in error.lower()
+        if command["ok"]:
+            wait = _int_env("WINEBOT_RECORDING_STOP_SYNC_WAIT_SECONDS", 3, 1, max(1, stop_timeout))
+        elif not timed_out:
+            wait = _int_env("WINEBOT_RECORDING_STOP_FAILURE_GRACE_SECONDS",
+                            max(2, stop_timeout), 1, max(2, stop_timeout * 4))
+        else:
+            wait = 0
 
-            await fail_operation(
-                operation_id, error=(error_text or "Failed to stop recorder")
-            )
-            raise HTTPException(
-                status_code=500, detail=(error_text or "Failed to stop recorder")
-            )
-
-        # Keep API stop responsive; finalization can continue asynchronously.
-        sync_wait_sec = _int_env(
-            "WINEBOT_RECORDING_STOP_SYNC_WAIT_SECONDS",
-            default=3,
-            minimum=1,
-            maximum=max(1, int(config.WINEBOT_TIMEOUT_RECORDING_STOP_SECONDS)),
-        )
-        settle_iters = max(1, int(sync_wait_sec * 5))
-        stopped = False
-        for _ in range(settle_iters):
-            if not recorder_running(session_dir):
-                write_recorder_state(session_dir, RecorderState.IDLE.value)
-                stopped = True
+        outcome = observe()
+        for _ in range(wait * 5):
+            if outcome:
                 break
             await asyncio.sleep(0.2)
-        if not stopped:
+            outcome = observe()
+        if isinstance(outcome, ObservationFailure) or (not outcome and not command["ok"] and not timed_out):
+            detail = outcome.reason if isinstance(outcome, ObservationFailure) else (error or "Failed to stop recorder")
+            await fail_operation(operation_id, error=detail)
+            raise HTTPException(status_code=500, detail=detail)
+        if not outcome:
             result = _action_response(
                 action="stop",
                 status="stop_requested",
@@ -513,14 +444,22 @@ async def stop_recording_endpoint():
                 session_dir=session_dir,
                 operation_id=operation_id,
                 converged=False,
-                warning="Recorder stop requested; finalization still in progress.",
+                warning=error or "Recorder stop requested; finalization still in progress.",
             )
-            write_recording_artifact_manifest(
-                session_dir, generated_by_action="stop_requested"
+            write_recording_artifact_manifest(session_dir, generated_by_action="stop_requested")
+            await watch_operation(operation_id, max(5, stop_timeout * 4), observe)
+            return result
+
+        successor = current_capture(session_dir)
+        if successor is not None and successor != capture:
+            result = _action_response(
+                action="stop", status="stopped", recording_timeline_id=recording_timeline_id,
+                session_dir=session_dir, operation_id=operation_id,
             )
             await complete_operation(operation_id, result=result)
             return result
-
+        if capture.capture_id is None:
+            write_recorder_state(session_dir, RecorderState.IDLE.value)
         retention_report = enforce_recording_retention(session_dir)
         result = _action_response(
             action="stop",
@@ -560,6 +499,7 @@ async def pause_recording():
         )
 
     async with recorder_lock:
+        await operation_step("pause_recorder", 20, event="dispatched")
         session_dir = read_session_dir()
         recording_timeline_id = (
             ensure_recording_timeline_id(session_dir) if session_dir else None
@@ -730,7 +670,11 @@ async def resume_recording():
                 tags={"status": RecorderState.IDLE.value, "reason": "not_running"},
             )
             return result
-        if recorder_state(session_dir) != RecorderState.PAUSED.value:
+        capture = current_capture(session_dir)
+        if capture is None:
+            raise HTTPException(status_code=409, detail="Current recorder identity is unavailable.")
+        phase = capture_phase(session_dir, capture)
+        if phase == RecorderState.RECORDING.value:
             result = _action_response(
                 action="resume",
                 status="already_recording",
@@ -751,6 +695,9 @@ async def resume_recording():
                 tags={"status": "already_recording"},
             )
             return result
+        if phase != RecorderState.PAUSED.value:
+            raise HTTPException(status_code=409, detail="Current recorder is not paused.")
+        await operation_step("resume_recorder", 20, event="dispatched", capture_id=capture.capture_id)
         cmd = [
             "python3",
             "-m",
@@ -758,14 +705,15 @@ async def resume_recording():
             "resume",
             "--session-dir",
             session_dir,
+            "--expected-recorder",
+            capture.token,
         ]
         result = await run_async_command(
             cmd, timeout=config.WINEBOT_TIMEOUT_RECORDING_CONTROL_SECONDS
         )
         if not result["ok"]:
             # Handle race where resume target is already reached.
-            current_state = recorder_state(session_dir)
-            if current_state != RecorderState.PAUSED.value and recorder_running(session_dir):
+            if _recording_resume_outcome(session_dir, capture) is True:
                 result = {"ok": True, "stdout": "", "stderr": ""}
             else:
                 raise HTTPException(
@@ -777,8 +725,10 @@ async def resume_recording():
         resumed = False
         for _attempt in range(2):
             for _ in range(settle_iters):
-                current_state = recorder_state(session_dir)
-                if current_state != RecorderState.PAUSED.value and recorder_running(session_dir):
+                outcome = _recording_resume_outcome(session_dir, capture)
+                if isinstance(outcome, ObservationFailure):
+                    raise HTTPException(status_code=409, detail=outcome.reason)
+                if outcome is True:
                     resumed = True
                     break
                 await asyncio.sleep(0.2)
@@ -796,12 +746,18 @@ async def resume_recording():
             session_dir=session_dir,
             converged=True,
         )
-        set_manual_pause_lock(session_dir, False)
+        if current_capture(session_dir) == capture:
+            set_manual_pause_lock(session_dir, False)
         if not resumed:
             result["status"] = "resume_requested"
             result["result"] = "accepted"
             result["converged"] = False
             result["warning"] = "Resume requested; recorder state convergence pending."
+            if operation_id := current_operation_id():
+                await watch_operation(
+                    operation_id, max(1, config.WINEBOT_TIMEOUT_RECORDING_CONTROL_SECONDS),
+                    lambda: _recording_resume_outcome(session_dir, capture),
+                )
         emit_operation_timing(
             session_dir,
             feature="recording",
@@ -812,7 +768,7 @@ async def resume_recording():
             result="ok",
             source="api",
             metric_name="recording.api_resume.latency",
-            tags={"status": "resumed"},
+            tags={"status": result["status"]},
         )
         return result
 
