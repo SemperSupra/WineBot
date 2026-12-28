@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 data = json.loads(Path(sys.argv[1]).read_text())
-assert data.get("Metadata", {}).get("ImageID") == sys.argv[2], "scanner image identity mismatch"
+if data.get("Metadata", {}).get("ImageID") != sys.argv[2]:
+    raise SystemExit("scanner image identity mismatch")
 rows = []
 for result in data.get("Results", []):
     for vuln in result.get("Vulnerabilities") or []:

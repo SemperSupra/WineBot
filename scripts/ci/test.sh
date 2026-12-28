@@ -45,6 +45,7 @@ pytest \
   tests/test_health_system_memory.py \
   tests/test_health_network_observation.py \
   tests/test_candidate_resource_probe.py \
+  tests/test_candidate_archive.py \
   tests/test_candidate_receipt.py \
   tests/test_published_deployment_receipt.py \
   tests/test_mvp_editor_baseline.py \

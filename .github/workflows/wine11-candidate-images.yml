@@ -63,7 +63,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/receipt-lint"
           "$RUNNER_TEMP/receipt-lint/bin/python" -m pip install --only-binary=:all: --no-deps ruff==0.17.8
           "$RUNNER_TEMP/receipt-lint/bin/ruff" check .
-          for suite in candidate_receipt published_deployment_receipt mvp_editor_baseline; do
+          for suite in candidate_archive candidate_receipt published_deployment_receipt mvp_editor_baseline; do
             python3 -I "tests/test_$suite.py"
             python3 -I -O "tests/test_$suite.py"
           done
