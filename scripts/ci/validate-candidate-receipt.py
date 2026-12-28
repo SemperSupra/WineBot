@@ -115,12 +115,19 @@ def validate(report, args):
     require(isinstance(checks, list), "checks_type")
     require(all(isinstance(check, str) and check for check in checks), "check_type")
     require(len(checks) == len(set(checks)), "duplicate_check")
-    require(REQUIRED_CHECKS <= set(checks), "mandatory_check_missing")
+    require(set(checks) >= REQUIRED_CHECKS, "mandatory_check_missing")
+    require(set(checks) == REQUIRED_CHECKS, "unexpected_check")
     images = report.get("images")
     require(isinstance(images, list) and len(images) == 2, "images")
+    require(set(report) == {
+        "schema", "qualification", "source_revision", "envelope", "hosted_runner",
+        "run_id", "run_attempt", "images", "checks", "wininspect_provider_bundled",
+        "hostile_actor_containment_qualified", "physical_hardware_qualified",
+    }, "unexpected_field")
     seen_modes = set()
     for image in images:
         require(isinstance(image, dict), "image_type")
+        require(set(image) == {"mode", "local_image_id", "bytes"}, "image_fields")
         mode = image.get("mode")
         require(isinstance(mode, str) and mode in expected, "image_mode")
         require(mode not in seen_modes, "duplicate_image_mode")

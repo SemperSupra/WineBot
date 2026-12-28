@@ -58,6 +58,15 @@ jobs:
             exit 1
           fi
           test "$output" = 'WINE11_CANDIDATE stage=pre_hardware_admission_required result=fail'
+      - name: Check candidate contracts before building images
+        run: |
+          python3 -m venv "$RUNNER_TEMP/receipt-lint"
+          "$RUNNER_TEMP/receipt-lint/bin/python" -m pip install --only-binary=:all: --no-deps ruff==0.17.8
+          "$RUNNER_TEMP/receipt-lint/bin/ruff" check .
+          for suite in candidate_receipt published_deployment_receipt mvp_editor_baseline; do
+            python3 -I "tests/test_$suite.py"
+            python3 -I -O "tests/test_$suite.py"
+          done
       - name: Free disposable runner build space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
       - name: Build isolated project test runner

@@ -8,6 +8,7 @@ mkdir -p artifacts/candidate-images .cache/candidate-trivy
 scanner=ghcr.io/aquasecurity/trivy@sha256:16f1ee8462d0ba07dd69239150d60ba7b591c55e02dfc33a3fc19710b861d180
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+mkdir -m 0700 "$work/inventory"
 for mode in runtime instrumented; do
     bash scripts/ci/validate-candidate-custody.sh
     image_id="$(docker image inspect --format '{{.Id}}' "winebot:candidate-$mode")"
@@ -33,7 +34,7 @@ for mode in runtime instrumented; do
         --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
         --tmpfs /tmp:rw,nosuid,nodev,size=64m \
         -v "$work/scan.json:/scan.json:ro" \
-        -v "$PWD/artifacts/candidate-images:/out" \
+        -v "$work/inventory:/out" \
         "$scanner" convert --format cyclonedx --output "/out/$mode.cdx.json" /scan.json
     rm -f "$work/image.tar" "$work/scan.json"
     if [ "$scan_status" != 0 ]; then
@@ -42,3 +43,21 @@ for mode in runtime instrumented; do
     fi
     printf 'WINE11_CANDIDATE mode=%s stage=security_scan result=pass\n' "$mode"
 done
+for mode in runtime instrumented; do
+    inventory="$work/inventory/$mode.cdx.json"
+    [[ -f "$inventory" && ! -L "$inventory" && -s "$inventory" ]] || exit 1
+    python3 -I - "$inventory" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    document = json.load(stream)
+if (document.get("bomFormat") != "CycloneDX"
+        or not isinstance(document.get("components"), list)
+        or not document["components"]):
+    sys.exit("WINE11_CANDIDATE stage=inventory result=fail")
+PY
+done
+for mode in runtime instrumented; do
+    install -m 0600 "$work/inventory/$mode.cdx.json" "artifacts/candidate-images/$mode.cdx.json"
+done
+bash scripts/ci/validate-candidate-custody.sh

@@ -66,6 +66,17 @@ class CandidateReceiptTest(unittest.TestCase):
     def test_exact_producer_check_contract(self):
         self.assertEqual(VALIDATOR["REQUIRED_CHECKS"], set(CHECKS))
 
+    def test_only_declared_public_data(self):
+        report = fixture()
+        report["extra"] = "unused"
+        self.check_refused(report, "unexpected_field")
+        report = fixture()
+        report["images"][1]["extra"] = "unused"
+        self.check_refused(report, "image_fields")
+        report = fixture()
+        report["checks"].append("undeclared")
+        self.check_refused(report, "unexpected_check")
+
     def test_valid(self):
         self.path.write_text(json.dumps(fixture()))
         self.assertEqual(self.run_validator(), (

@@ -96,16 +96,16 @@ class PublishedDeploymentReceiptTests(unittest.TestCase):
             "null_image": receipt(runtime=None),
         }
 
-        for options in (["-E"], ["-E", "-O"]):
+        for options in (("-E",), ("-E", "-O")):
             with self.subTest(options=options), tempfile.TemporaryDirectory() as work:
                 directory = Path(work) / "artifacts/candidate-images"
                 directory.mkdir(parents=True)
                 publication = directory / "publication.json"
                 deployment = directory / "deployment.json"
 
-                def run(code, *args):
+                def run(code, *args, interpreter_options=options):
                     return subprocess.run(
-                        [sys.executable, *options, "-c", code, *args],
+                        [sys.executable, *interpreter_options, "-c", code, *args],
                         cwd=work,
                         capture_output=True,
                         text=True,
