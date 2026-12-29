@@ -51,6 +51,7 @@ pytest \
   tests/test_mvp_editor_baseline.py \
   tests/test_disposable_launcher.py \
   tests/test_disposable_layer_contract.py \
+  tests/test_hardware_venue_plan.py \
   tests/test_layered_volume_preflight.py \
   tests/test_mvp_control_safety.py \
   tests/test_mvp_control_api.py \
