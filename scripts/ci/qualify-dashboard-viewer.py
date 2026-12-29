@@ -215,6 +215,8 @@ def qualify(emit_images=False):
                 route.fulfill(status=200, content_type="text/html", body=ui)
             elif url.path == "/ui/core/rfb.js":
                 route.fulfill(status=200, content_type="text/javascript", body=DISPLAY)
+            elif url.path == "/health" and "health_code" in fixture_state:
+                route.fulfill(status=fixture_state["health_code"], json={"status": "ok"})
             elif url.path == "/lifecycle/events":
                 route.fulfill(status=200, json={"events": fixture_state["events"]})
             elif url.path == "/screenshot":
@@ -335,6 +337,10 @@ def qualify(emit_images=False):
                 expect(page.locator("#log-entries")).to_contain_text(f"API click injection failed: {status}")
             assert len(input_calls) == before + 1 and input_calls[-1] == {"x": 1200, "y": 650}
             assert page.get_by_text("API click injected successfully.", exact=True).count() == success
+            feedback = page.locator("#replay-feedback")
+            expected = {403: "Replay denied", 409: "Replay conflict"}.get(status, "Replay outcome unknown")
+            expect(feedback).to_contain_text(expected)
+            expect(feedback).to_have_attribute("role", "status")
             if status == 403:
                 capture(page, "denied", images)
         fixture_state["click_status"] = 200
@@ -510,7 +516,15 @@ def qualify(emit_images=False):
         page.evaluate("window.fixtureDisplays.at(-1).dispatchEvent(new Event('disconnect'))")
         expect(page.locator("#badge-vnc")).to_have_text("disconnected")
         expect(page.locator("#ended-title")).to_be_visible()
+        expect(page.locator("#ended-title")).to_have_text("Desktop viewer disconnected")
+        expect(page.locator("#ended-reason")).to_contain_text("out of date")
+        expect(page.locator("#replay-feedback")).to_be_empty()
         capture(page, "disconnected", images)
+        # Failed HTTP responses must not promote a misleading success body.
+        for code, title in ((403, "Health access denied"), (503, "Health unavailable"), (200, "System Operational")):
+            fixture_state["health_code"] = code
+            page.reload()
+            expect(page.locator("#health-summary-title")).to_have_text(title)
         assert not errors, errors
         assert not unexpected, unexpected
         browser.close()
