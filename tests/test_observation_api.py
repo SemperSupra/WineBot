@@ -1,10 +1,13 @@
-from types import SimpleNamespace
+import asyncio
+import os
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from api.core.broker import InputBroker
 from api.routers import observation
 
 
@@ -15,8 +18,12 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setenv("API_READONLY_TOKEN", "reader-token")
     session = tmp_path / "session-one"
     session.mkdir()
-    monkeypatch.setattr(observation, "read_session_dir", lambda: str(session))
-    monkeypatch.setattr(observation.broker, "get_state", lambda: SimpleNamespace(session_id="session-one"))
+    (session / "session.state").write_text("active")
+    pointer = tmp_path / "pointer"
+    pointer.write_text(str(session))
+    monkeypatch.setattr(observation.files, "SESSION_FILE", str(pointer))
+    monkeypatch.setattr(observation, "broker", InputBroker())
+    asyncio.run(observation.broker.update_session("session-one", True))
     app = FastAPI()
     app.include_router(observation.router)
     return TestClient(app)
@@ -86,8 +93,9 @@ def test_cursor_from_previous_session_is_rejected(client, monkeypatch, tmp_path)
     cursor = client.get("/observation/open", headers=HEADERS).json()["cursor"]
     other = tmp_path / "session-two"
     other.mkdir()
-    monkeypatch.setattr(observation, "read_session_dir", lambda: str(other))
-    monkeypatch.setattr(observation.broker, "get_state", lambda: SimpleNamespace(session_id="session-two"))
+    (other / "session.state").write_text("active")
+    Path(observation.files.SESSION_FILE).write_text(str(other))
+    asyncio.run(observation.broker.update_session("session-two", True))
     poll = Mock()
     monkeypatch.setattr(observation.wininspect, "observer_poll", poll)
     assert client.get("/observation/poll", params={"cursor": cursor}, headers=HEADERS).status_code == 409
@@ -99,7 +107,7 @@ def test_handover_during_read_does_not_release_old_events(client, monkeypatch):
     cursor = client.get("/observation/open", headers=HEADERS).json()["cursor"]
 
     def handover(*_args):
-        monkeypatch.setattr(observation.broker, "get_state", lambda: SimpleNamespace(session_id="session-two"))
+        asyncio.run(observation.broker.update_session("session-two", True))
         return {"next_sequence": 4, "events": [{"kind": "DO_NOT_RELEASE"}]}
 
     monkeypatch.setattr(observation.wininspect, "observer_poll", handover)
@@ -269,3 +277,64 @@ def test_capability_transport_success_does_not_start_or_attest(client, monkeypat
     assert result.json()["observer"]["state"] == "ready"
     assert "SYNTHETIC_RAW" not in result.text
     request.assert_called_once_with("observer.capabilities", start=False)
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_same_name_reactivation_invalidates_cursor(client, monkeypatch, during):
+    monkeypatch.setattr(observation.wininspect, "observer_open", opened)
+    cursor = client.get("/observation/open", headers=HEADERS).json()["cursor"]
+
+    def transition():
+        asyncio.run(observation.broker.update_session("session-two", True))
+        asyncio.run(observation.broker.update_session("session-one", True))
+
+    def provider(*_args):
+        transition()
+        return {"next_sequence": 4, "events": [{"kind": "DO_NOT_RELEASE"}]}
+
+    poll = Mock(side_effect=provider)
+    monkeypatch.setattr(observation.wininspect, "observer_poll", poll)
+    if not during:
+        transition()
+    response = client.get("/observation/poll", params={"cursor": cursor}, headers=HEADERS)
+    assert response.status_code == 409
+    assert "DO_NOT_RELEASE" not in response.text
+    assert poll.call_count == int(during)
+
+
+@pytest.mark.parametrize("change", ["pointer", "directory", "suspended", "pending", "restart"])
+def test_observation_refuses_changed_receipt(client, monkeypatch, tmp_path, change):
+    monkeypatch.setattr(observation.wininspect, "observer_open", opened)
+    cursor = client.get("/observation/open", headers=HEADERS).json()["cursor"]
+    pointer = Path(observation.files.SESSION_FILE)
+    target = Path(pointer.read_text())
+    if change == "pointer":
+        replacement = tmp_path / "replacement"
+        replacement.write_text(str(target))
+        os.replace(replacement, pointer)
+    elif change == "directory":
+        target.rename(tmp_path / "retained")
+        target.mkdir()
+        (target / "session.state").write_text("active")
+    elif change == "suspended":
+        (target / "session.state").write_text("suspended")
+    elif change == "pending":
+        (target / "session.transition.json").write_text("{}")
+    else:
+        monkeypatch.setattr(observation, "_CURSOR_KEY", b"new-process-key" * 2)
+    poll = Mock()
+    monkeypatch.setattr(observation.wininspect, "observer_poll", poll)
+    response = client.get("/observation/poll", params={"cursor": cursor}, headers=HEADERS)
+    assert response.status_code == 409
+    poll.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux cooperative lock witness")
+def test_observer_refuses_busy_transaction(client, monkeypatch):
+    provider = Mock()
+    monkeypatch.setattr(observation.wininspect, "observer_open", provider)
+    with observation.session_transaction_fence() as acquired:
+        assert acquired
+        response = client.get("/observation/open", headers=HEADERS)
+    assert response.status_code == 409
+    provider.assert_not_called()
