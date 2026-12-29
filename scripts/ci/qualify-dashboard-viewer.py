@@ -215,6 +215,8 @@ def qualify(emit_images=False):
                 route.fulfill(status=200, content_type="text/html", body=ui)
             elif url.path == "/ui/core/rfb.js":
                 route.fulfill(status=200, content_type="text/javascript", body=DISPLAY)
+            elif url.path == "/health" and "health_code" in fixture_state:
+                route.fulfill(status=fixture_state["health_code"], json={"status": "ok"})
             elif url.path == "/lifecycle/events":
                 route.fulfill(status=200, json={"events": fixture_state["events"]})
             elif url.path == "/screenshot":
@@ -518,6 +520,11 @@ def qualify(emit_images=False):
         expect(page.locator("#ended-reason")).to_contain_text("out of date")
         expect(page.locator("#replay-feedback")).to_be_empty()
         capture(page, "disconnected", images)
+        # Failed HTTP responses must not promote a misleading success body.
+        for code, title in ((403, "Health access denied"), (503, "Health unavailable"), (200, "System Operational")):
+            fixture_state["health_code"] = code
+            page.reload()
+            expect(page.locator("#health-summary-title")).to_have_text(title)
         assert not errors, errors
         assert not unexpected, unexpected
         browser.close()

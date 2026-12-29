@@ -2093,7 +2093,7 @@
       } catch (err) {}
     }
 
-    function refreshHealthSummary(healthData, lifecycleData, x11Data) {
+    function refreshHealthSummary(healthData, lifecycleData, x11Data, httpStatus) {
         const card = document.getElementById("health-summary-card");
         const icon = document.getElementById("health-summary-icon");
         const title = document.getElementById("health-summary-title");
@@ -2110,7 +2110,14 @@
             return reason === "missing" || reason === "restarted";
         });
         
-        if (criticalIssues.length > 0) {
+        if (!healthData || !["ok", "degraded"].includes(healthData.status)) {
+            card.classList.add("issues");
+            icon.textContent = "●";
+            icon.style.color = "var(--warn)";
+            const denied = httpStatus === 401 || httpStatus === 403;
+            title.textContent = denied ? "Health access denied" : "Health unavailable";
+            detail.textContent = denied ? "Check your session permissions." : "Current service status could not be verified.";
+        } else if (criticalIssues.length > 0) {
             card.classList.add("issues");
             icon.textContent = "⚠️";
             icon.style.color = "var(--danger)";
@@ -2209,7 +2216,7 @@
         const lifecycleData = lifecycleRes ? await safeJson(lifecycleRes) : null;
         const x11Data = x11Res ? await safeJson(x11Res) : null;
 
-        refreshHealthSummary(healthData, lifecycleData, x11Data);
+        refreshHealthSummary(healthRes?.ok ? healthData : null, lifecycleData, x11Data, healthRes?.status);
         updateRuntimeSummary(runtimeRes?.ok ? await safeJson(runtimeRes) : null);
         
         // Fetch control state if session is active
@@ -2411,6 +2418,7 @@
           logLifecycleEvents(eventsData.events || []);
         }
       } catch (err) {
+        refreshHealthSummary(null, null, null);
         setBadge(badgeHealth, "/health: error", "error");
         pollFailureStreak += 1;
         if (pollFailureStreak >= 2) {
