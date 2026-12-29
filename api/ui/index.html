@@ -1252,7 +1252,9 @@
     drawerBackdrop.addEventListener("click", () => setDrawerOpen(false, true));
     narrowViewport.addEventListener("change", () => {
       const wasInPanel = controlPanel.contains(document.activeElement);
+      const leavingToggle = !narrowViewport.matches && document.activeElement === mobileMenuToggle;
       setDrawerOpen(false, narrowViewport.matches && wasInPanel);
+      if (leavingToggle) controlPanel.focus();
     });
     document.getElementById("skip-controls").addEventListener("click", (event) => {
       event.preventDefault();
