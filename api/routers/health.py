@@ -240,7 +240,7 @@ def health_check():
         feature_set="runtime_foundation",
         operation="health_check",
         duration_ms=(time.perf_counter() - op_started) * 1000.0,
-        result="ok" if status == "ok" else "degraded",
+        result=payload["status"],
         source="api",
         metric_name="health.check.latency",
     )

@@ -335,6 +335,8 @@ def qualify(emit_images=False):
                 expect(page.locator("#log-entries")).to_contain_text(f"API click injection failed: {status}")
             assert len(input_calls) == before + 1 and input_calls[-1] == {"x": 1200, "y": 650}
             assert page.get_by_text("API click injected successfully.", exact=True).count() == success
+            if status == 403:
+                capture(page, "denied", images)
         fixture_state["click_status"] = 200
         print("UI_EVIDENCE_SCOPE=synthetic_click_refusal_controls_pass")
         page.locator("#vnc-container").evaluate("element => { element.scrollLeft = 0; element.scrollTop = 0; }")
@@ -505,6 +507,10 @@ def qualify(emit_images=False):
             page.locator("#btn-screenshot-download").click()
         assert direct.value.path().read_bytes() == SCREENSHOT
         print("UI_EVIDENCE_SCOPE=synthetic_observation_retention_and_screenshot_controls_pass")
+        page.evaluate("window.fixtureDisplays.at(-1).dispatchEvent(new Event('disconnect'))")
+        expect(page.locator("#badge-vnc")).to_have_text("disconnected")
+        expect(page.locator("#ended-title")).to_be_visible()
+        capture(page, "disconnected", images)
         assert not errors, errors
         assert not unexpected, unexpected
         browser.close()
