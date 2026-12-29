@@ -82,3 +82,23 @@ def test_no_route_does_not_hide_missing_vnc_password(ready_health, monkeypatch):
     assert result["status"] == "degraded"
     assert result["network_observation"]["address_observation"] == "unavailable"
     assert "without a password" in result["security_warning"]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_aggregate_timing_tracks_final_health(ready_health, monkeypatch, valid):
+    ready_health.getsockname.return_value = ("127.0.0.1", 12345)
+    monkeypatch.setattr(
+        health,
+        "_evaluate_invariants",
+        lambda: {"ok": valid, "violations": [] if valid else ["fixture"]},
+    )
+    aggregate = []
+
+    def capture(*_, **fields):
+        if fields["operation"] == "health_check":
+            aggregate.append(fields["result"])
+
+    monkeypatch.setattr(health, "emit_operation_timing", capture)
+    result = health.health_check()
+    assert result["status"] == ("ok" if valid else "degraded")
+    assert aggregate == [result["status"]]
