@@ -414,6 +414,12 @@ def qualify(emit_images=False):
         expect(page.locator("#control-panel")).to_have_attribute("inert", "")
         page.set_viewport_size({"width": 1440, "height": 900})
         expect(page.locator("#control-panel")).not_to_have_attribute("inert", "")
+        expect(page.locator("#control-panel")).to_be_focused()
+        page.set_viewport_size({"width": 980, "height": 720})
+        expect(page.locator("#mobile-menu-toggle")).to_be_focused()
+        page.set_viewport_size({"width": 981, "height": 720})
+        expect(page.locator("#control-panel")).to_be_focused()
+        page.set_viewport_size({"width": 1440, "height": 900})
         page.emulate_media(reduced_motion="reduce")
         assert page.locator(".vnc-toolbar").evaluate(
             "element => getComputedStyle(element).transitionDuration"

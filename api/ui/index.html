@@ -1250,9 +1250,20 @@
     }
     mobileMenuToggle.addEventListener("click", () => setDrawerOpen(!controlPanel.classList.contains("open"), true));
     drawerBackdrop.addEventListener("click", () => setDrawerOpen(false, true));
+    // A media query can hide and blur the focused element before its change event.
+    let lastDrawerFocus = null;
+    document.addEventListener("focusin", (event) => {
+      lastDrawerFocus = event.target === mobileMenuToggle || controlPanel.contains(event.target)
+        ? event.target : null;
+    });
+    document.addEventListener("pointerdown", () => { lastDrawerFocus = null; }, true);
     narrowViewport.addEventListener("change", () => {
-      const wasInPanel = controlPanel.contains(document.activeElement);
+      const current = document.activeElement === document.body ? lastDrawerFocus : document.activeElement;
+      const wasInPanel = controlPanel.contains(current);
+      const leavingToggle = !narrowViewport.matches && current === mobileMenuToggle;
+      lastDrawerFocus = null;
       setDrawerOpen(false, narrowViewport.matches && wasInPanel);
+      if (leavingToggle) controlPanel.focus();
     });
     document.getElementById("skip-controls").addEventListener("click", (event) => {
       event.preventDefault();
