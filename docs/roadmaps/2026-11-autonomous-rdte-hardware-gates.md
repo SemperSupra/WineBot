@@ -18,6 +18,166 @@ Authority and evidence: [private DLE](https://github.com/mark-e-deyoung/winebot-
 Parallelize documentation, provider admission and bounded evidence review while the exact candidate qualifies. Serialize source writes and rerun affected checks after changes. Record actual evidence and unresolved gates in the DLE. Historical receipts remain historical. Advanced research, broad compatibility expansion and Wine 9/10 stay deferred.
 
 
+## Three-audience execution queue — 2026-12-29
+
+This expands the first pilot gates above. Use the existing P lanes. Letters below are local to this section. No new release or hardware authority.
+
+**Start here.** Pick one of A, B, C or F for independent evidence work. Read the selected card and the pilot gates. Claim only that ID and one output path in the owning work record. Check for an existing writer. Default to read-only work in a disposable checkout. A coordinator serializes source changes and verifies receipts. Do not merge, publish packages, change credentials or run private CI. Standard public Actions can exercise reviewed public fixtures only.
+
+**Inputs.** Product [#250](https://github.com/SemperSupra/WineBot/pull/250) at 3156070c4038e29d18e3dd6d74aaabd27a0af6af. Browser delta [#275](https://github.com/SemperSupra/WineBot/pull/275) at 2b2a0be7f72101c3a6022f37d1ce6dce57b341a0, [workflow](https://github.com/SemperSupra/WineBot/blob/2b2a0be7f72101c3a6022f37d1ce6dce57b341a0/.github/workflows/dashboard-viewer-qualification.yml). [Owned fixture](https://github.com/mark-e-deyoung/instrumented-utilities/tree/30ea09846898e5448af427aed91ae1bc13fea41f/wine) and [run](https://github.com/mark-e-deyoung/instrumented-utilities/actions/runs/52557464356). Ask the coordinator for approved local copies if artifacts expire. Record git rev-parse HEAD and compare to the selected pin. On drift stop that comparison and request a rebase. Never combine passes on different revisions as an integrated pass.
+
+**Sequence.** Ready means permitted to start evidence work only. A dash means no predecessor. D and L follow A. B unlocks G and H. E requires A and B plus host admission. I follows A and D. J follows G and H only when justified. K requires D and E. L starts early and collects later receipts without becoming their prerequisite. Decompose a large card into one operation, viewport, locale or failure at a time. Only the coordinator closes the aggregate.
+
+**Decision.** First pilot needs A/B/D/E/K and relevant H/L evidence plus all existing pilot gates. Fix observed blocking defects in G. C and F are independent until their capabilities are claimed. I and J are distribution options. For three-audience acceptance require a fresh human, a script and a reasoning client to complete the same save/reopen and refusal/recovery journey on one admitted candidate, each from clean state with a distinct marker. Require C functional proof for an MCP claim. No actor may inherit another's results.
+
+**Return one receipt.** ID, subcase, revision and digest, mode, host or fixture, command or steps, expected and actual effect, evidence locator, cleanup, PASS/FAIL/BLOCKED/DEFERRED and next owner. For a block give the first missing input. Never mark skipped as passed. Discard disposable changes after preserving evidence. Revert only your isolated patch. Report any changed authority or irreversible operation before proceeding.
+
+### P0-UX-A
+## ID
+P0-UX-A
+## Input
+Inventory. Requires -. Read api/server.py, api/routers, api/ui/index.html, scripts/winebotctl and scripts/wb. Capture help with bash scripts/winebotctl --help in a clean checkout. Compare each operation with documented clients and tool declarations.
+## Output
+One row per operation and client with source symbol, required mode, authority, result, failure and test link. Start with health, session list, save/reopen, stop and recovery.
+## Stop
+Unknown version or missing evidence means unknown for that cell. Continue independent rows.
+## Acceptance
+Every operation has an owner and supported, absent, unverified or out-of-scope disposition. A declared tool without a working call stays unverified.
+
+### P2-UX-B
+## ID
+P2-UX-B
+## Input
+Browser baseline. Requires -. Use the #275 browser workflow at the pinned head. Run python scripts/ci/qualify-dashboard-viewer.py under its Playwright environment. In a separate test-only copy capture synthetic desktop, narrow drawer, disconnected and denial states.
+## Output
+Viewport, keys, expected focus, actual focus, redacted screenshot and first divergence per state.
+## Stop
+No live endpoints, real sessions or credentials. If browser cannot start record harness failure.
+## Acceptance
+Reproduce resize in both directions twice. Tab, reverse Tab and Escape preserve a visible route back. Blocked requests never display success. Retain one failing assertion from a deliberate fixture change.
+
+### P4-UX-C
+## ID
+P4-UX-C
+## Input
+MCP discovery. Requires -. Search candidate, history and approved adapter inventories for an existing server. Compare the pinned tools manifest. If found use an isolated test client to initialize, list tools and call read-only health on a disposable fixture.
+## Output
+Server location and version, transport, tool diff and sanitized request/result pairs. If absent return a gap and a minimal adapter test proposal.
+## Stop
+Do not install an unknown server or create a competing one. Block live calls without an admitted fixture.
+## Acceptance
+Discovery can close with documented absence. Functional credit requires negotiated initialization, schema validation, health, unknown-tool refusal, disconnect, cancellation and clean reconnect. Cancellation alone never proves an operation stopped.
+
+### P1-UX-D
+## ID
+P1-UX-D
+## Input
+Result consistency. Requires A. Take one mismatched health or session-list row. Compare API response, CLI exit and displayed state under success, denied, unavailable and timed-out fixtures. Correct one owning mapper with a regression test.
+## Output
+One small patch or a no-change receipt and four input/output pairs. Preserve existing wire versions.
+## Stop
+Escalate a breaking schema change or uncertain effect. Never retry a mutation to infer success.
+## Acceptance
+Existing consumers still parse success. Denied, unsupported and unknown remain distinct. A lost response produces no false success or automatic second effect.
+
+### P2-UX-E
+## ID
+P2-UX-E
+## Input
+Operator journey. Requires A B. On an admitted disposable instance follow docs/disposable-runtime.md, Ordinary operator pilot acceptance. Give a fresh operator the goal only. Start, save a synthetic marker, close, reopen, compare contents, stop and restore from the approved baseline.
+## Output
+Per-step expected and observed state, marker digest, time, interventions, task completion and recovery receipt.
+## Stop
+Hold for exact host and image admission. Stop on unintended input, data loss or unexpected exposure.
+## Acceptance
+Two clean trials per supported mode with matching content after reopen, no developer hints and verified cleanup. Missing host is blocked.
+
+### P3-UX-F
+## ID
+P3-UX-F
+## Input
+Semantic readback. Requires -. Use only the owned Edit fixture and approved read-only observation route. Replay the pinned Windows and Wine traces first. Compare role, value result, owner and generation before and after replacement.
+## Output
+Property-level table with backend, mode, provider, result and loss. Label replay separately from installed observations.
+## Stop
+No provider injection or fallback input. Hold installed phase for provider admission. Reject missing identity or expired observations.
+## Acceptance
+Per platform verify three matches, two stale refusals and three future refusals. Preserve unsupported UIA values. Demonstrate timeout refusal. Replay cannot close live acceptance.
+
+### P2-UX-G
+## ID
+P2-UX-G
+## Input
+Navigation. Requires B. Select the first observed task failure in B or E. In api/ui/index.html change only that task path. Prioritize session state, control owner and recovery. Keep advanced tools reachable.
+## Output
+Before/after browser test and one reversible UI patch. Queue behind any writer of the same file.
+## Stop
+No observed friction means defer. Stop if authority, API or control semantics change.
+## Acceptance
+Repeat the failed task unaided, verify focus and status on both widths, and rerun B. Revert on any lost control or new failure.
+
+### P2-UX-H
+## ID
+P2-UX-H
+## Input
+Access and languages. Requires B. Exercise status, refusal and recovery in English, German and Thai. Check keyboard, visible focus, 200% zoom, high contrast and screen-reader output. Record browser shell and guest separately.
+## Output
+Per locale and task record visible label, announcement, clipping, focus return and stable machine code. Assign one defect per failed state.
+## Stop
+Unavailable language or assistive technology stays unverified or unsupported. Never infer guest accessibility from canvas focus.
+## Acceptance
+No trapped focus or lost actions. Critical status is announced and localized texts preserve the same machine result. Require real assistive technology for each claimed pairing.
+
+### P1-UX-I
+## ID
+P1-UX-I
+## Input
+Client distribution. Requires A D. Start with the existing CLI. Test clean installation in a disposable user directory, help, health, denied response, update, rollback and removal against a fixture.
+## Output
+Dependency list, exact artifact identity, exit codes and before/after directory comparison.
+## Stop
+Defer SDK generation until a named consumer demonstrates a missing capability. No registry publication.
+## Acceptance
+Works without a source checkout, preserves configuration and leaves no unexpected files. Repeat per supported platform. A shell test alone cannot qualify an SDK.
+
+### P2-UX-J
+## ID
+P2-UX-J
+## Input
+Desktop option. Requires G H. Only if a measured browser limitation remains, test installable web presentation in a disposable profile. Compare launch, disconnect, reconnect and uninstall with the browser.
+## Output
+Task comparison and recommendation to keep or retire the prototype.
+## Stop
+Defer if no demonstrated benefit. Reject cached session data, offline control or a second control implementation.
+## Acceptance
+Use the same authority and API. No stale controls after disconnect. Removal restores baseline. Native packaging needs a separate owner decision.
+
+### P5-UX-K
+## ID
+P5-UX-K
+## Input
+Handoff and recovery. Requires D E. Use a named synthetic session. Exercise observer denial, authorized operator takeover, conflicting request refusal, lost reply and explicit handback. Inspect independent application state before resuming.
+## Output
+Ordered actor, owner, request, disposition and effect ledger. Attach recovery and cleanup evidence.
+## Stop
+Only admitted isolated hosts. Halt on ambiguous ownership or duplicate effect. Preserve state for review.
+## Acceptance
+One owner, zero observer effects, zero stale actions and at most one effect per accepted request. Verify recovery after interruption. Repeat through MCP only after C functional acceptance.
+
+### P7-UX-L
+## ID
+P7-UX-L
+## Input
+Regression and feedback. Requires A. Map each accepted result to an existing test or minimal new fixture. Start with B focus loss and D timeout. Reproduce once before fixing and twice after. Keep opt-in field reports private.
+## Output
+Regression index linking task, revision, clean command, failing control, successful replay and outstanding gates.
+## Stop
+Never publish live traces. Missing setup or skipped tests cannot clear acceptance.
+## Acceptance
+An independent actor reproduces the failure and fix. Every required row has evidence or a visible hold. Reopen on drift. Field feedback requires a real consenting pilot.
+
+---
+
 ## Delivery sequencing — 2026-12-22
 
 - P0: WinInspect identifies its pinned v0.5.0 qualification candidate and records the owner's decision on candidate use, supported scope and limitations.
