@@ -536,12 +536,12 @@ def qualify(emit_images=False):
                 probe = browser.new_page(locale=locale, viewport={"width": width, "height": 844})
                 probe.route("**/*", fulfill)
                 probe.on("pageerror", lambda error: errors.append(str(error)))
-                for _ in range(2):
+                for repetition in range(2):
                     for code, state, heading in zip((403, 503, 200), ("denied", "unavailable", "ready"), headings):
                         fixture_state["health_code"] = code
                         probe.goto("http://winebot.test/ui/")
                         if width == 390:
-                            probe.locator("#mobile-menu-toggle").click()
+                            probe.locator("#mobile-menu-toggle").press("Enter")
                         card = probe.locator("#health-summary-card")
                         expect(card).to_be_visible()
                         expect(card).to_have_attribute("lang", locale[:2])
@@ -549,7 +549,35 @@ def qualify(emit_images=False):
                         expect(card).to_have_attribute("data-state", state)
                         expect(probe.locator("#health-summary-title")).to_have_text(heading)
                         assert card.evaluate("node => node.scrollWidth <= node.clientWidth + 1")
+                        if width == 390 and repetition == 1:
+                            probe.emulate_media(forced_colors="active", reduced_motion="reduce")
+                            probe.set_viewport_size({"width": 320, "height": 720})
+                            probe.add_style_tag(content="html { font-size: 200% !important; }")
+                            expect(probe.locator("#control-panel")).to_be_focused()
+                            expect(card).to_have_attribute("aria-atomic", "true")
+                            assert heading in card.aria_snapshot()
+                            assert card.evaluate("""node => {
+                              const panel = node.closest("#control-panel");
+                              const focus = getComputedStyle(panel);
+                              const box = panel.getBoundingClientRect();
+                              const items = [node, ...node.querySelectorAll(".summary-title,.summary-detail"),
+                                panel.querySelector(".panel-header"), panel.querySelector(".mode-toggle")];
+                              return matchMedia("(forced-colors: active)").matches &&
+                                parseFloat(getComputedStyle(document.documentElement).fontSize) >= 32 &&
+                                focus.outlineStyle !== "none" && parseFloat(focus.outlineWidth) >= 2 &&
+                                items.every(el => {
+                                  const rect = el.getBoundingClientRect();
+                                  return el.scrollWidth <= el.clientWidth + 1 &&
+                                    rect.left >= box.left - 1 && rect.right <= box.right + 1;
+                                });
+                            }"""), (locale, state)
+                            probe.keyboard.press("Escape")
+                            expect(probe.locator("#mobile-menu-toggle")).to_be_focused()
+                            expect(probe.locator("#control-panel")).to_have_attribute("inert", "")
+                            probe.set_viewport_size({"width": width, "height": 844})
+                            probe.emulate_media(forced_colors="none", reduced_motion="no-preference")
                 probe.close()
+        print("UI_EVIDENCE_SCOPE=health_forced_colors_320_double_text_pass")
         print("UI_EVIDENCE_SCOPE=health_three_locales_two_widths_two_repeats_pass")
         assert not errors, errors
         assert not unexpected, unexpected
