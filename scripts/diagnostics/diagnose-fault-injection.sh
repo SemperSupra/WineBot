@@ -39,10 +39,23 @@ wait_openbox_ok() {
   return 1
 }
 
+# A healthy response alone cannot establish that the original process exited.
+wait_openbox_ok
+before="$(pgrep -x openbox)"
+[[ "$before" =~ ^[0-9]+$ ]] || exit 1
 echo "[fault] injecting openbox termination..."
 api_curl -X POST "${API_URL}/apps/run" \
   -H "Content-Type: application/json" \
-  -d '{"path":"pkill","args":"-f openbox","detach":false}' >/dev/null || true
+  -d '{"path":"pkill","args":"-f openbox","detach":false}' >/dev/null
+for _ in {1..20}; do
+  [ -d "/proc/$before" ] || break
+  sleep 0.25
+done
+if [ -d "/proc/$before" ]; then
+  echo "[fault] FAIL: original process still present" >&2
+  exit 1
+fi
+echo "[fault] original process exited"
 
 echo "[fault] requesting openbox restart..."
 api_curl -X POST "${API_URL}/openbox/restart" >/dev/null
@@ -53,4 +66,6 @@ if ! wait_openbox_ok; then
   exit 1
 fi
 
+after="$(pgrep -x openbox)"
+[[ "$after" =~ ^[0-9]+$ && "$after" != "$before" ]] || exit 1
 echo "[fault] PASS: openbox recovery validated"
