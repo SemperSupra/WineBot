@@ -525,6 +525,32 @@ def qualify(emit_images=False):
             fixture_state["health_code"] = code
             page.reload()
             expect(page.locator("#health-summary-title")).to_have_text(title)
+        # Run in fresh contexts with native browser locales and the same isolated routes.
+        cases = {
+            "en-US": ("Health access denied", "Health unavailable", "System Operational"),
+            "de-DE": ("Zugriff auf den Systemstatus verweigert", "Systemstatus nicht verfügbar", "System betriebsbereit"),
+            "th-TH": ("ไม่มีสิทธิ์ดูสถานะระบบ", "ไม่สามารถดูสถานะระบบได้", "ระบบพร้อมใช้งาน"),
+        }
+        for locale, headings in cases.items():
+            for width in (390, 1440):
+                probe = browser.new_page(locale=locale, viewport={"width": width, "height": 844})
+                probe.route("**/*", fulfill)
+                probe.on("pageerror", lambda error: errors.append(str(error)))
+                for _ in range(2):
+                    for code, state, heading in zip((403, 503, 200), ("denied", "unavailable", "ready"), headings):
+                        fixture_state["health_code"] = code
+                        probe.goto("http://winebot.test/ui/")
+                        if width == 390:
+                            probe.locator("#mobile-menu-toggle").click()
+                        card = probe.locator("#health-summary-card")
+                        expect(card).to_be_visible()
+                        expect(card).to_have_attribute("lang", locale[:2])
+                        expect(card).to_have_attribute("role", "status")
+                        expect(card).to_have_attribute("data-state", state)
+                        expect(probe.locator("#health-summary-title")).to_have_text(heading)
+                        assert card.evaluate("node => node.scrollWidth <= node.clientWidth + 1")
+                probe.close()
+        print("UI_EVIDENCE_SCOPE=health_three_locales_two_widths_two_repeats_pass")
         assert not errors, errors
         assert not unexpected, unexpected
         browser.close()
