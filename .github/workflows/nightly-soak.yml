@@ -46,6 +46,12 @@ jobs:
       - name: Wait for service health
         run: scripts/ci/wait-for-container-health.sh compose/docker-compose.yml interactive winebot-interactive 120 2
 
+      - name: Run fault injection diagnostics
+        id: run_fault_injection
+        run: |
+          docker compose -f compose/docker-compose.yml exec -T --user winebot \
+            -e WINEBOT_DISPOSABLE_SUPERVISOR_TEST=1 winebot-interactive /scripts/diagnostics/diagnose-fault-injection.sh
+
       - name: Run soak test
         id: run_soak_test
         env:
@@ -58,12 +64,6 @@ jobs:
           docker compose -f compose/docker-compose.yml exec -T --user winebot \
             -e DURATION_SECONDS -e INTERVAL_SECONDS -e MAX_LOG_MB -e MAX_SESSION_MB \
             winebot-interactive /scripts/diagnostics/soak-resource-bounds.sh nightly
-
-      - name: Run fault injection diagnostics
-        id: run_fault_injection
-        run: |
-          docker compose -f compose/docker-compose.yml exec -T --user winebot \
-            winebot-interactive /scripts/diagnostics/diagnose-fault-injection.sh
 
       - name: Run profile matrix tests
         id: run_profile_matrix

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # EXECUTION: IN_CONTAINER — injects faults into running Wine processes
-# STATUS: LEGACY — manually invoked for resilience testing; not part of CI pipeline
+# Opt-in disposable interactive CI fixture only. No app broker changes.
 set -euo pipefail
 
 API_URL="${API_URL:-http://localhost:8000}"
@@ -39,33 +39,29 @@ wait_openbox_ok() {
   return 1
 }
 
-# A healthy response alone cannot establish that the original process exited.
+if [[ "${WINEBOT_DISPOSABLE_SUPERVISOR_TEST:-}" != 1 || "${MODE:-}" != interactive ||
+      "${WINEBOT_SUPERVISE_EXPLORER:-1}" != 1 || ! -f /.dockerenv ||
+      "$(id -un)" != winebot || "$API_URL" != http://localhost:8000 ]]; then
+  echo "[fault] disposable local supervisor fixture required" >&2
+  exit 2
+fi
 wait_openbox_ok
-before="$(pgrep -x openbox)"
-[[ "$before" =~ ^[0-9]+$ ]] || exit 1
-echo "[fault] injecting openbox termination..."
-api_curl -X POST "${API_URL}/apps/run" \
-  -H "Content-Type: application/json" \
-  -d '{"path":"pkill","args":"-f openbox","detach":false}' >/dev/null
-for _ in {1..20}; do
-  [ -d "/proc/$before" ] || break
-  sleep 0.25
+before="$(pgrep -u "$(id -u)" -x openbox)"
+[[ "$before" =~ ^[1-9][0-9]+$ && "$(cat "/proc/$before/comm")" == openbox ]] || exit 1
+echo "[fault] requesting termination of the fixture window manager"
+kill -TERM "$before"
+deadline=$((SECONDS + RECOVERY_TIMEOUT_SECONDS))
+while (( SECONDS < deadline )); do
+  after="$(pgrep -u "$(id -u)" -x openbox || true)"
+  if [[ ! -d "/proc/$before" && "$after" =~ ^[1-9][0-9]+$ && "$after" != "$before" ]]; then
+    echo "[fault] original process exited and replacement observed"
+    wait_openbox_ok
+    sleep 2
+    [[ "$(pgrep -u "$(id -u)" -x openbox)" == "$after" ]] || exit 1
+    echo "[fault] PASS: supervisor replaced Openbox and lifecycle reports it running"
+    exit 0
+  fi
+  sleep 1
 done
-if [ -d "/proc/$before" ]; then
-  echo "[fault] FAIL: original process still present" >&2
-  exit 1
-fi
-echo "[fault] original process exited"
-
-echo "[fault] requesting openbox restart..."
-api_curl -X POST "${API_URL}/openbox/restart" >/dev/null
-
-echo "[fault] verifying recovery..."
-if ! wait_openbox_ok; then
-  echo "[fault] FAIL: openbox did not recover within ${RECOVERY_TIMEOUT_SECONDS}s" >&2
-  exit 1
-fi
-
-after="$(pgrep -x openbox)"
-[[ "$after" =~ ^[0-9]+$ && "$after" != "$before" ]] || exit 1
-echo "[fault] PASS: openbox recovery validated"
+echo "[fault] FAIL: supervisor replacement not observed" >&2
+exit 1
