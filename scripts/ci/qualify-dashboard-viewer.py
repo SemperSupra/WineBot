@@ -536,7 +536,7 @@ def qualify(emit_images=False):
                 probe = browser.new_page(locale=locale, viewport={"width": width, "height": 844})
                 probe.route("**/*", fulfill)
                 probe.on("pageerror", lambda error: errors.append(str(error)))
-                for repeat in range(2):
+                for _ in range(2):
                     for code, state, heading in zip((403, 503, 200), ("denied", "unavailable", "ready"), headings):
                         fixture_state["health_code"] = code
                         probe.goto("http://winebot.test/ui/")
