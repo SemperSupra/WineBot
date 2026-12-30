@@ -827,7 +827,10 @@
     #dashboard { height: 100vh; height: 100dvh; min-height: 0; }
     #app { overflow: hidden; }
     #control-panel { flex: 0 0 350px; min-width: 0; padding: 20px; gap: 14px; }
-    .panel-header { align-items: center; gap: 16px; }
+    .panel-header { align-items: center; flex-wrap: wrap; gap: 16px; }
+    #control-panel > .panel-header, #system-summary { flex: none; min-width: 0; overflow-wrap: anywhere; }
+    .panel-header > *, .mode-toggle span { min-width: 0; max-width: 100%; }
+    .runtime-summary .badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
     .runtime-summary { display: flex; flex-wrap: wrap; gap: 6px; }
     #runtime-mode-note { margin: 8px 0 12px; line-height: 1.4; }
     .panel-header h1 { font-size: 1.3rem; }
@@ -871,6 +874,9 @@
     @media (forced-colors: active) {
       button, input, select, textarea, .badge, .panel-section { border: 1px solid ButtonText; }
       :focus-visible { outline-color: Highlight; }
+      #control-panel:focus-visible { outline-offset: -4px; }
+      .summary-card { border: 2px solid CanvasText; }
+      .summary-card.issues { border-style: dashed; }
     }
     @media (max-width: 980px) {
       #vnc-viewport { min-height: 0; }
