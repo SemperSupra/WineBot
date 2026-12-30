@@ -224,6 +224,9 @@
     }
 
     .summary-text {
+        min-width: 0;
+        overflow-wrap: anywhere;
+        line-height: 1.45;
         flex: 1;
     }
 
@@ -949,8 +952,8 @@
             <span id="runtime-provider-badge" class="badge compact">WinInspect: checking</span>
           </div>
           <p id="runtime-mode-note" class="hint">Checking available runtime capabilities.</p>
-          <div class="summary-card" id="health-summary-card">
-              <div class="summary-icon" id="health-summary-icon">●</div>
+          <div class="summary-card" id="health-summary-card" role="status" aria-live="polite" aria-atomic="true">
+              <div class="summary-icon" id="health-summary-icon" aria-hidden="true">●</div>
               <div class="summary-text">
                   <div class="summary-title" id="health-summary-title">System Initializing</div>
                   <div class="summary-detail" id="health-summary-detail">Connecting to WineBot API...</div>
@@ -2110,32 +2113,57 @@
             return reason === "missing" || reason === "restarted";
         });
         
+        const language = (globalThis.navigator?.language || "en").split("-")[0].toLowerCase();
+        const locale = ["de", "th"].includes(language) ? language : "en";
+        const messages = {
+          en: {
+            denied: ["Health access denied", "Check your session permissions."],
+            unavailable: ["Health unavailable", "Current service status could not be verified."],
+            critical: ["System Issues Detected", "Check these processes"],
+            degraded: ["Service degraded", "Check Health Details for warnings."],
+            ready: ["System Operational", "Core runtime services running. Session"],
+            active: "Active"
+          },
+          de: {
+            denied: ["Zugriff auf den Systemstatus verweigert", "Prüfen Sie die Berechtigungen Ihrer Sitzung."],
+            unavailable: ["Systemstatus nicht verfügbar", "Der aktuelle Zustand der Dienste konnte nicht geprüft werden."],
+            critical: ["Systemprobleme erkannt", "Prüfen Sie diese Prozesse"],
+            degraded: ["Betrieb eingeschränkt", "Prüfen Sie die Warnungen unter „Health Details“."],
+            ready: ["System betriebsbereit", "Die Kerndienste laufen. Sitzung"],
+            active: "Aktiv"
+          },
+          th: {
+            denied: ["ไม่มีสิทธิ์ดูสถานะระบบ", "ตรวจสอบสิทธิ์ของเซสชันนี้"],
+            unavailable: ["ไม่สามารถดูสถานะระบบได้", "ไม่สามารถยืนยันสถานะปัจจุบันของบริการได้"],
+            critical: ["พบปัญหาในระบบ", "ตรวจสอบกระบวนการต่อไปนี้"],
+            degraded: ["ระบบทำงานได้บางส่วน", "ตรวจสอบคำเตือนในส่วน Health Details"],
+            ready: ["ระบบพร้อมใช้งาน", "บริการหลักทำงานอยู่ เซสชัน"],
+            active: "ใช้งานอยู่"
+          }
+        }[locale];
+        let state;
         if (!healthData || !["ok", "degraded"].includes(healthData.status)) {
-            card.classList.add("issues");
-            icon.textContent = "●";
-            icon.style.color = "var(--warn)";
-            const denied = httpStatus === 401 || httpStatus === 403;
-            title.textContent = denied ? "Health access denied" : "Health unavailable";
-            detail.textContent = denied ? "Check your session permissions." : "Current service status could not be verified.";
-        } else if (criticalIssues.length > 0) {
-            card.classList.add("issues");
-            icon.textContent = "⚠️";
-            icon.style.color = "var(--danger)";
-            title.textContent = "System Issues Detected";
-            detail.textContent = `Critical process issues: ${criticalIssues.map(d => d[0]).join(", ")}`;
-        } else if (!isHealthy) {
-            card.classList.add("issues");
-            icon.textContent = "●";
-            icon.style.color = "var(--warn)";
-            title.textContent = "Degraded Performance";
-            detail.textContent = "Some background services are reporting warnings.";
+            state = httpStatus === 401 || httpStatus === 403 ? "denied" : "unavailable";
+        } else if (criticalIssues.length) {
+            state = "critical";
         } else {
-            card.classList.remove("issues");
-            icon.textContent = "●";
-            icon.style.color = "var(--ok)";
-            title.textContent = "System Operational";
-            detail.textContent = `Core runtime services running. Session: ${lifecycleData?.session_id || "Active"}`;
+            state = isHealthy ? "ready" : "degraded";
         }
+        const [heading, description] = messages[state];
+        const suffix = state === "critical" ? criticalIssues.map(([name]) => name).join(", ") :
+          state === "ready" ? lifecycleData?.session_id || messages.active : "";
+        const descriptionText = suffix ? description + " · " + suffix : description;
+        // Repeated polls must not keep announcing the same status.
+        if (card.lang === locale && card.dataset.state === state &&
+            title.textContent === heading && detail.textContent === descriptionText) return;
+        card.lang = locale;
+        card.dataset.state = state;
+        card.classList.toggle("issues", state !== "ready");
+        icon.textContent = state === "critical" ? "⚠️" : "●";
+        icon.style.color = state === "ready" ? "var(--ok)" :
+          state === "critical" ? "var(--danger)" : "var(--warn)";
+        title.textContent = heading;
+        detail.textContent = descriptionText;
     }
 
     function updateControlBanner(controlState) {
