@@ -37,29 +37,20 @@ jobs:
                   "GET /repos/{owner}/{repo}/contents/{path}",
                   { owner, repo, path: whitelistPath }
                 );
-                if (!data?.content) return new Set();
-                const text = Buffer.from(data.content, "base64").toString("utf8");
-                const users = [];
-                let inUsers = false;
-                for (const raw of text.split(/\r?\n/)) {
-                  const line = raw.trim();
-                  if (!line || line.startsWith("#")) continue;
-                  if (line === "users:" || line.startsWith("users:")) {
-                    inUsers = true;
-                    continue;
-                  }
-                  if (inUsers && line.startsWith("- ")) {
-                    users.push(line.slice(2).trim());
-                    continue;
-                  }
-                  if (inUsers && !line.startsWith("- ")) {
-                    break;
-                  }
+                if (!data?.content || data.encoding !== "base64" || data.type !== "file") {
+                  throw new Error("Missing participation policy");
                 }
-                return new Set(users);
-              } catch (error) {
-                core.warning(`Unable to read ${whitelistPath}: ${error.message}`);
-                return new Set();
+                const text = Buffer.from(data.content, "base64").toString("utf8");
+                const lines = text.split(/\r?\n/).map(line => line.trim())
+                  .filter(line => line && !line.startsWith("#"));
+                // Only the repository's existing single-list format is supported.
+                if (lines.shift() !== "users:" || !lines.length ||
+                    lines.some(line => !/^- [a-zA-Z0-9-]+(?:\[bot\])?$/.test(line))) {
+                  throw new Error("Invalid participation policy");
+                }
+                return new Set(lines.map(line => line.slice(2)));
+              } catch {
+                throw new Error("Participation policy unavailable or invalid");
               }
             }
 
@@ -71,10 +62,11 @@ jobs:
                 "GET /repos/{owner}/{repo}/collaborators/{username}",
                 { owner, repo, username: opener }
               );
-              collaborator = resp.status === 204;
+              if (resp.status !== 204) throw new Error("Unexpected collaborator response");
+              collaborator = true;
             } catch (error) {
               if (error.status !== 404) {
-                core.warning(`Collaborator check returned ${error.status}: ${error.message}`);
+                throw new Error("Collaborator status unavailable");
               }
               collaborator = false;
             }
