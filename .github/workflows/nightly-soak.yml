@@ -41,7 +41,17 @@ jobs:
           BUILD_INTENT: rel
           WINEBOT_RECORD: 1
         run: |
-          docker compose -f compose/docker-compose.yml --profile interactive up --no-build --pull never -d winebot-interactive
+          # Quiet synthetic desktop. Keep the 55-minute recording trial active
+          # without altering shipped inactivity policy or generating input.
+          docker compose -f compose/docker-compose.yml -f - --profile interactive up --no-build --pull never -d winebot-interactive <<'YAML'
+          services:
+            winebot-interactive:
+              environment:
+                WINEBOT_INACTIVITY_PAUSE_SECONDS: "3900"
+          YAML
+          docker compose -f compose/docker-compose.yml --profile interactive exec -T --user winebot winebot-interactive \
+            sh -ec 'test "$WINEBOT_INACTIVITY_PAUSE_SECONDS" = 3900'
+          echo "Nightly synthetic recording fixture idle threshold verified at 3900 seconds"
 
       - name: Wait for service health
         run: scripts/ci/wait-for-container-health.sh compose/docker-compose.yml interactive winebot-interactive 120 2
