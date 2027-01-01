@@ -39,6 +39,9 @@ Examples:
 
 The CLI submits each requested operation once; it never replays a local cached response or automatically retries a mutation. Legacy cache-file options are accepted but ignored. An explicit legacy `--idempotent` request without a work ID is refused for generic mutation calls rather than silently making a fresh submission. `--no-idempotent` permits a fresh attempt. Use a fresh `WINEBOT_WORK_ID` for correlation, not deduplication; after an ambiguous reply, reconcile the original operation through read-only queries before any new mutation. See [operation diagnostics](log-correlation.md#operation-diagnostics).
 
+`scripts/winebotctl config apply --yes` validates the local configuration and submits one graceful shutdown request, not a restart or proof of effective remote configuration. Like `lifecycle shutdown`, it requires interactive confirmation, `--yes`, or `WINEBOT_CONFIRM_SHUTDOWN=YES`. Use `--instance` to validate the instance-specific configuration. The successful HTTP response body is printed to stdout; validation and operator diagnostics use stderr. A denied, redirected, unavailable or missing response is not success. After an uncertain response, reconcile lifecycle and operation state without repeating shutdown; restart through the admitted deployment mechanism and verify actual settings separately.
+
+
 ## Versioning and Compatibility
 
 WineBot publishes explicit API and artifact/event schema versions.

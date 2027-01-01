@@ -157,3 +157,89 @@ class WorkloadCliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.attempts), 1)
         self.assertEqual(json.loads(result.stdout)["work_id"], "new-work-id")
+
+
+class ConfigApplyCliTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.attempts = []
+        self.reply = 200
+        fixture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                fixture.attempts.append(self.path)
+                if fixture.reply == "lost":
+                    self.close_connection = True
+                    return
+                body = json.dumps({
+                    "status": "shutting_down" if fixture.reply == 200 else "refused",
+                    "operation_id": "synthetic-shutdown" if fixture.reply == 200 else None,
+                }).encode()
+                self.send_response(fixture.reply)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{server.server_port}"
+
+    def cli(self, *args, approved=False):
+        env = {
+            "PATH": os.environ["PATH"], "HOME": str(self.root),
+            "WINEBOT_CONFIG_ROOT": str(self.root),
+            "WINEBOT_API_TOKEN": "synthetic-fixture-token", "NO_PROXY": "127.0.0.1",
+        }
+        if approved:
+            env["WINEBOT_CONFIRM_SHUTDOWN"] = "YES"
+        return subprocess.run(
+            ["bash", str(CLI), "--base-url", self.base, "config", "apply", *args],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=10, check=False,
+        )
+
+    def test_apply_refuses_unconfirmed_shutdown(self):
+        result = self.cli()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires confirmation", result.stderr)
+        self.assertEqual(self.attempts, [])
+
+    def test_apply_acceptance_is_only_shutdown_receipt(self):
+        result = self.cli("--instance", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["operation_id"], "synthetic-shutdown")
+        self.assertIn("Apply remains unverified", result.stderr)
+        self.assertEqual(self.attempts, ["/lifecycle/shutdown"])
+
+    def test_apply_denied_unavailable_and_redirect_are_not_success(self):
+        for status in (401, 423, 503, 307):
+            with self.subTest(status=status):
+                self.reply = status
+                self.attempts.clear()
+                result = self.cli("--yes")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"HTTP {status}", result.stderr)
+                self.assertEqual(self.attempts, ["/lifecycle/shutdown"])
+
+    def test_apply_lost_reply_is_unknown_and_not_retried(self):
+        self.reply = "lost"
+        result = self.cli(approved=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("reconcile", result.stderr)
+        self.assertEqual(self.attempts, ["/lifecycle/shutdown"])
+
+    def test_apply_unknown_option_refused_before_transport(self):
+        result = self.cli("--not-an-option")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.attempts, [])
