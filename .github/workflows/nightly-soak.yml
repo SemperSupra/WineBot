@@ -22,10 +22,12 @@ concurrency:
 
 jobs:
   soak-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
       - name: Build pinned Wine 11 runtime dependency
         run: bash scripts/ci/build-wine11-base.sh
       - name: Build exact Wine 11 REL image
@@ -39,10 +41,16 @@ jobs:
           BUILD_INTENT: rel
           WINEBOT_RECORD: 1
         run: |
-          docker compose -f compose/docker-compose.yml --profile interactive up --no-build -d winebot-interactive
+          docker compose -f compose/docker-compose.yml --profile interactive up --no-build --pull never -d winebot-interactive
 
       - name: Wait for service health
         run: scripts/ci/wait-for-container-health.sh compose/docker-compose.yml interactive winebot-interactive 120 2
+
+      - name: Run fault injection diagnostics
+        id: run_fault_injection
+        run: |
+          docker compose -f compose/docker-compose.yml exec -T --user winebot \
+            -e WINEBOT_DISPOSABLE_SUPERVISOR_TEST=1 winebot-interactive /scripts/diagnostics/diagnose-fault-injection.sh
 
       - name: Run soak test
         id: run_soak_test
@@ -54,19 +62,14 @@ jobs:
         run: |
           # Run the soak diagnostic script inside the container
           docker compose -f compose/docker-compose.yml exec -T --user winebot \
+            -e DURATION_SECONDS -e INTERVAL_SECONDS -e MAX_LOG_MB -e MAX_SESSION_MB \
             winebot-interactive /scripts/diagnostics/soak-resource-bounds.sh nightly
-
-      - name: Run fault injection diagnostics
-        id: run_fault_injection
-        run: |
-          docker compose -f compose/docker-compose.yml exec -T --user winebot \
-            winebot-interactive /scripts/diagnostics/diagnose-fault-injection.sh
 
       - name: Run profile matrix tests
         id: run_profile_matrix
         run: |
-          docker compose -f compose/docker-compose.yml --profile interactive --profile test run --rm test-runner \
-            pytest -q /work/tests/test_profile_matrix.py /work/tests/test_config_guard.py
+          docker compose -f compose/docker-compose.yml --profile interactive --profile test run --rm --no-deps --build test-runner \
+            pytest -q --tb=no --show-capture=no -rN /work/tests/test_profile_matrix.py /work/tests/test_config_guard.py
 
       - name: Normalize artifact directory ownership
         run: |
@@ -99,10 +102,12 @@ jobs:
           mkdir -p "${FAIL_DIR}"
           date -u +"%Y-%m-%dT%H:%M:%SZ" > "${FAIL_DIR}/collected-at-utc.txt"
           docker compose -f compose/docker-compose.yml --profile interactive ps > "${FAIL_DIR}/compose-ps.txt" || true
-          docker inspect "$(docker compose -f compose/docker-compose.yml --profile interactive ps -q winebot-interactive)" \
-            > "${FAIL_DIR}/container-inspect.json" || true
+          cid="$(docker compose -f compose/docker-compose.yml --profile interactive ps -aq winebot-interactive)"
+          if [ -n "$cid" ]; then
+            docker inspect "$cid" > "${FAIL_DIR}/container-inspect.json" || true
+          fi
           docker compose -f compose/docker-compose.yml logs > "${FAIL_DIR}/compose-logs.txt" || true
-          scripts/winebotctl diag bundle --max-mb 200 || true
+          scripts/bin/winebotctl diag bundle --max-mb 200 > "${FAIL_DIR}/bundle.log" 2>&1 || true
           find logs -maxdepth 1 -name 'diagnostic_bundle_*.tar.gz' -exec cp -f {} "${FAIL_DIR}/" \; 2>/dev/null || true
 
       - name: Upload failure diagnostics

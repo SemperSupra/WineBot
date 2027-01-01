@@ -30,6 +30,16 @@ def main() -> int:
     for marker, code in SPECIFIC_STAGES:
         if "WINEBOT_STARTUP_ERROR stage=" + marker + " " in raw:
             print("STARTUP_DIAGNOSTIC stage=" + code)
+            if marker in ("services/trace-log-path", "services/trace-script-path"):
+                for reason in (
+                    "timeout_or_killed",
+                    "unavailable",
+                    "invalid_output",
+                    "command_failed",
+                ):
+                    if f"WINEBOT_WINEPATH_ERROR reason={reason}\n" in raw:
+                        print("STARTUP_DIAGNOSTIC winepath=" + reason)
+                        break
             return 0
     for marker, code in (
         ("Pass 4: Services", "reached_services"),

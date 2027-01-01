@@ -73,3 +73,65 @@ def test_no_input_rejected_without_wine_process() -> None:
     )
     assert result.returncode == 2
     assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("cold", None),
+        ("stuck", "timeout_or_killed"),
+        ("missing", "unavailable"),
+        ("empty", "invalid_output"),
+        ("error", "command_failed"),
+    ],
+)
+def test_cold_start_and_sanitized_reason(tmp_path: Path, mode: str, reason: str | None) -> None:
+    fake = tmp_path / "timeout"
+    fake.write_text(
+        r"""#!/bin/sh
+set -eu
+[ "$1" = -k ] && [ "$2" = 2s ] && [ "$4" = winepath ] && [ "$5" = -w ] || exit 3
+echo "$3" >> "$COUNTER"
+echo SYNTHETIC_PRIVATE_MARKER >&2
+case "$MODE" in
+  cold) [ "$3" = 32s ] || exit 124; printf '%s\n' 'Z:\trace.jsonl' ;;
+  stuck) exit 124 ;;
+  missing) exit 127 ;;
+  empty) exit 0 ;;
+  error) exit 1 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    sleep = tmp_path / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep.chmod(0o755)
+    counter = tmp_path / "counter"
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "/synthetic/trace.jsonl"],
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", COUNTER=str(counter), MODE=mode),
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert counter.read_text().splitlines() == ["8s", "8s", "16s", "32s"]
+    if reason is None:
+        assert (result.returncode, result.stdout, result.stderr) == (0, "Z:\\trace.jsonl\n", "")
+        return
+    assert (result.returncode, result.stdout) == (1, "")
+    assert result.stderr == f"WINEBOT_WINEPATH_ERROR reason={reason}\n"
+    diagnostic = subprocess.run(
+        ["python3", "scripts/ci/classify-startup-logs.py"],
+        input="SYNTHETIC_PRIVATE_MARKER\n" + result.stderr
+        + "WINEBOT_STARTUP_ERROR stage=services/trace-log-path rc=1\n",
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert diagnostic.stdout == (
+        "STARTUP_DIAGNOSTIC stage=failed_trace_log_path\n"
+        f"STARTUP_DIAGNOSTIC winepath={reason}\n"
+    )

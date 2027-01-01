@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # EXECUTION: IN_CONTAINER — long-running trace stress test; requires Wine+X11+trace layers
-# STATUS: LEGACY — manually invoked for soak testing; not part of CI pipeline
+# Also called by the nightly resource bounds wrapper.
 set -euo pipefail
 
 API_URL="${API_URL:-http://localhost:8000}"
@@ -38,7 +38,11 @@ to_bytes() {
 }
 
 echo "[soak] starting trace/recording soak checks"
-echo "[soak] api=${API_URL} duration=${DURATION_SECONDS}s interval=${INTERVAL_SECONDS}s"
+for value in "$DURATION_SECONDS" "$INTERVAL_SECONDS" "$MAX_LOG_MB" "$MAX_SESSION_MB" "$MAX_PID1_RSS_MB"; do
+  [[ "$value" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "[soak] FAIL: invalid bounds" >&2; exit 1; }
+done
+samples=0
+echo "[soak] duration=${DURATION_SECONDS}s interval=${INTERVAL_SECONDS}s"
 echo "[soak] thresholds: logs<=${MAX_LOG_MB}MB session<=${MAX_SESSION_MB}MB pid1_rss<=${MAX_PID1_RSS_MB}MB"
 
 started_at="$(date +%s)"
@@ -51,17 +55,22 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   api_get "/health" >/dev/null
   api_get "/health/system" >/dev/null
   recording_json="$(api_get "/health/recording")"
-  session_dir="$(python3 -c 'import json,sys; print((json.load(sys.stdin).get("session_dir") or "").strip())' <<<"$recording_json")"
-
-  if [ -n "$session_dir" ] && [ -d "$session_dir" ]; then
-    log_dir="${session_dir}/logs"
-    log_bytes=0
-    session_bytes=0
-    if [ -d "$log_dir" ]; then
-      log_bytes="$(du -sb "$log_dir" | awk '{print $1}')"
-    fi
-    session_bytes="$(du -sb "$session_dir" | awk '{print $1}')"
-
+  session_dir="$(python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+path=data.get("session_dir")
+if not (type(path) is str and path.startswith("/") and path != "/" and
+        path.isprintable() and data.get("session_dir_exists") is True
+        and data.get("enabled") is True and data.get("recorder_running") is True):
+    sys.exit(1)
+print(path)' <<<"$recording_json" 2>/dev/null)" || {
+    echo "[soak] FAIL: missing recording evidence" >&2
+    exit 1
+  }
+  if [ -d "$session_dir/logs" ]; then
+    log_bytes="$(du -sb -- "$session_dir/logs" 2>/dev/null | awk '{print $1}')"
+    session_bytes="$(du -sb -- "$session_dir" 2>/dev/null | awk '{print $1}')"
+    [[ "$log_bytes" =~ ^[0-9]+$ && "$session_bytes" =~ ^[0-9]+$ ]] || exit 1
     if [ "$log_bytes" -gt "$max_log_bytes" ]; then
       echo "[soak] FAIL: log size ${log_bytes} exceeds ${max_log_bytes}" >&2
       exit 1
@@ -70,9 +79,13 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
       echo "[soak] FAIL: session size ${session_bytes} exceeds ${max_session_bytes}" >&2
       exit 1
     fi
+  else
+    echo "[soak] FAIL: session logs missing" >&2
+    exit 1
   fi
 
-  pid1_rss_kb="$(awk '/VmRSS:/ {print $2}' /proc/1/status 2>/dev/null || echo 0)"
+  pid1_rss_kb="$(awk '/VmRSS:/ {print $2}' /proc/1/status 2>/dev/null)"
+  [[ "$pid1_rss_kb" =~ ^[1-9][0-9]*$ ]] || { echo "[soak] FAIL: RSS missing" >&2; exit 1; }
   if [ "${pid1_rss_kb:-0}" -gt "$max_pid1_rss_kb" ]; then
     echo "[soak] FAIL: pid1 VmRSS ${pid1_rss_kb}kB exceeds ${max_pid1_rss_kb}kB" >&2
     exit 1
@@ -80,8 +93,10 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 
   now="$(date +%s)"
   elapsed=$((now - started_at))
-  echo "[soak] ok elapsed=${elapsed}s session_dir=${session_dir:-none} pid1_rss_kb=${pid1_rss_kb:-0}"
+  samples=$((samples + 1))
+  echo "[soak] ok elapsed=${elapsed}s sample=$samples log_bytes=$log_bytes session_bytes=$session_bytes pid1_rss_kb=${pid1_rss_kb:-0}"
   sleep "$INTERVAL_SECONDS"
 done
 
+[ "$samples" -gt 0 ] || exit 1
 echo "[soak] PASS: no threshold violations detected"
