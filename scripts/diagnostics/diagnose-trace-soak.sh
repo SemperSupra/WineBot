@@ -26,9 +26,9 @@ fi
 api_get() {
   local path="$1"
   if [ -n "$API_TOKEN" ]; then
-    curl -fsS -H "X-API-Key: $API_TOKEN" "${API_URL}${path}"
+    curl --connect-timeout 2 --max-time 5 -fsS -H "X-API-Key: $API_TOKEN" "${API_URL}${path}"
   else
-    curl -fsS "${API_URL}${path}"
+    curl --connect-timeout 2 --max-time 5 -fsS "${API_URL}${path}"
   fi
 }
 
@@ -45,13 +45,15 @@ samples=0
 echo "[soak] duration=${DURATION_SECONDS}s interval=${INTERVAL_SECONDS}s"
 echo "[soak] thresholds: logs<=${MAX_LOG_MB}MB session<=${MAX_SESSION_MB}MB pid1_rss<=${MAX_PID1_RSS_MB}MB"
 
-started_at="$(date +%s)"
+started_at=$SECONDS
+session_pin=""
+expected=$(((DURATION_SECONDS + INTERVAL_SECONDS - 1) / INTERVAL_SECONDS))
 deadline=$((started_at + DURATION_SECONDS))
 max_log_bytes="$(to_bytes "$MAX_LOG_MB")"
 max_session_bytes="$(to_bytes "$MAX_SESSION_MB")"
 max_pid1_rss_kb=$((MAX_PID1_RSS_MB * 1024))
 
-while [ "$(date +%s)" -lt "$deadline" ]; do
+while (( SECONDS < deadline )); do
   api_get "/health" >/dev/null
   api_get "/health/system" >/dev/null
   recording_json="$(api_get "/health/recording")"
@@ -61,10 +63,23 @@ data=json.load(sys.stdin)
 path=data.get("session_dir")
 if not (type(path) is str and path.startswith("/") and path != "/" and
         path.isprintable() and data.get("session_dir_exists") is True
-        and data.get("enabled") is True and data.get("recorder_running") is True):
+        and data.get("enabled") is True and data.get("recorder_running") is True
+        and data.get("state") == "recording"):
     sys.exit(1)
 print(path)' <<<"$recording_json" 2>/dev/null)" || {
-    echo "[soak] FAIL: missing recording evidence" >&2
+    reason="$(python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+state=data.get("state")
+print(state if state in ("idle","paused","disabled","stalled","stopping") else "invalid")
+' <<<"$recording_json" 2>/dev/null || echo invalid)"
+    echo "[soak] FAIL: missing recording evidence reason=$reason" >&2
+    exit 1
+  }
+  identity="$(stat -Lc '%d:%i' -- "$session_dir" 2>/dev/null)" || exit 1
+  if [[ -z "$session_pin" ]]; then session_pin="$identity:$session_dir"; fi
+  [[ "$session_pin" == "$identity:$session_dir" ]] || {
+    echo "[soak] FAIL: session changed" >&2
     exit 1
   }
   if [ -d "$session_dir/logs" ]; then
@@ -91,12 +106,24 @@ print(path)' <<<"$recording_json" 2>/dev/null)" || {
     exit 1
   fi
 
-  now="$(date +%s)"
+  cgroup_bytes=unavailable
+  if [[ -r /sys/fs/cgroup/memory.current ]]; then
+    read -r cgroup_bytes < /sys/fs/cgroup/memory.current
+    [[ "$cgroup_bytes" =~ ^[0-9]+$ ]] || exit 1
+  fi
+  now=$SECONDS
   elapsed=$((now - started_at))
   samples=$((samples + 1))
-  echo "[soak] ok elapsed=${elapsed}s sample=$samples log_bytes=$log_bytes session_bytes=$session_bytes pid1_rss_kb=${pid1_rss_kb:-0}"
-  sleep "$INTERVAL_SECONDS"
+  echo "[soak] ok elapsed=${elapsed}s sample=$samples log_bytes=$log_bytes session_bytes=$session_bytes pid1_rss_kb=${pid1_rss_kb:-0} cgroup_bytes=$cgroup_bytes"
+  next=$((started_at + samples * INTERVAL_SECONDS))
+  (( next <= deadline )) || next=$deadline
+  delay=$((next - SECONDS))
+  if (( delay < 0 )); then
+    echo "[soak] FAIL: missed sampling deadline" >&2
+    exit 1
+  fi
+  sleep "$delay"
 done
 
-[ "$samples" -gt 0 ] || exit 1
+[ "$samples" -eq "$expected" ] || exit 1
 echo "[soak] PASS: no threshold violations detected"

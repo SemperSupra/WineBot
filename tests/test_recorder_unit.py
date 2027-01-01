@@ -153,5 +153,29 @@ class TestSubtitles(unittest.TestCase):
         )
 
 
+def test_quiet_desktop_recorder_flushes_mkv_without_unread_pipe(monkeypatch, tmp_path):
+    from automation.recorder.ffmpeg import FFMpegRecorder
+
+    calls = []
+
+    def launch(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(pid=123)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    for ext in ("mkv", "mp4"):
+        output = str(tmp_path / f"capture.{ext}")
+        FFMpegRecorder(":99", "1280x720", 15, output).start()
+        cmd, kwargs = calls[-1]
+        assert cmd[-1] == output
+        assert "-nostats" in cmd
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        if ext == "mkv":
+            assert cmd[cmd.index("-flush_packets") + 1] == "1"
+            assert cmd[cmd.index("-cluster_time_limit") + 1] == "1000"
+        else:
+            assert "-cluster_time_limit" not in cmd
+
+
 if __name__ == "__main__":
     unittest.main()

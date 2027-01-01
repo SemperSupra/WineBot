@@ -20,6 +20,9 @@ class FFMpegRecorder:
         cmd = [
             "ffmpeg",
             "-y",
+            "-nostats",
+            "-loglevel",
+            "error",
             "-f",
             "x11grab",
             "-draw_mouse",
@@ -45,6 +48,10 @@ class FFMpegRecorder:
                 if value:
                     cmd.extend(["-metadata", f"{key}={value}"])
 
+        # Static desktops can fill the default output buffer more slowly than
+        # the recording heartbeat. Commit short Matroska clusters as they close.
+        if self.output_file.lower().endswith(".mkv"):
+            cmd.extend(["-cluster_time_limit", "1000", "-flush_packets", "1"])
         cmd.append(self.output_file)
 
         logger.info(f"Starting ffmpeg: {' '.join(cmd)}")
@@ -53,7 +60,8 @@ class FFMpegRecorder:
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            # No reader drains this long-running process. Never block capture on stderr.
+            stderr=subprocess.DEVNULL,
         )
 
     def stop(self):

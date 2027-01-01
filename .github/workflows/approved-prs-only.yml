@@ -24,9 +24,18 @@ jobs:
           script: |
             const owner = context.repo.owner;
             const repo = context.repo.repo;
-            const pull_number = context.payload.pull_request.number;
-            const opener = context.payload.pull_request.user.login;
-            const fromFork = context.payload.pull_request.head.repo.full_name !== `${owner}/${repo}`;
+            const pr = context.payload.pull_request;
+            const pull_number = pr?.number;
+            const opener = pr?.user?.login;
+            const baseId = context.payload.repository?.id;
+            const headId = pr?.head?.repo?.id;
+            const validId = n => Number.isSafeInteger(n) && n > 0;
+            if (![pull_number, baseId, headId].every(validId) ||
+                pr?.base?.repo?.id !== baseId ||
+                typeof opener !== "string" || !/^[a-zA-Z0-9-]+(?:\[bot\])?$/.test(opener)) {
+              throw new Error("PR identity unavailable");
+            }
+            const fromFork = headId !== baseId;
             const label = process.env.UNAPPROVED_LABEL;
             const comment = process.env.UNAPPROVED_PR_COMMENT;
             const whitelistPath = process.env.APPROVED_ACTORS_FILE;
@@ -37,29 +46,20 @@ jobs:
                   "GET /repos/{owner}/{repo}/contents/{path}",
                   { owner, repo, path: whitelistPath }
                 );
-                if (!data?.content) return new Set();
-                const text = Buffer.from(data.content, "base64").toString("utf8");
-                const users = [];
-                let inUsers = false;
-                for (const raw of text.split(/\r?\n/)) {
-                  const line = raw.trim();
-                  if (!line || line.startsWith("#")) continue;
-                  if (line === "users:" || line.startsWith("users:")) {
-                    inUsers = true;
-                    continue;
-                  }
-                  if (inUsers && line.startsWith("- ")) {
-                    users.push(line.slice(2).trim());
-                    continue;
-                  }
-                  if (inUsers && !line.startsWith("- ")) {
-                    break;
-                  }
+                if (!data?.content || data.encoding !== "base64" || data.type !== "file") {
+                  throw new Error("Missing participation policy");
                 }
-                return new Set(users);
-              } catch (error) {
-                core.warning(`Unable to read ${whitelistPath}: ${error.message}`);
-                return new Set();
+                const text = Buffer.from(data.content, "base64").toString("utf8");
+                const lines = text.split(/\r?\n/).map(line => line.trim())
+                  .filter(line => line && !line.startsWith("#"));
+                // Only the repository's existing single-list format is supported.
+                if (lines.shift() !== "users:" || !lines.length ||
+                    lines.some(line => !/^- [a-zA-Z0-9-]+(?:\[bot\])?$/.test(line))) {
+                  throw new Error("Invalid participation policy");
+                }
+                return new Set(lines.map(line => line.slice(2)));
+              } catch {
+                throw new Error("Participation policy unavailable or invalid");
               }
             }
 
@@ -71,16 +71,22 @@ jobs:
                 "GET /repos/{owner}/{repo}/collaborators/{username}",
                 { owner, repo, username: opener }
               );
-              collaborator = resp.status === 204;
+              if (resp.status !== 204) throw new Error("Unexpected collaborator response");
+              collaborator = true;
             } catch (error) {
               if (error.status !== 404) {
-                core.warning(`Collaborator check returned ${error.status}: ${error.message}`);
+                throw new Error("Collaborator status unavailable");
               }
               collaborator = false;
             }
 
             // Fork PRs are only approved for collaborators.
             const approved = collaborator || (whitelisted && !fromFork);
+            if (!approved && !fromFork &&
+                [...whitelist].some(name => name.toLowerCase() === opener.toLowerCase())) {
+              // A case-only mismatch cannot justify an automatic approval or closure.
+              throw new Error("Unambiguous login unavailable");
+            }
             if (approved) {
               core.info(`${opener} is approved (collaborator=${collaborator}, whitelisted=${whitelisted}, fromFork=${fromFork}); no action needed.`);
               return;
