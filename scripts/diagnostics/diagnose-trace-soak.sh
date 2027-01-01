@@ -67,7 +67,13 @@ if not (type(path) is str and path.startswith("/") and path != "/" and
         and data.get("state") == "recording"):
     sys.exit(1)
 print(path)' <<<"$recording_json" 2>/dev/null)" || {
-    echo "[soak] FAIL: missing recording evidence" >&2
+    reason="$(python3 -c '
+import json,sys
+data=json.load(sys.stdin)
+state=data.get("state")
+print(state if state in ("idle","paused","disabled","stalled","stopping") else "invalid")
+' <<<"$recording_json" 2>/dev/null || echo invalid)"
+    echo "[soak] FAIL: missing recording evidence reason=$reason" >&2
     exit 1
   }
   identity="$(stat -Lc '%d:%i' -- "$session_dir" 2>/dev/null)" || exit 1

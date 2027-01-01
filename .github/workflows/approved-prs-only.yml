@@ -82,6 +82,11 @@ jobs:
 
             // Fork PRs are only approved for collaborators.
             const approved = collaborator || (whitelisted && !fromFork);
+            if (!approved && !fromFork &&
+                [...whitelist].some(name => name.toLowerCase() === opener.toLowerCase())) {
+              // A case-only mismatch cannot justify an automatic approval or closure.
+              throw new Error("Unambiguous login unavailable");
+            }
             if (approved) {
               core.info(`${opener} is approved (collaborator=${collaborator}, whitelisted=${whitelisted}, fromFork=${fromFork}); no action needed.`);
               return;

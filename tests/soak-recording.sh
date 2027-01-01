@@ -13,6 +13,11 @@ set -eu
 if [[ "${!#}" == */health/recording ]]; then
   root="$FIXTURE_ROOT/one"
   if [[ "$SWITCH" == yes && -e "$FIXTURE_ROOT/seen" ]]; then root="$FIXTURE_ROOT/two"; fi
+  if [[ "$SWITCH" == replaced && -e "$FIXTURE_ROOT/seen" ]]; then
+    mv "$root" "$FIXTURE_ROOT/old"
+    mkdir -p "$root/logs"
+  fi
+  if [[ "$SWITCH" == late ]]; then sleep 4; fi
   touch "$FIXTURE_ROOT/seen"
   printf '{"enabled":true,"recorder_running":true,"session_dir_exists":true,"session_dir":"%s","state":"%s"}\n' "$root" "$STATE"
 fi
@@ -31,5 +36,9 @@ for state in stalled stopping paused idle disabled unknown ""; do
 done
 if trial recording yes; then exit 1; fi
 grep -q 'session changed' "$tmp/out"
+if trial recording replaced; then exit 1; fi
+grep -q 'session changed' "$tmp/out"
+if trial recording late; then exit 1; fi
+grep -q 'missed sampling deadline' "$tmp/out"
 if grep -Fq "$tmp" "$tmp/out"; then exit 1; fi
-echo 'PASS: recording, seven refused states and session change'
+echo 'PASS: recording, seven refused states, session change, replacement and missed deadline'

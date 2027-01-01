@@ -34,6 +34,7 @@ async function trial(collaborator, listed, fork, fault) {
   }};
   const pr = {number:7, user:{login:"sample"}, base:{repo:{id:123}},
     head:{repo:{id:fork?456:123,full_name:"Team/demo"}}};
+  if (fault === "case-only") pr.user.login = "Sample";
   if (fault === "missing-head") pr.head.repo = null;
   if (fault === "invalid-head") pr.head.repo.id = "123";
   if (fault === "zero-head") pr.head.repo.id = 0;
@@ -55,3 +56,4 @@ for (const collaborator of [true,false])
 for (const fault of ["missing","offline","malformed","partial","unexpected","outage",
   "missing-head","invalid-head","zero-head","wrong-base","empty-login","unsafe-number"])
   test(fault + " fails without writes", () => trial(false,false,false,fault));
+test("case-only disagreement requires review without writes", () => trial(false,true,false,"case-only"));
