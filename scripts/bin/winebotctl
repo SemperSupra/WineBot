@@ -60,7 +60,8 @@ Commands:
   input click X Y
   input trace start|stop|status|events [opts]
   perf summary [opts]
-  config set|get|list|validate|apply [opts]
+  config set|get|list|validate [opts]
+  config apply [--instance] [--yes]       Validate and request graceful shutdown; verify after restart
   config profile list|set <use-case> [--performance <name>] [opts]
   diag bundle [opts]
   tail [source] [--follow] [--lines N]
@@ -1120,10 +1121,16 @@ PY
     instance_suffix="${HOSTNAME:-local}"
     instance_config_file="${WINEBOT_INSTANCE_CONFIG_FILE:-${config_root}/env.${instance_suffix}}"
     config_file="$global_config_file"
+    confirm_apply="0"
     while [ $# -gt 0 ]; do
       case "$1" in
         --instance)
           config_file="$instance_config_file"
+          shift
+          ;;
+        --yes)
+          [ "$action" = "apply" ] || break
+          confirm_apply="1"
           shift
           ;;
         *)
@@ -1231,10 +1238,24 @@ EOF
         esac
         ;;
       apply)
-        validate_config_files "$validation_primary" "$validation_secondary"
-        echo "Configuration saved to $config_file."
-        echo "Restarting session to apply changes..."
-        api_request POST "/lifecycle/shutdown" ""
+        [ "$#" -eq 0 ] || die "Unknown config apply option: $1"
+        validate_config_files "$validation_primary" "$validation_secondary" >&2
+        confirm_destructive_action "config apply graceful shutdown" "$confirm_apply" >&2
+        if resp="$(api_request POST "/lifecycle/shutdown" "" "0")"; then
+          status="$(response_status "$resp")"
+          body="$(response_body "$resp")"
+          if ! [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
+            echo "Error: config apply shutdown request returned HTTP $status." >&2
+            printf '%s\n' "$body" >&2
+            exit 1
+          fi
+          echo "Shutdown response received. Apply remains unverified until the deployment restarts and effective configuration is checked." >&2
+          printf '%s\n' "$body"
+        else
+          rc=$?
+          echo "No successful shutdown receipt; reconcile lifecycle/operation state before any new request." >&2
+          exit "$rc"
+        fi
         ;;
       *)
         die "Unknown config action: $action"
