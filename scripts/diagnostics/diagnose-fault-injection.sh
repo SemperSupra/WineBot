@@ -24,15 +24,19 @@ api_curl() {
   if [ -n "$API_TOKEN" ]; then
     headers+=(-H "X-API-Key: $API_TOKEN")
   fi
-  curl -fsS "${headers[@]}" "$@"
+  local remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || return 1
+  curl --connect-timeout 2 --max-time "$remaining" -fsS "${headers[@]}" "$@"
 }
 
 wait_openbox_ok() {
-  local deadline
-  deadline=$(( $(date +%s) + RECOVERY_TIMEOUT_SECONDS ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if api_curl "${API_URL}/lifecycle/status" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("1" if d.get("processes",{}).get("openbox",{}).get("ok") else "0")' | grep -q "^1$"; then
-      return 0
+  while (( SECONDS < deadline )); do
+    if api_curl "${API_URL}/lifecycle/status" | python3 -c '
+import json,sys
+status=json.load(sys.stdin).get("processes",{}).get("openbox",{})
+sys.exit(0 if status.get("ok") is True and status.get("degraded") is False else 1)
+' 2>/dev/null; then
+      (( SECONDS < deadline )) && return 0
     fi
     sleep 1
   done
@@ -45,19 +49,23 @@ if [[ "${WINEBOT_DISPOSABLE_SUPERVISOR_TEST:-}" != 1 || "${MODE:-}" != interacti
   echo "[fault] disposable local supervisor fixture required" >&2
   exit 2
 fi
+[[ "$RECOVERY_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] || exit 2
+deadline=$((SECONDS + RECOVERY_TIMEOUT_SECONDS))
 wait_openbox_ok
 before="$(pgrep -u "$(id -u)" -x openbox)"
 [[ "$before" =~ ^[1-9][0-9]+$ && "$(cat "/proc/$before/comm")" == openbox ]] || exit 1
 echo "[fault] requesting termination of the fixture window manager"
+(( SECONDS + 2 < deadline )) || exit 1
 kill -TERM "$before"
-deadline=$((SECONDS + RECOVERY_TIMEOUT_SECONDS))
 while (( SECONDS < deadline )); do
   after="$(pgrep -u "$(id -u)" -x openbox || true)"
   if [[ ! -d "/proc/$before" && "$after" =~ ^[1-9][0-9]+$ && "$after" != "$before" ]]; then
     echo "[fault] original process exited and replacement observed"
-    wait_openbox_ok
+    (( SECONDS + 2 < deadline )) || exit 1
     sleep 2
+    wait_openbox_ok
     [[ "$(pgrep -u "$(id -u)" -x openbox)" == "$after" ]] || exit 1
+    (( SECONDS < deadline )) || exit 1
     echo "[fault] PASS: supervisor replaced Openbox and lifecycle reports it running"
     exit 0
   fi
