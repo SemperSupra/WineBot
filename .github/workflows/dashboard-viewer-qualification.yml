@@ -4,6 +4,7 @@ on:
     paths:
       - api/ui/index.html
       - scripts/ci/qualify-dashboard-viewer.py
+      - tests/dashboard-artifacts.test.cjs
       - .github/workflows/dashboard-viewer-qualification.yml
   workflow_dispatch:
 
@@ -19,6 +20,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
+      - name: Verify artifact state and stale-response guards
+        run: node --test tests/dashboard-artifacts.test.cjs
       - name: Install browser harness
         run: |
           python3 -m venv /tmp/winebot-ui-venv
