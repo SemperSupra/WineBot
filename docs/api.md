@@ -37,7 +37,7 @@ Examples:
 - `scripts/winebotctl lifecycle shutdown --yes`
 - `scripts/winebotctl input trace start --layer windows`
 
-For uncorrelated commands, `--idempotent` allows the CLI to reuse a cached response. An explicit `WINEBOT_WORK_ID` makes the CLI submit the request to the API even if a similar command was previously cached. See [operation diagnostics](log-correlation.md#operation-diagnostics) for resolving ambiguous submissions.
+The CLI submits each requested operation once; it never replays a local cached response or automatically retries a mutation. Legacy cache-file options are accepted but ignored. An explicit legacy `--idempotent` request without a work ID is refused for generic mutation calls rather than silently making a fresh submission. `--no-idempotent` permits a fresh attempt. Use a fresh `WINEBOT_WORK_ID` for correlation, not deduplication; after an ambiguous reply, reconcile the original operation through read-only queries before any new mutation. See [operation diagnostics](log-correlation.md#operation-diagnostics).
 
 ## Versioning and Compatibility
 

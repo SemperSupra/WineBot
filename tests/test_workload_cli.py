@@ -1,5 +1,6 @@
 """Exercise workload receipt boundaries through the real WineBot CLI."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -18,8 +19,17 @@ class WorkloadCliTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.cache = Path(scratch.name) / "cli-cache.json"
-        self.effects = effects = []
+        self.effects = []
+        self.attempts = []
+        self.policy = {"allow": True}
+        self.base = self.fixture_server(self.effects, self.attempts, self.policy)
+        self.other_effects = []
+        self.other_attempts = []
+        self.other = self.fixture_server(
+            self.other_effects, self.other_attempts, {"allow": False}
+        )
 
+    def fixture_server(self, effects, attempts, policy):
         class Fixture(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
@@ -34,6 +44,11 @@ class WorkloadCliTests(unittest.TestCase):
 
             def do_POST(self):
                 self.rfile.read(int(self.headers["Content-Length"]))
+                attempts.append(self.path)
+                if (not policy["allow"] or
+                        self.headers.get("X-API-Key") != "synthetic-fixture-token"):
+                    self.send_error(423)
+                    return
                 work_id = self.headers.get("X-WineBot-Work-ID")
                 receipt = {"work_id": work_id, "operation_id": f"fixture-{len(effects) + 1}"}
                 effects.append(receipt)
@@ -55,20 +70,25 @@ class WorkloadCliTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        self.base = f"http://127.0.0.1:{server.server_port}"
+        return f"http://127.0.0.1:{server.server_port}"
 
-    def cli(self, work_id, *args):
+    def cli(self, work_id, *args, base=None, token="synthetic-fixture-token", legacy=None):
+        env = {**os.environ, "WINEBOT_WORK_ID": work_id,
+               "WINEBOT_API_TOKEN": token, "NO_PROXY": "127.0.0.1"}
+        env.pop("WINEBOT_IDEMPOTENT", None)
+        if legacy is not None:
+            env["WINEBOT_IDEMPOTENT"] = legacy
         return subprocess.run(
-            ["bash", str(CLI), "--base-url", self.base, "--cache-file", str(self.cache), "api", *args],
-            env={**os.environ, "WINEBOT_WORK_ID": work_id, "WINEBOT_IDEMPOTENT": "1",
-                 "WINEBOT_API_TOKEN": "synthetic-fixture-token", "NO_PROXY": "127.0.0.1"},
+            ["bash", str(CLI), "--base-url", base or self.base,
+             "--cache-file", str(self.cache), "api", *args],
+            env=env,
             capture_output=True, text=True, timeout=10, check=False,
         )
 
-    def submit(self, work_id):
-        return self.cli(work_id, "POST", "/fixture", "--json", '{"fixture":true}')
+    def submit(self, work_id, **kwargs):
+        return self.cli(work_id, "POST", "/fixture", "--json", '{"fixture":true}', **kwargs)
 
-    def test_distinct_work_ids_reach_api_despite_prior_identical_cached_response(self):
+    def test_distinct_work_ids_reach_api(self):
         for work_id in ("", "work-one", "work-two"):
             result = self.submit(work_id)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -88,9 +108,52 @@ class WorkloadCliTests(unittest.TestCase):
         self.assertIn("Invalid WINEBOT_WORK_ID", result.stderr)
         self.assertEqual(self.effects, [])
 
-    def test_uncorrelated_requests_reuse_the_legacy_cache(self):
+    def test_each_uncorrelated_invocation_submits_once(self):
         first, second = self.submit(""), self.submit("")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(json.loads(first.stdout), json.loads(second.stdout))
+        self.assertNotEqual(json.loads(first.stdout), json.loads(second.stdout))
+        self.assertEqual(len(self.effects), 2)
+        self.assertEqual(len(self.attempts), 2)
+        self.assertFalse(self.cache.exists())
+
+    def seed_legacy_receipt(self):
+        key = hashlib.sha256(b'POST|/fixture|{"fixture":true}').hexdigest()
+        body = json.dumps({"work_id": None, "operation_id": "obsolete"})
+        data = json.dumps({"__entries__": {key: {"status": 200, "body": body}}})
+        self.cache.write_text(data, encoding="utf-8")
+        return data
+
+    def test_old_receipt_does_not_replace_current_endpoint_or_authority(self):
+        self.assertEqual(self.submit("").returncode, 0)
+        cache_bytes = self.seed_legacy_receipt()
+        first = self.submit("", base=self.other)
+        second = self.submit("", token="different-synthetic-token")
+        self.policy["allow"] = False
+        third = self.submit("")
+        for result in (first, second, third):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("HTTP 423", result.stderr)
+            self.assertEqual(result.stdout, "")
         self.assertEqual(len(self.effects), 1)
+        self.assertEqual(self.other_effects, [])
+        self.assertEqual(len(self.attempts), 3)
+        self.assertEqual(len(self.other_attempts), 1)
+        self.assertEqual(self.cache.read_text(encoding="utf-8"), cache_bytes)
+
+    def test_explicit_legacy_replay_refused_without_transport(self):
+        cache_bytes = self.seed_legacy_receipt()
+        via_env = self.submit("", legacy="1")
+        via_flag = self.cli("", "POST", "/fixture", "--json", '{"fixture":true}',
+                            "--idempotent")
+        for result in (via_env, via_flag):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Legacy mutation response caching is unavailable", result.stderr)
+            self.assertEqual(result.stdout, "")
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(self.cache.read_text(encoding="utf-8"), cache_bytes)
+        # A correlated call remains a single fresh attempt, not a replay.
+        result = self.submit("new-work-id", legacy="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(json.loads(result.stdout)["work_id"], "new-work-id")

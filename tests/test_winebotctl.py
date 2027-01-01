@@ -105,7 +105,12 @@ fi
 
 
 def run_cli(args, env):
-    return subprocess.run([str(SCRIPT)] + args, env=env, capture_output=True, text=True)
+    fixture_env = {**env, "WINEBOT_API_TOKEN": "synthetic-token", "WINEBOT_WORK_ID": ""}
+    fixture_env.pop("WINEBOT_IDEMPOTENT", None)
+    fixture_env["WINEBOT_IDEMPOTENT_CACHE"] = env.get(
+        "WINEBOT_IDEMPOTENT_CACHE", env["CURL_COUNT_FILE"] + ".cache"
+    )
+    return subprocess.run([str(SCRIPT)] + args, env=fixture_env, capture_output=True, text=True)
 
 
 def test_winebotctl_health():
@@ -135,7 +140,7 @@ def test_winebotctl_health():
         assert payload["status"] == "ok"
 
 
-def test_winebotctl_idempotent_cache():
+def test_winebotctl_no_mutation_response_cache():
     with tempfile.TemporaryDirectory() as tmp:
         tmpdir = Path(tmp)
         stub_info = make_curl_stub(
@@ -169,7 +174,8 @@ def test_winebotctl_idempotent_cache():
         )
         assert result2.returncode == 0
         count = int(Path(stub_info["count"]).read_text().strip())
-        assert count == 1
+        assert count == 2
+        assert not cache_path.exists()
 
 
 def test_winebotctl_recording_start_payload():
