@@ -1091,9 +1091,8 @@
             <div id="artifacts-thumbs" class="artifact-thumb-grid">
                 <!-- Thumbs go here -->
             </div>
-            <div id="artifacts-list" class="events-list" style="margin-top: 10px;">
-              <div class="hint">No artifacts found yet.</div>
-            </div>
+            <p id="artifacts-status" class="hint" role="status" aria-atomic="true" tabindex="-1" data-state="pending">Checking recent artifacts.</p>
+            <div id="artifacts-list" class="events-list" style="margin-top: 10px;"></div>
           </div>
 
           <div id="recording-panel" style="margin-top: 14px;">
@@ -1997,41 +1996,110 @@
       return `/sessions/${encodeURIComponent(sessionId)}/artifacts/${String(path).split("/").map(encodeURIComponent).join("/")}`;
     }
 
+    let artifactsRefreshGeneration = 0;
+    let artifactsActiveKey;
+
+    function artifactStatusForHttp(status) {
+      return [401, 403, 423].includes(status) ? "denied" : "unavailable";
+    }
+
+    function showArtifactsState(state, clear = false) {
+      const status = document.getElementById("artifacts-status");
+      const thumbs = document.getElementById("artifacts-thumbs");
+      const language = (globalThis.navigator?.language || "en").split("-")[0].toLowerCase();
+      const messages = {
+        en: {
+          pending: "Checking recent artifacts.", denied: "Artifact access denied.",
+          unavailable: "Artifacts unavailable; current files could not be verified.",
+          inactive: "No active session; artifacts not queried.",
+          empty: "No artifacts found yet.", ready: "Recent artifacts available."
+        },
+        de: {
+          pending: "Letzte Artefakte werden geprüft.", denied: "Zugriff auf Artefakte verweigert.",
+          unavailable: "Artefakte nicht verfügbar; aktuelle Dateien konnten nicht geprüft werden.",
+          inactive: "Keine aktive Sitzung; Artefakte wurden nicht abgefragt.",
+          empty: "Noch keine Artefakte gefunden.", ready: "Letzte Artefakte verfügbar."
+        },
+        th: {
+          pending: "กำลังตรวจสอบไฟล์ล่าสุด", denied: "ไม่มีสิทธิ์เข้าถึงไฟล์",
+          unavailable: "ไม่สามารถเข้าถึงไฟล์และยืนยันไฟล์ปัจจุบันได้",
+          inactive: "ไม่มีเซสชันที่ใช้งานอยู่ จึงไม่ได้ตรวจสอบไฟล์",
+          empty: "ยังไม่พบไฟล์", ready: "มีไฟล์ล่าสุดให้ใช้งาน"
+        }
+      };
+      const message = (messages[language] || messages.en)[state];
+      if (status && (status.dataset.state !== state || status.textContent !== message)) {
+        status.dataset.state = state;
+        status.textContent = message;
+      }
+      if (clear) {
+        const focused = document.activeElement;
+        const restoreFocus = focused && (artifactsList?.contains(focused) || thumbs?.contains(focused));
+        if (artifactsList) artifactsList.replaceChildren();
+        if (thumbs) thumbs.replaceChildren();
+        if (restoreFocus && status) status.focus();
+      }
+    }
+
+    function invalidateArtifacts(state) {
+      artifactsRefreshGeneration++;
+      artifactsActiveKey = undefined;
+      showArtifactsState(state, true);
+    }
+
     async function updateArtifacts(activeSessionId) {
       if (!artifactsList) return;
       const thumbContainer = document.getElementById("artifacts-thumbs");
-      
+      const generation = ++artifactsRefreshGeneration;
+      if (artifactsActiveKey !== activeSessionId) {
+        artifactsActiveKey = activeSessionId;
+        showArtifactsState("pending", true);
+      }
+      const current = () => generation === artifactsRefreshGeneration;
+
       try {
         const sessionsRes = await apiFetch("/sessions?limit=3");
-        let targetSessions = [];
-        if (sessionsRes.ok) {
-            const sessionsData = await sessionsRes.json();
-            targetSessions = sessionsData.sessions || [];
-        }
-        
-        if (activeSessionId && !targetSessions.find(s => s.session_id === activeSessionId)) {
-            targetSessions.unshift({ session_id: activeSessionId });
-        }
-
-        if (targetSessions.length === 0) {
-          artifactsList.innerHTML = '<div class="hint">No artifacts found yet.</div>';
-          if (thumbContainer) thumbContainer.innerHTML = "";
+        if (!current()) return;
+        if (!sessionsRes.ok) {
+          showArtifactsState(artifactStatusForHttp(sessionsRes.status), true);
           return;
         }
-
-        const primarySession = targetSessions[0]; 
-        const res = await apiFetch(`/sessions/${primarySession.session_id}/artifacts`);
-        if (!res.ok) return;
-        
+        const sessionsData = await sessionsRes.json();
+        if (!current()) return;
+        if (!Array.isArray(sessionsData?.sessions) ||
+            sessionsData.sessions.some(session => typeof session?.session_id !== "string" || !session.session_id)) {
+          showArtifactsState("unavailable", true);
+          return;
+        }
+        const targetSessions = [...sessionsData.sessions];
+        if (activeSessionId && !targetSessions.find(s => s.session_id === activeSessionId)) {
+          targetSessions.unshift({ session_id: activeSessionId });
+        }
+        if (targetSessions.length === 0) {
+          showArtifactsState("empty", true);
+          return;
+        }
+        const primarySession = activeSessionId ? targetSessions.find(s => s.session_id === activeSessionId) : targetSessions[0];
+        const res = await apiFetch(`/sessions/${encodeURIComponent(primarySession.session_id)}/artifacts`);
+        if (!current()) return;
+        if (!res.ok) {
+          showArtifactsState(artifactStatusForHttp(res.status), true);
+          return;
+        }
         const data = await res.json();
-        const files = data.artifacts || [];
-        
-        const filtered = files.filter(f => 
-          f.path.endsWith(".mkv") || 
-          f.path.endsWith(".png") || 
-          f.path.endsWith(".jsonl") || 
+        if (!current()) return;
+        if (!Array.isArray(data?.artifacts) ||
+            data.artifacts.some(file => typeof file?.path !== "string" || !file.path)) {
+          showArtifactsState("unavailable", true);
+          return;
+        }
+        const filtered = data.artifacts.filter(f =>
+          f.path.endsWith(".mkv") ||
+          f.path.endsWith(".png") ||
+          f.path.endsWith(".jsonl") ||
           f.path.endsWith(".log")
         ).sort((a, b) => b.mtime - a.mtime);
+        showArtifactsState(filtered.length ? "ready" : "empty");
 
         // Update Thumbnails
         if (thumbContainer) {
@@ -2067,13 +2135,6 @@
         header.style.marginBottom = "6px";
         artifactsList.appendChild(header);
 
-        if (filtered.length === 0) {
-             const div = document.createElement("div");
-             div.textContent = "No files yet.";
-             div.style.fontSize = "0.75rem";
-             artifactsList.appendChild(div);
-        }
-
         filtered.forEach(f => {
           const div = document.createElement("div");
           div.style.display = "flex";
@@ -2099,7 +2160,9 @@
           div.appendChild(size);
           artifactsList.appendChild(div);
         });
-      } catch (err) {}
+      } catch (err) {
+        if (current()) showArtifactsState("unavailable", true);
+      }
     }
 
     function refreshHealthSummary(healthData, lifecycleData, x11Data, httpStatus) {
@@ -2428,8 +2491,11 @@
           
           if (lifecycleData.session_id) {
             updateArtifacts(lifecycleData.session_id);
+          } else {
+            invalidateArtifacts("inactive");
           }
         } else if (lifecycleRes) {
+          invalidateArtifacts(artifactStatusForHttp(lifecycleRes.status));
           const label = lifecycleRes.status === 403 ? "auth required" : lifecycleRes.status;
           setBadge(badgeXvfb, "Xvfb: unknown", "warn");
           setBadge(badgeOpenbox, "Openbox: unknown", "warn");
@@ -2439,6 +2505,7 @@
           shutdownBtn.disabled = lifecycleRes.status === 403;
           powerOffBtn.disabled = lifecycleRes.status === 403;
         } else {
+          invalidateArtifacts("unavailable");
           setBadge(badgeXvfb, "Xvfb: error", "error");
           setBadge(badgeOpenbox, "Openbox: error", "error");
           setBadge(badgeVncProcess, "VNC: error", "error");
@@ -2452,6 +2519,7 @@
           logLifecycleEvents(eventsData.events || []);
         }
       } catch (err) {
+        invalidateArtifacts("unavailable");
         refreshHealthSummary(null, null, null);
         setBadge(badgeHealth, "/health: error", "error");
         pollFailureStreak += 1;

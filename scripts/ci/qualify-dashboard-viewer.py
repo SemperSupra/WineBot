@@ -217,6 +217,12 @@ def qualify(emit_images=False):
                 route.fulfill(status=200, content_type="text/javascript", body=DISPLAY)
             elif url.path == "/health" and "health_code" in fixture_state:
                 route.fulfill(status=fixture_state["health_code"], json={"status": "ok"})
+            elif url.path in ("/sessions", "/sessions/ui-fixture/artifacts") and url.path in fixture_state.get("artifact_failures", {}):
+                code = fixture_state["artifact_failures"][url.path]
+                if code is None:
+                    route.abort("failed")
+                else:
+                    route.fulfill(status=code, json={"fixture": "refused"})
             elif url.path == "/lifecycle/events":
                 route.fulfill(status=200, json={"events": fixture_state["events"]})
             elif url.path == "/screenshot":
@@ -513,6 +519,29 @@ def qualify(emit_images=False):
             page.locator("#btn-screenshot-download").click()
         assert direct.value.path().read_bytes() == SCREENSHOT
         print("UI_EVIDENCE_SCOPE=synthetic_observation_retention_and_screenshot_controls_pass")
+        # No stale visible links or false emptiness after denied, unavailable or
+        # disconnected artifact queries. Restore on a subsequent fresh receipt.
+        artifact_status = page.locator("#artifacts-status")
+        thumbs = page.locator("#artifacts-thumbs a")
+        files = page.locator("#artifacts-list a")
+        expect(artifact_status).to_have_attribute("data-state", "ready", timeout=15_000)
+        for endpoint, code, state in (
+            ("/sessions", 401, "denied"),
+            ("/sessions/ui-fixture/artifacts", 503, "unavailable"),
+            ("/sessions/ui-fixture/artifacts", None, "unavailable"),
+        ):
+            thumbs.first.focus()
+            fixture_state["artifact_failures"] = {endpoint: code}
+            expect(artifact_status).to_have_attribute("data-state", state, timeout=15_000)
+            expect(artifact_status).to_be_focused()
+            expect(thumbs).to_have_count(0)
+            expect(files).to_have_count(0)
+            expect(artifact_status).to_have_attribute("role", "status")
+            fixture_state["artifact_failures"] = {}
+            expect(artifact_status).to_have_attribute("data-state", "ready", timeout=15_000)
+            expect(thumbs).to_have_count(1)
+            expect(files).to_have_count(1)
+        print("UI_EVIDENCE_SCOPE=synthetic_artifact_refusal_unavailable_disconnect_recovery_pass")
         page.evaluate("window.fixtureDisplays.at(-1).dispatchEvent(new Event('disconnect'))")
         expect(page.locator("#badge-vnc")).to_have_text("disconnected")
         expect(page.locator("#ended-title")).to_be_visible()
