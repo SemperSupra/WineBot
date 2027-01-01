@@ -29,9 +29,7 @@ fi
 if [ -z "$API_TOKEN" ]; then
     API_TOKEN=$(python3 "${REPO_ROOT}/scripts/bin/winebot-credential.py" get api-token 2>/dev/null || echo "")
 fi
-IDEMPOTENT_DEFAULT="${WINEBOT_IDEMPOTENT:-1}"
-CACHE_FILE="${WINEBOT_IDEMPOTENT_CACHE:-/tmp/winebotctl-idempotent.json}"
-IDEMPOTENT_CACHE_MAX_ENTRIES="${WINEBOT_IDEMPOTENT_CACHE_MAX_ENTRIES:-500}"
+IDEMPOTENT_DEFAULT="${WINEBOT_IDEMPOTENT:-0}"
 
 usage() {
   cat <<'EOF'
@@ -44,10 +42,10 @@ Global options:
   --base-url URL        API base URL (default: http://localhost:8000)
   --token TOKEN         API token (default: API_TOKEN/WINEBOT_API_TOKEN)
   --no-token            Clear token (unauthenticated)
-  --idempotent          Enable idempotent mode (default: on)
-  --no-idempotent       Disable idempotent mode
-  --cache-file PATH     Idempotent cache file (default: /tmp/winebotctl-idempotent.json)
-  --cache-max N         Max idempotent cache entries (default: 500)
+  --idempotent          Legacy option; uncorrelated generic mutation is refused
+  --no-idempotent       Submit once, never replay a client-side receipt (default)
+  --cache-file PATH     Deprecated compatibility option; ignored
+  --cache-max N         Deprecated compatibility option; ignored
   -h, --help            Show help
 
 Commands:
@@ -134,12 +132,8 @@ while [ $# -gt 0 ]; do
       IDEMPOTENT_DEFAULT="0"
       shift
       ;;
-    --cache-file)
-      CACHE_FILE="$2"
-      shift 2
-      ;;
-    --cache-max)
-      IDEMPOTENT_CACHE_MAX_ENTRIES="$2"
+    --cache-file|--cache-max)
+      [ "$#" -ge 2 ] || die "Missing argument: $1"
       shift 2
       ;;
     -h|--help)
@@ -160,99 +154,26 @@ if [ -z "$command" ]; then
   exit 1
 fi
 
-cache_get() {
-  python3 - <<'PY' "$CACHE_FILE" "$1"
-import json
-import os
-import sys
-
-path = sys.argv[1]
-key = sys.argv[2]
-if not os.path.exists(path):
-    raise SystemExit(1)
-try:
-    with open(path, "r") as f:
-        data = json.load(f)
-except Exception:
-    raise SystemExit(1)
-entries = data.get("__entries__", data)
-if not isinstance(entries, dict):
-    raise SystemExit(1)
-item = entries.get(key)
-if not item:
-    raise SystemExit(1)
-status = item.get("status", "")
-body = item.get("body", "")
-print(status)
-print(body)
-PY
-}
-
-cache_put() {
-  CACHE_KEY="$1" CACHE_STATUS="$2" CACHE_BODY="$3" CACHE_PATH="$CACHE_FILE" CACHE_MAX="$IDEMPOTENT_CACHE_MAX_ENTRIES" python3 - <<'PY'
-import json
-import os
-
-path = os.environ["CACHE_PATH"]
-key = os.environ["CACHE_KEY"]
-status = int(os.environ.get("CACHE_STATUS", "0") or 0)
-body = os.environ.get("CACHE_BODY", "")
-cache_max_raw = os.environ.get("CACHE_MAX", "500")
-try:
-    cache_max = max(1, int(cache_max_raw))
-except Exception:
-    cache_max = 500
-data = {}
-if os.path.exists(path):
-    try:
-        with open(path, "r") as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
-order = data.get("__order__", [])
-if not isinstance(order, list):
-    order = []
-entries = data.get("__entries__", {})
-if not isinstance(entries, dict):
-    entries = {}
-if key in entries:
-    order = [k for k in order if k != key]
-entries[key] = {"status": status, "body": body}
-order.append(key)
-while len(order) > cache_max:
-    evict = order.pop(0)
-    entries.pop(evict, None)
-data = {"__order__": order, "__entries__": entries}
-with open(path, "w") as f:
-    json.dump(data, f)
-PY
-}
-
-make_cache_key() {
-  printf '%s' "$1|$2|$3" | sha256sum | awk '{print $1}'
-}
-
 api_request() {
   local method="$1"
   local path="$2"
   local body="${3:-}"
   local idempotent="${4:-$IDEMPOTENT_DEFAULT}"
   local url="${BASE_URL}${path}"
-  local cache_key=""
   local work_id="${WINEBOT_WORK_ID:-}"
 
   if [ -n "$work_id" ]; then
     [[ "$work_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$ ]] || die "Invalid WINEBOT_WORK_ID"
-    # A cached response cannot serve as this invocation's admission receipt.
+    # Work IDs correlate one attempt, not server-side deduplication.
     idempotent=0
   fi
 
-  if [ "$idempotent" = "1" ] && [ "$method" != "GET" ]; then
-    cache_key="$(make_cache_key "$method" "$path" "$body")"
-    if cached="$(cache_get "$cache_key" 2>/dev/null)"; then
-      printf '%s\n' "$cached"
-      return 0
-    fi
+  # No local cached success can establish the current endpoint, principal,
+  # session incarnation or control grant. Never read or write legacy caches.
+  # Explicit legacy replay requests fail without transport (rather than
+  # silently submit a new mutation the caller expected to be deduplicated).
+  if [ "$method" != "GET" ] && [ "$idempotent" = "1" ]; then
+    die "Legacy mutation response caching is unavailable; reconcile prior effects before using --no-idempotent or a fresh WINEBOT_WORK_ID."
   fi
 
   local response
@@ -279,10 +200,6 @@ api_request() {
     echo "Interactive Policy is active. You must grant control via the Dashboard or API." >&2
     # Return failure
     return 1
-  fi
-
-  if [ -n "$cache_key" ] && [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
-    cache_put "$cache_key" "$status" "$payload" >/dev/null 2>&1 || true
   fi
 
   printf '%s\n' "$status"

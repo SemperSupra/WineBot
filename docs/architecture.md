@@ -59,7 +59,7 @@ Used for project maintenance and verification on the **host machine**:
 The primary interface for autonomous agents and remote operators to **control a running instance**:
 - **API-First:** Communicates with a running WineBot instance via HTTP.
 - **Portability:** Lightweight shell script that can be vendored into other environments without the full build system.
-- **Idempotency:** Optional caching for idempotent API calls.
+- **Operation receipts:** One HTTP attempt per requested operation; no client-side mutation response caching. Work IDs correlate an attempt, not deduplication.
 
 ## Configuration & Defaults
 
